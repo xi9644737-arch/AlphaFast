@@ -240,5 +240,5 @@ pub fn execute(src:&str,emit:bool)->Result<Vec<String>,Error>{
 }
 
 
-mod cuda; pub use cuda::{compile_c16,compile_c16_recompute_b,compile_pair};
+mod cuda; pub use cuda::{compile_c16,compile_c16_recompute_b,compile_pair,compile_butterfly};
 

@@ -1,0 +1,4 @@
+# Original E01 fixed butterfly 2x2 arithmetic. No FMA reassociation.
+fn butterfly_linear(a,b,u,v)=add(mul(a,u),mul(b,v));
+fn butterfly_partial(a,b)=mul(a,b);
+fn butterfly_join(a,b)=add(a,b);

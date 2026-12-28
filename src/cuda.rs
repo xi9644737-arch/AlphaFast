@@ -202,3 +202,62 @@ pub fn compile_c16_recompute_b(src:&str)->Result<String,Error>{
    gb[i]=al_pair_vjp_b(gleft,gright);
  }
  "#;
+
+/// Fixed seven-stage 128-lane XOR topology, typed two-input arithmetic.
+/// Logical channel stays in its lane; only partner communication changes.
+/// Backward emits original per-stage partial products for ATen reductions.
+pub fn compile_butterfly(src:&str)->Result<String,Error>{
+    if src.len()>1024*1024{return Err(Error::new("CUDA relation program size limit"));}
+    let mut p=Parser{t:lex(src)?,i:0};let ast=p.body(false,0)?;
+    let mut fns=HashMap::new();let mut names=HashSet::new();
+    let mut out=String::from("// AlphaLang generated fixed butterfly CUDA source; do not edit.\n\n__device__ __forceinline__ float al_sign_select(float a,float h){return a>0.f?h:a<0.f?-h:0.f;}\n");
+    for st in ast{
+        let(name,params,body)=match st{Stmt::Fn(n,p,b)=>(n,p,b),_=>return Err(Error::new("compile-butterfly accepts pure scalar relation definitions only"))};
+        if !names.insert(name.clone())||INTRINSICS.iter().any(|(n,_)|*n==name)||name=="sign_select"{return Err(Error::new(format!("reserved or duplicate CUDA relation {name}")));}
+        let vars:HashMap<_,_>=params.iter().enumerate().map(|(i,n)|(n.clone(),format!("v{i}"))).collect();
+        let params_cpp=(0..params.len()).map(|i|format!("float v{i}")).collect::<Vec<_>>().join(",");let body=emit(&body,&vars,&fns,0)?;
+        writeln!(&mut out,"__device__ __forceinline__ float al_{name}({params_cpp}){{return {body};}}").unwrap();fns.insert(name,params.len());
+    }
+    for(n,arity)in [("butterfly_linear",4),("butterfly_partial",2),("butterfly_join",2)]{if fns.get(n).copied()!=Some(arity){return Err(Error::new(format!("missing or wrong butterfly relation {n}/{arity}")));}}
+    out.push_str(BUTTERFLY_SCHEDULE);Ok(out)
+}
+const BUTTERFLY_SCHEDULE:&str=r#"
+// Actual E01 fixed XOR stages 1,2,4,8,16,32,64; one CTA per row/group.
+// Weight tensor [G,7,64,2,2], logical channel c remains at thread c.
+__device__ __forceinline__ float exchange(float x,int s,int c,float *sh){
+  if(s<5)return __shfl_xor_sync(0xffffffffu,x,1<<s);
+  __syncthreads();sh[c]=x;__syncthreads();float y=sh[c^(1<<s)];__syncthreads();return y;
+}
+__device__ __forceinline__ int pair_index(int c,int s){int bit=1<<s;return (c>>(s+1))*bit+(c&(bit-1));}
+__device__ __forceinline__ float one_stage(float x,const float*w,int s,int g,int c,float*sh){
+  int bit=1<<s,side=(c&bit)!=0,pair=pair_index(c,s);float other=exchange(x,s,c,sh);
+  const float *p=w+((g*7+s)*64+pair)*4+side*2;
+  return al_butterfly_linear(side?other:x,side?x:other,p[0],p[1]);
+}
+extern "C" __global__ __launch_bounds__(128) void alphalang_butterfly_fwd(const float*x,const float*w,float*y,int N,int G){
+  int row=blockIdx.x,g=blockIdx.y,c=threadIdx.x;if(row>=N||g>=G)return;__shared__ float sh[128];
+  float v=x[row*128+c];
+  #pragma unroll
+  for(int s=0;s<7;s++)v=one_stage(v,w,s,g,c,sh);
+  y[(row*G+g)*128+c]=v;
+}
+extern "C" __global__ __launch_bounds__(128) void alphalang_butterfly_bwd(const float*x,const float*w,const float*dy,float*dw_parts,float*dx_parts,int N,int G){
+  int row=blockIdx.x,g=blockIdx.y,c=threadIdx.x;if(row>=N||g>=G)return;__shared__ float sh[128];
+  float saved[7],v=x[row*128+c];
+  #pragma unroll
+  for(int s=0;s<7;s++){saved[s]=v;v=one_stage(v,w,s,g,c,sh);}
+  float grad=dy[(row*G+g)*128+c];int step=N*G*64;
+  #pragma unroll
+  for(int s=6;s>=0;s--){
+    int bit=1<<s,side=(c&bit)!=0,pair=pair_index(c,s),i=(row*G+g)*64+pair;
+    float v0=saved[s],v1=exchange(v0,s,c,sh),other=exchange(grad,s,c,sh);
+    float a=side?v1:v0,b=side?v0:v1,ga=side?other:grad,gb=side?grad:other;
+    const float *p=w+((g*7+s)*64+pair)*4;
+    int base=(s*4+side*2)*step+i;
+    dw_parts[base]=al_butterfly_partial(grad,a);dw_parts[base+step]=al_butterfly_partial(grad,b);
+    float a0=al_butterfly_partial(ga,p[side]),a1=al_butterfly_partial(gb,p[2+side]);
+    if(s==0){dx_parts[(side*2)*step+i]=a0;dx_parts[(side*2+1)*step+i]=a1;}
+    else grad=al_butterfly_join(a0,a1);
+  }
+}
+"#;
