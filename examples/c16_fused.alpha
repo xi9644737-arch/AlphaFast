@@ -1,0 +1,21 @@
+# Pure scalar f32 relations, specialized by the C16 backend.
+fn prepare_a(q) = tanh(q);
+fn prepare_b(a) = sub(1, abs(a));
+fn prepare_u(a, k) = mul(a, k);
+fn inject_prior(u, b, p) = add(u, mul(b, p));
+fn compose_b(b, older_b) = mul(b, older_b);
+fn compose_u(b, older_u, u) = fma(b, older_u, u);
+fn gate_den(r) = add(1, exp(-r));
+fn emit_base(z, r, den) = mul(z, div(r, den));
+fn emit_history(y, r, h) = add(y, mul(tanh(r), h));
+fn gateback_z(dy, r, den) = mul(dy, div(r, den));
+fn gateback_tail(gz, dt) = add(gz, dt);
+fn gateback_r(dy, z, s, r) = mul(mul(mul(dy, z), s), fma(r, sub(1, s), 1));
+fn gateback_history_r(gr, d, h, a) = add(gr, mul(mul(d, h), fma(-a, a, 1)));
+fn gateback_history_h(d, a) = mul(d, a);
+fn backward_b(du, earlier_z) = mul(du, earlier_z);
+fn backward_prior_b(db, du, p) = add(db, mul(du, p));
+fn backward_prior_p(du, b) = mul(du, b);
+fn backward_a(du, k, db, a) = sub(mul(du, k), sign_select(a, db));
+fn backward_q(da, a) = mul(da, fma(-a, a, 1));
+fn backward_k(a, du) = mul(a, du);

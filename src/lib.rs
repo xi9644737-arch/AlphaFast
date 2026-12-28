@@ -240,3 +240,4 @@ pub fn execute(src:&str,emit:bool)->Result<Vec<String>,Error>{
 }
 
 
+mod cuda; pub use cuda::compile_c16;

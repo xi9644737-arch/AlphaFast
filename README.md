@@ -74,3 +74,26 @@ Next extensions, only after separate controlled implementation and review:
 3. Content-addressed tests/cache: any future cache must key the complete source, imported dependencies, interpreter version, input content, and semantic options; tests must distinguish deterministic numeric conformance from fresh model training/evaluation. This version has no cache or imports, so no stale-cache claims.
 
 中文概述：这是可以实际运行的数值 DSL。它集中表达签名 α 运算、可组合纯关系与显式状态递推；当前只提供 CPU 参考解释器。所有数学测试与未来真实模型训练分离，既不证明模型能力提高，也不会读取或修改现役模型。
+## Experimental actual C16 GPU backend (not a performance result)
+
+The reference interpreter remains useful for scalar semantics. The specialized compiler path now compiles the actual signed-alpha C16 work unit to CUDA, without pretending the interpreter itself accelerates a model.
+
+```sh
+cargo build --release
+alpha compile-c16 examples/c16_fused.alpha target/c16/alphalang_c16.cu
+python tools/build_c16.py --alpha target/release/alpha.exe --source examples/c16_fused.alpha --out target/c16 --nvrtc PATH_TO_NVRTC_DLL
+```
+
+The program takes twenty scalar expression relations (preparation, affine composition, gate, and reverse feedback) into a typed f32 lowering. The fixed schedule is a 128-thread block for sixteen times and sixteen channels, two lanes/thread; it emits one forward and one backward kernel. Scalar relation changes change generated CUDA; unsupported effects, dynamic shape or unresolved calls are rejected. The reverse expressions are explicitly specified by the source, not automatic differentiation. The C16 schedule is a backend-specific audited target, not a general graph compiler.
+
+Host ABI (CUDA pointers) and launch geometry:
+
+```text
+alphalang_c16_fwd(x, prev, stride, h, b, z, out, tail, int B)
+alphalang_c16_bwd(x, prev, stride, b, z, h, dy, dt, dx, dp, dh, int B)
+grid = (B, 8, 1), block = (128, 1, 1), dynamic shared = 0
+```
+
+Contiguous f32 x is [B,16,384] ordered q/k/r; b/z/out/dy [B,16,128]; previous state [B,128] with stride(0) supplied; tail/dt/dp [B,128]; history h/dh [B,16,64]. Null prev, h, dt are allowed; matching dp/dh must be supplied when corresponding input is non-null. The calling host must validate shapes, lengths, device, finite input contract and pointer ownership; the device kernel does not inspect array sizes. Only B>0 with matching geometry is supported. This interface saves b and z for backward and fuses surrounding preparation and gate computations into the scan boundaries.
+
+NVIDIA NVRTC must be installed (the tool accepts an explicit library path). The build receipt hashes the source relation program, compiled AlphaLang executable, generated CUDA, cubin, NVRTC library and compiler flags. No build cache is used. The build script uses Python standard-library ctypes only to invoke NVIDIA's compiler; it does not execute generated code or access model data. No GPU performance gain is claimed until an independent actual-model equivalence and end-to-end comparison passes.

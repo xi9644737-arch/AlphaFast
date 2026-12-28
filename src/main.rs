@@ -3,7 +3,12 @@ fn main()->ExitCode{
     let args:Vec<String>=env::args().collect();
     match args.as_slice(){
         [_,cmd] if cmd=="--version"=>{println!("alpha {}",env!("CARGO_PKG_VERSION"));ExitCode::SUCCESS},
-        [_,cmd] if cmd=="--help"||cmd=="help"=>{println!("AlphaLang: alpha run <file> | alpha check <file>");ExitCode::SUCCESS},
+        [_,cmd] if cmd=="--help"||cmd=="help"=>{println!("AlphaLang: alpha run <file> | alpha check <file> | alpha compile-c16 <relations> <output.cu>");ExitCode::SUCCESS},
+        [_,cmd,input,output] if cmd=="compile-c16"=>{ 
+            match fs::read_to_string(input).map_err(|e|e.to_string()).and_then(|s|alphalang::compile_c16(s.trim_start_matches('\u{feff}')).map_err(|e|e.to_string())).and_then(|s|fs::write(output,s).map_err(|e|e.to_string())){
+                Ok(())=>{println!("generated {output}");ExitCode::SUCCESS},Err(e)=>{eprintln!("{input}: {e}");ExitCode::from(1)}
+            }
+        },
         [_,cmd,path] if cmd=="run"||cmd=="check"=>{
             match fs::read_to_string(path).map_err(|e|e.to_string()).and_then(|s|alphalang::execute(s.trim_start_matches('\u{feff}'),cmd=="run").map_err(|e|e.to_string())){
                 Ok(lines)=>{if cmd=="check"{println!("OK");}else{for l in lines{println!("{l}");}}ExitCode::SUCCESS},
@@ -13,3 +18,4 @@ fn main()->ExitCode{
         _=>{eprintln!("Usage: alpha run <file> | alpha check <file>");ExitCode::from(2)}
     }
 }
+
