@@ -1,0 +1,96 @@
+{
+  "schema": "alpha_fast_dense_resident_experiment_v1",
+  "status": "rejected_for_default_no_end_to_end_gain",
+  "baseline": "previous accepted compiled C16+pair opt-in two CUDA streams, same executable resident flag off",
+  "candidate": "resident batch plan + same ordered AdamW host enqueue and asynchronous telemetry snapshots",
+  "actual_device": "RTX 5060 Ti",
+  "real_batch": {
+    "natural": [
+      12,
+      1025
+    ],
+    "binding": [
+      3,
+      512
+    ],
+    "target": [
+      3
+    ],
+    "address": [
+      3
+    ],
+    "index_dtype": "i64",
+    "steps": 32,
+    "resident_extra_batch_bytes": 3432816,
+    "max_360_extra_batch_bytes": 39754224
+  },
+  "exact_6_steps": {
+    "files_each": 1345,
+    "bit_identical": 1345,
+    "includes": "all batch plans, logits, gradients, clipped gradients, weights and Adam moments, final state"
+  },
+  "abba": {
+    "A1": {
+      "wall_seconds": 7.7100525,
+      "host_tail_ms_per_step": 72.1442379310345,
+      "peak_allocator_bytes": 924207104,
+      "resident_setup_seconds_from_train_start": null
+    },
+    "B1": {
+      "wall_seconds": 7.772731,
+      "host_tail_ms_per_step": 71.29186206896553,
+      "peak_allocator_bytes": 927683072,
+      "resident_setup_seconds_from_train_start": 0.0815563
+    },
+    "B2": {
+      "wall_seconds": 7.6208364,
+      "host_tail_ms_per_step": 71.30705172413793,
+      "peak_allocator_bytes": 927683072,
+      "resident_setup_seconds_from_train_start": 0.0843157
+    },
+    "A2": {
+      "wall_seconds": 7.5758736,
+      "host_tail_ms_per_step": 72.63526551724136,
+      "peak_allocator_bytes": 924207104,
+      "resident_setup_seconds_from_train_start": null
+    }
+  },
+  "all_abba_state_files_identical": 153,
+  "all_abba_5_scalar_metrics_identical_each_step": true,
+  "all_runs_normal_exit": true,
+  "mean": {
+    "wall_seconds": [
+      7.64296305,
+      7.6967837
+    ],
+    "tail_host_ms_per_step": [
+      72.3897517241,
+      71.2994568966
+    ],
+    "peak_bytes": [
+      924207104,
+      927683072
+    ]
+  },
+  "limitations": [
+    "wall includes identical final state audit dumps; user-facing speed not inferred",
+    "tail excludes initial two eager steps and third capture/replay, baseline from synchronized host timestamps vs candidate synchronization after entire tail",
+    "candidate per-step elapsed is device event completion estimate not host timestamp",
+    "no default promotion or long-budget speed claim",
+    "earlier existing AccumulateGrad stream mismatch warning remains unsuppressed; graph has same dependency structure"
+  ],
+  "source_normalized_sha256": {
+    "src/bin/torch_train.rs": [
+      "621858fafd0a4b2a87483891df2ca3ab7f4a68e6387e844340adadd1894d00eb",
+      "93c0845fefe318856d3f8282dfa8a905e52aa0fd554e40e16df031f2b213da19"
+    ],
+    "native/graph.cpp": [
+      "ee3d50517419e5194f6a139c3e694a6bec1ff97e10b5d7631d2f6fc7b1e41b61",
+      "c35d7b940e6ff21e0d887a773aae8e63a60f7667f87284d4242fa6640af680e9"
+    ]
+  },
+  "patch_sha256": "d14e947fdb4e355e81de8229b49908637c91bf649aaea98b8f26b8a0f6986347",
+  "private_receipt_sha256": "5b8ffe53343ad8a688ce18fc3f51861a4d82b41361d14ea9db3597529c06be30",
+  "runtime_sha256": "b6d13cad15a1b835ff25587c381e9fc0e187e63957492461bb340d3c253f965b",
+  "graph_dll_sha256": "40f57f7a072865d1e3f68a647510ad7ef1d85065fa4c1d9c5a326fab0da451dd"
+}

@@ -1,0 +1,90 @@
+--- a/src/bin/torch_train.rs
++++ b/src/bin/torch_train.rs
+@@ -122,14 +122,15 @@
+ struct Adam{m:Vec<T>,v:Vec<T>,step:i32}
+ impl Adam{
+  fn new(m:&Model)->Self{Self{m:m.p.iter().map(|x|T::zeros(&x.shape,m.dev)).collect(),v:m.p.iter().map(|x|T::zeros(&x.shape,m.dev)).collect(),step:0}}
+- fn update(&mut self,m:&Model)->f32{
++ fn update_tensor(&mut self,m:&Model)->T{
+   let gs=m.p.iter().map(|p|p.t.grad()).collect::<Vec<_>>();let ns=aten::foreach_norm(&gs.iter().collect::<Vec<_>>());
+   let norm_tensor=T::stack(&ns.iter().collect::<Vec<_>>(),0).norm();let clip=norm_tensor.s(0,1e-6).s(6,1.).s(7,1.);
+   self.step+=1;let bc1=1.-0.9f64.powi(self.step);let bc2=(1.-0.999f64.powi(self.step)).sqrt();
+   aten::no_grad(true);
+   let gs=gs.iter().collect::<Vec<_>>();let ps=m.p.iter().map(|p|&p.t).collect::<Vec<_>>();let ms=self.m.iter().collect::<Vec<_>>();let vs=self.v.iter().collect::<Vec<_>>();aten::foreach_mul_tensor(&gs,&clip);aten::foreach_scalar(0,&ps,1.-0.001*0.01);aten::foreach_lerp(&ms,&gs,1.-0.9);aten::foreach_scalar(0,&vs,0.999);aten::foreach_mul_add(&vs,&gs,&gs,1.-0.999,false);let den=aten::foreach_sqrt(&vs);let den=den.iter().collect::<Vec<_>>();aten::foreach_scalar(2,&den,bc2);aten::foreach_scalar(1,&den,1e-8);aten::foreach_mul_add(&ps,&ms,&den,-0.001/bc1,true);
+-  aten::no_grad(false);norm_tensor.item()
+- }
++  aten::no_grad(false);norm_tensor
++ }
++ fn update(&mut self,m:&Model)->f32{self.update_tensor(m).item()}
+ }
+ fn read_tensor(a:&Archive,v:&torchzip::V,dev:i32)->T{let t=torchzip::tensor(v).unwrap();let z=a.i64s(&t).unwrap();let shape=t.shape.iter().map(|x|*x as i64).collect::<Vec<_>>();T::i64(&z,&shape,dev)}
+ fn dump(p:&Path,x:&T){let mut f=BufWriter::new(fs::File::create(p).unwrap());for x in x.vec(){f.write_all(&x.to_le_bytes()).unwrap()}}
+@@ -215,7 +216,8 @@
+ }
+ 
+ #[link(name="graph")]
+-extern "C"{fn graph_op(op:i32)->i32;}
++extern "C"{fn graph_op(op:i32)->i32;fn graph_timer(op:i32,index:i32,value:*mut f32)->i32;}
++fn graph_timer_run(op:i32,index:usize)->f32{let mut v=0.;assert_eq!(unsafe{graph_timer(op,index as i32,&mut v)},0,"device timing failure");v}
+ fn graph(op:i32)->i32{let v=unsafe{graph_op(op)};assert!(v>=0,"CUDA Graph execution failed (no silent additional optimizer updates)");v}
+ fn task_stream_enabled()->bool{std::env::var("ALPHA_TASK_STREAMS").is_ok_and(|x|x=="1")}
+ fn graph_loss(m:&Model,x:&T,b:&T,y:&T,j:&T,p:&T,pb:&T,fused:bool)->(T,T,T,T,T,T,T){
+@@ -231,22 +233,28 @@
+  // Same audited Astra sequence: device stream, two real optimizer steps,
+  // static shape and addresses, capture third forward/backward, optimizer stays eager.
+  aten::sync(0);graph(0);aten::reset_peak(0);
++ let resident=std::env::var("ALPHA_RESIDENT_BATCHES").is_ok_and(|v|v=="1");
+  let(x,b,y,j)=stream.batch(0,0,out);
++ let resident_batches=if resident{(1..steps).map(|i|stream.batch(i,0,out)).collect::<Vec<_>>()}else{vec![]};
++ if resident{graph_timer_run(0,steps);println!("{{\"resident_batch_bytes\":{},\"resident_setup_seconds\":{}}}",(steps-1)*110736,start.elapsed().as_secs_f64());}
+  assert_eq!(x.shape(),vec![12,1025]);assert_eq!(b.shape(),vec![3,512]);assert_eq!(y.shape(),vec![3]);assert_eq!(j.shape(),vec![3]);
+  let indices=|len:i64|T::i64(&(0..len).map(|u|u%512).collect::<Vec<_>>(),&[len],0);let p=indices(1024);let pb=indices(512);let fused=!std::env::var("ALPHA_FUSED_C16").is_ok_and(|v|v=="0");
+  let run=||{for v in &m.p{v.t.clear_grad();}let values=graph_loss(m,&x,&b,&y,&j,&p,&pb,fused);values.0.backward();if task_stream_enabled(){aten::task_backward_join();}values};
+- let mut captured=None;
++ let mut captured=None;let mut metrics:Vec<T>=vec![];let mut anchor=0f64;
+  for i in 0..steps{
+   let tick=Instant::now();
+-  if i>0{let(xx,bb,yy,jj)=stream.batch(i,0,out);assert_eq!(xx.shape(),x.shape());assert_eq!(bb.shape(),b.shape());assert_eq!(yy.shape(),y.shape());assert_eq!(jj.shape(),j.shape());x.copy_(&xx);b.copy_(&bb);y.copy_(&yy);j.copy_(&jj);}
++  if i>0{let tmp;let (xx,bb,yy,jj)=if resident{&resident_batches[i-1]}else{tmp=stream.batch(i,0,out);&tmp};assert_eq!(xx.shape(),x.shape());assert_eq!(bb.shape(),b.shape());assert_eq!(yy.shape(),y.shape());assert_eq!(jj.shape(),j.shape());x.copy_(xx);b.copy_(bb);y.copy_(yy);j.copy_(jj);}
+   if i==2{for v in &m.p{v.t.clear_grad();}aten::sync(0);graph(1);captured=Some(run());let nodes=graph(2);println!("{{\"graph_nodes\":{},\"graph_setup_ms\":{}}}",nodes,tick.elapsed().as_secs_f64()*1000.);}
+   let eager;let(loss,ce,bc,ac,z,zz,at)=if let Some(v)=&captured{graph(3);v}else{eager=run();&eager};
+   if verify{dump(&out.join(format!("natural_logits_{i}.bin")),z);dump(&out.join(format!("binding_final_logits_{i}.bin")),&zz.sel(1,b.size(1)-1));dump(&out.join(format!("address_probability_{i}.bin")),at);for q in &m.p{dump(&out.join(format!("grad_{i}_{}.bin",q.name)),&q.t.grad());}}
+-  let norm=opt.update(m);
++  let nt=opt.update_tensor(m);let deferred=resident && i>=3;let norm=if deferred{0.}else{nt.item()};
+   if verify{for(k,q)in m.p.iter().enumerate(){for(name,v)in[("clipped_grad",&q.t.grad()),("weight",&q.t),("moment1",&opt.m[k]),("moment2",&opt.v[k])]{dump(&out.join(format!("{name}_{i}_{}.bin",q.name)),v);}}}
++  if deferred{aten::no_grad(true);metrics.push(T::stack(&[loss,ce,bc,ac,&nt],0));aten::no_grad(false);graph_timer_run(1,i-2);continue;}
+   let ll=loss.item();let cc=ce.item();let bb=bc.item();let aa=ac.item();aten::sync(0);
+   println!("{{\"step\":{},\"loss\":{},\"ce\":{},\"bc\":{},\"ac\":{},\"grad_norm\":{},\"natural_labels\":12288,\"binding_labels\":3,\"elapsed\":{}}}",i,ll,cc,bb,aa,norm,start.elapsed().as_secs_f64());
+- }
++  if resident && i==2{anchor=start.elapsed().as_secs_f64();graph_timer_run(1,0);}
++ }
++ if resident{aten::sync(0);let done=start.elapsed().as_secs_f64();for (k,v) in metrics.iter().enumerate(){let values=v.vec();assert_eq!(values.len(),5);let i=k+3;let completion=anchor+graph_timer_run(2,k+1) as f64*0.001;println!("{{\"step\":{},\"loss\":{},\"ce\":{},\"bc\":{},\"ac\":{},\"grad_norm\":{},\"natural_labels\":12288,\"binding_labels\":3,\"elapsed\":{},\"elapsed_clock\":\"device_event_completion_estimate\"}}",i,values[0],values[1],values[2],values[3],values[4],completion);};println!("{{\"resident_queued_tail_host_seconds\":{},\"resident_queued_tail_steps\":{}}}",done-anchor,metrics.len());graph_timer_run(3,0);}
+  println!("{{\"graph_peak_allocator_bytes\":{}}}",aten::peak(0));aten::sync(0);
+  drop(captured);if steps>2{graph(4);}if task_stream_enabled(){aten::sync(0);aten::task_close();}
+ }
+@@ -295,6 +303,7 @@
+    let use_graph=mode=="train-stream"&&dev==0&&steps>=3&&!std::env::var("ALPHA_CUDA_GRAPH").is_ok_and(|v|v=="0");
+    if use_graph{train_stream_graph(&model,&mut adam,&stream,&out,steps,verify,t);}else{for step in 0..steps{let (x,b,y,j)=stream.batch(step,dev,&out);train_step(&model,&mut adam,&x,&b,&y,&j,None,&out,step,verify,t);}}
+   }
++  if std::env::var("ALPHA_FINAL_STATE_DUMP").is_ok_and(|v|v=="1"){for(k,q)in model.p.iter().enumerate(){for(name,v)in[("final_moment1",&adam.m[k]),("final_moment2",&adam.v[k]),("final_grad",&q.t.grad())]{dump(&out.join(format!("{name}_{}.bin",q.name)),v);}}}
+   save_weights(p,&out.join("candidate.pt"),&model);
+  }else{panic!("unknown mode")}
+ }
+--- a/native/graph.cpp
++++ b/native/graph.cpp
+@@ -16,3 +16,15 @@
+   return 0;
+  }catch(const std::exception &e){fprintf(stderr,"%s\n",e.what());return -1;}
+ }
++
++#include <vector>
++static std::vector<cudaEvent_t> step_events;
++API int graph_timer(int op,int index,float* value){
++ auto check=[](cudaError_t r){if(r!=cudaSuccess){fprintf(stderr,"graph timer: %s\n",cudaGetErrorString(r));return false;}return true;};
++ if(op==0){if(!step_events.empty()||index<1)return -1;step_events.resize(index+1);for(auto &e:step_events)if(!check(cudaEventCreate(&e)))return -1;return 0;}
++ if(op==3){for(auto e:step_events)if(!check(cudaEventDestroy(e)))return -1;step_events.clear();return 0;}
++ if(index<0||size_t(index)>=step_events.size())return -1;
++ if(op==1)return check(cudaEventRecord(step_events[index],c10::cuda::getCurrentCUDAStream(0).stream()))?0:-1;
++ if(op==2)return check(cudaEventElapsedTime(value,step_events[0],step_events[index]))?0:-1;
++ return -1;
++}
