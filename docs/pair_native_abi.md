@@ -39,3 +39,19 @@ produce a valid VJP or improve performance.
 Compilation to sm_120 cubin has succeeded. Real model integration, exact
 numerical/gradient comparison and fair endpoint timing are separate
 acceptance steps; do not infer an improvement merely from code generation.
+
+
+## Actual training ABBA (incremental benefit versus C16-only)
+
+All four 32-step endpoints were byte-identical; prior 3-step actual
+equivalence matched 613/613 files. CUDA Graph counts 32,726 → 31,318;
+measured allocated peak remained 857,360,384 bytes.
+
+| Metric | Generated C16 only | C16 + generated pair | Time reduction |
+|---|---:|---:|---:|
+| Mean process wall time (s) | 5.182577 | 5.067147 | 2.23% |
+| Mean of run hot-step medians (ms) | 67.136075 | 65.901075 | 1.84% |
+
+This is a distinct controlled comparison, not compounded with the
+earlier C16-vs-original run. See the [four-run summary](pair_training_abba_summary.json)
+and [profile/logic-traffic analysis](profile_history_pair_analysis.md).

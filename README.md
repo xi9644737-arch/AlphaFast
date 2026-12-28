@@ -134,4 +134,18 @@ a generic strided two-input/two-output scalar relation with explicit VJP.
 The actual history-write relation is specified in
 [examples/pair_history.alpha](examples/pair_history.alpha), with original
 rounded operations kept intact; see [pair ABI](docs/pair_native_abi.md).
-Compilation is verified, actual-model performance confirmation is pending.
+Compilation, actual-model equivalence and the training ABBA comparison are now verified.
+
+
+### Actual second-target result
+
+Generated history-write pair is a second incremental optimization, measured
+against the already generated C16 baseline in a distinct ABBA experiment:
+32-step process wall **5.1826 → 5.0671 s (−2.23%)**, hot compute
+**67.136 → 65.901 ms (−1.84%)**. All four final weight endpoints and 613
+files from the preceding three-step verification were byte-identical.
+Graph nodes **32,726 → 31,318**; allocated peak unchanged.
+[Actual summary](docs/pair_training_abba_summary.json) and
+[measured-profile/forward-traffic reasoning](docs/profile_history_pair_analysis.md).
+The two measured optimizations are not multiplied across separate runs,
+and no accuracy or universal inference improvement is claimed.
