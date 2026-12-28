@@ -1,0 +1,328 @@
+{
+  "snapshot": "modern Alpha Rust stable source",
+  "source_sha256": "2b84732c2e833ade65c7583d2ce84cc768b76b304ed6b2ec0c71902b6773acd2",
+  "files": [
+    {
+      "file": "build.rs",
+      "sha256": "b816a035d98c7f4936695885b2e3467dc9db80978a5d619454e14549dd4ce716"
+    },
+    {
+      "file": "Cargo.lock",
+      "sha256": "39f93f60025963bdc6e91d7578ae26b33ff1d030ac473090bef938f7b621b88b"
+    },
+    {
+      "file": "Cargo.toml",
+      "sha256": "71ceb0832a08288982d9ff8a549a91beecbddfda26670bc4a917f9812a00eea9"
+    },
+    {
+      "file": "cuda_kernels/backward_T1.cubin",
+      "sha256": "241a40ef8e098743b90b02b26ab67573260491bec39566b45d0d638e323468fc"
+    },
+    {
+      "file": "cuda_kernels/backward_T1.ptx",
+      "sha256": "f83b0b71e8067ee7817be7f5f5addb492ae1b8b9563b280ceedd75d3a4515bfd"
+    },
+    {
+      "file": "cuda_kernels/backward_T10.cubin",
+      "sha256": "35e70daa9336497746e6f8ed36a05766de18464f4d68ce73da6c8d6103d1cee1"
+    },
+    {
+      "file": "cuda_kernels/backward_T10.ptx",
+      "sha256": "3f54c914316771427735051e116b94e04f5c593987b6bf076c00bee39c801c14"
+    },
+    {
+      "file": "cuda_kernels/backward_T11.cubin",
+      "sha256": "581272e17100ce8d0282c1627c8630c2ae721e4b66fddf1927a4b4c7cd028ac4"
+    },
+    {
+      "file": "cuda_kernels/backward_T11.ptx",
+      "sha256": "fcb0b946fd5ed23d1c85243567708d3d3e94c9197ef4ed26734b9e1c4e1c72f5"
+    },
+    {
+      "file": "cuda_kernels/backward_T12.cubin",
+      "sha256": "7829116c9881c54f3fd8c300a85777627b19141921607921df234895ea6fdc8d"
+    },
+    {
+      "file": "cuda_kernels/backward_T12.ptx",
+      "sha256": "8cf8b892fafda15f22bb532e04f152fe4170b7b3a1cd2b5a8cc7723528d42fb1"
+    },
+    {
+      "file": "cuda_kernels/backward_T13.cubin",
+      "sha256": "eb909128c98d9c2dbf66df59b3f2bf8ddea59385752aa90523d7772e01950b9e"
+    },
+    {
+      "file": "cuda_kernels/backward_T13.ptx",
+      "sha256": "9864c646743b757a89fd7aeca7016ad842f8d911817ae1be4a2cc3aa07076d5d"
+    },
+    {
+      "file": "cuda_kernels/backward_T14.cubin",
+      "sha256": "4af03f2e2c7569552e774eba824b09085c48e0d16ce46bc42a7eccd93bb0b7f5"
+    },
+    {
+      "file": "cuda_kernels/backward_T14.ptx",
+      "sha256": "7c6b253adc459e1cee564fc189d6f39a7de38ecf7cb1bd189c176e5ba9f6f760"
+    },
+    {
+      "file": "cuda_kernels/backward_T15.cubin",
+      "sha256": "164cfdc3cc8dbb1ba1ba3fc48df9478d1ff3c4ca7612ec9d5676a9a3edd4ab32"
+    },
+    {
+      "file": "cuda_kernels/backward_T15.ptx",
+      "sha256": "63ae703965120d326c3c376b76a1189afa478bce660b7e5322a496dfd69f7121"
+    },
+    {
+      "file": "cuda_kernels/backward_T16.cubin",
+      "sha256": "c8f525266b9b2eb3d373914db55371a6f63ef7d6d9c34179df6473ec2cd2ffd9"
+    },
+    {
+      "file": "cuda_kernels/backward_T16.ptx",
+      "sha256": "1d3e0fc4336ea43b47a99fdb5defc89d6314e8c9bec6e68634d96393ed4dc2af"
+    },
+    {
+      "file": "cuda_kernels/backward_T2.cubin",
+      "sha256": "e73097c9d9f010c21a077f6b8a176486ed38b30f11d95c10a63f5ce58bf6071c"
+    },
+    {
+      "file": "cuda_kernels/backward_T2.ptx",
+      "sha256": "0be2acb4148b7ec66d0a85256d3bde4172ed306c240c1894e079779b9a9288b1"
+    },
+    {
+      "file": "cuda_kernels/backward_T3.cubin",
+      "sha256": "1e5868756e65f36551d74fff3079a7e385e4d825980b3bda2b93e0ea9749394b"
+    },
+    {
+      "file": "cuda_kernels/backward_T3.ptx",
+      "sha256": "259f708b44329a0a4ea8d9001785d0b6a27a63f9f8f5d24b47e7399b1f6b3cf0"
+    },
+    {
+      "file": "cuda_kernels/backward_T4.cubin",
+      "sha256": "c0bde9c060248bbd3d50082626f37c19ab85f583f446ed6f6c6205170006f69f"
+    },
+    {
+      "file": "cuda_kernels/backward_T4.ptx",
+      "sha256": "f43378d7b1297ea78fe8afeeb92e7505f5046b92dda6b4584e6ad063537deb53"
+    },
+    {
+      "file": "cuda_kernels/backward_T5.cubin",
+      "sha256": "94b9d74f22747ef7050c9f474ba927bdc3bfc92fcb0eb5fa16efd88c4f58ab4f"
+    },
+    {
+      "file": "cuda_kernels/backward_T5.ptx",
+      "sha256": "1551eecab663f55d58411edcd600be1147b75dca20d27449f08e733e9d8648d2"
+    },
+    {
+      "file": "cuda_kernels/backward_T6.cubin",
+      "sha256": "9620f02b91e73cecf8e167f59f72c64959ef14287909bb3c2a1e7ecd0c861bf3"
+    },
+    {
+      "file": "cuda_kernels/backward_T6.ptx",
+      "sha256": "84cd5bedc80756dc49c09bee3141318111b0aa38e69f4216b58eaf222c31d7c4"
+    },
+    {
+      "file": "cuda_kernels/backward_T7.cubin",
+      "sha256": "07c9888a72bdd63eb7959a5affbea665dda8049c0500cde513f77825798d2518"
+    },
+    {
+      "file": "cuda_kernels/backward_T7.ptx",
+      "sha256": "b678fa8e29d0fcb8a3a3bca802a3299f925ed863a53f2564a12c97b5a721d766"
+    },
+    {
+      "file": "cuda_kernels/backward_T8.cubin",
+      "sha256": "efc6108728de3e4e821e244aa41b1062ab0092413996a3c0ab32660f37e7edef"
+    },
+    {
+      "file": "cuda_kernels/backward_T8.ptx",
+      "sha256": "9c5a8ad66fc790c2b710e37c116ef5e1612ecca5a42bb0151b0842e61f64a34b"
+    },
+    {
+      "file": "cuda_kernels/backward_T9.cubin",
+      "sha256": "12c52e83da392daf1e80811eb683ee1ee06e7c776d502cdd69b9e913a3ea1e47"
+    },
+    {
+      "file": "cuda_kernels/backward_T9.ptx",
+      "sha256": "56a4657b5eafbc4fdf4f1849465018bcec95b38fdd69b82cd1e198a7c8b2f565"
+    },
+    {
+      "file": "cuda_kernels/forward_T1.cubin",
+      "sha256": "4033689ec7a4ac71ec4fd372e181ba135e304f9382cc25ee2aa9be3fd2381e23"
+    },
+    {
+      "file": "cuda_kernels/forward_T1.ptx",
+      "sha256": "7ef2fe7a8f2f0b79f4c3c776822e75d336a09e90bef88b250a6b3a49103e94bf"
+    },
+    {
+      "file": "cuda_kernels/forward_T10.cubin",
+      "sha256": "2c4a594f1a831cf2cd2a4b084bb9a6303ec7f5b7061a2003d201fd8a3df1cf89"
+    },
+    {
+      "file": "cuda_kernels/forward_T10.ptx",
+      "sha256": "3f795ff13a274abdbf3671dea87cd73c6dda0985d81d091859d00b965f8889be"
+    },
+    {
+      "file": "cuda_kernels/forward_T11.cubin",
+      "sha256": "a9c2efb1bae62f0089160b7d6339d0afe3d19d55fdf8266977d576f30939d7b5"
+    },
+    {
+      "file": "cuda_kernels/forward_T11.ptx",
+      "sha256": "57839604f7aefa3814a3e493c9dc9b8be719b7decf9f3fb690550b2d824976d7"
+    },
+    {
+      "file": "cuda_kernels/forward_T12.cubin",
+      "sha256": "c729871ca6a3aa32142c5bb33f1ecf70a3492fb11a5cf7f71b8846f1baa59494"
+    },
+    {
+      "file": "cuda_kernels/forward_T12.ptx",
+      "sha256": "9e05192bd36a6ecf346c03bbeaaddfd1909a367b64000cbdcfcfa4db17a38fc5"
+    },
+    {
+      "file": "cuda_kernels/forward_T13.cubin",
+      "sha256": "bbef13e50ef9549a58ff5714ce57a5c57819f207f94058eb77f750c13ba9d5f4"
+    },
+    {
+      "file": "cuda_kernels/forward_T13.ptx",
+      "sha256": "de06ef763152ff4f212c9c4a164531a2e630de83a867ed2154d4227569dcbb7a"
+    },
+    {
+      "file": "cuda_kernels/forward_T14.cubin",
+      "sha256": "7c5579778b3c3a88d2e94bcb1f28c5fdd21506528caa4ef0c895e4882a78e307"
+    },
+    {
+      "file": "cuda_kernels/forward_T14.ptx",
+      "sha256": "d033c5e9bd4144e89f53c193cd8a7c25cf1d1680415559b787251b3e66173aad"
+    },
+    {
+      "file": "cuda_kernels/forward_T15.cubin",
+      "sha256": "a3ea2d253cff4b463afe7cd53c9539899c5db5a3abeaeb1c7c40bc800a512157"
+    },
+    {
+      "file": "cuda_kernels/forward_T15.ptx",
+      "sha256": "5c458999cb24cebce193f1563c39a3d31e491eedecbaf1b29cc9664965c27259"
+    },
+    {
+      "file": "cuda_kernels/forward_T16.cubin",
+      "sha256": "6a69f783aa93a434e53c9269f62b89b10e50a1bdb7881d3177fd5ddac6b0cad9"
+    },
+    {
+      "file": "cuda_kernels/forward_T16.ptx",
+      "sha256": "79fe33f153487861f8032a5ae0ec5afee2a49c710d4372858919720842b0fc31"
+    },
+    {
+      "file": "cuda_kernels/forward_T2.cubin",
+      "sha256": "21ebaa158d4d84f3e1ce38e3471a6e54197a1c9ffeae247d470ddc46416def20"
+    },
+    {
+      "file": "cuda_kernels/forward_T2.ptx",
+      "sha256": "c3b55e5a85e050bb1baeeb6a80d82c4395c03920d336e52faa7d100fec2a047c"
+    },
+    {
+      "file": "cuda_kernels/forward_T3.cubin",
+      "sha256": "6311f3731a5ae5e0b6aca2c94f591a68f7c7b2dc268740319b736d9bf8d5508b"
+    },
+    {
+      "file": "cuda_kernels/forward_T3.ptx",
+      "sha256": "4b5956d9db3b649e29f8fb8bf33623be3195c338d8f89e34b5c68515b9c2d157"
+    },
+    {
+      "file": "cuda_kernels/forward_T4.cubin",
+      "sha256": "05bdc32384d47f496fe487cd3e6162a5946a94280956faf0a7cc0e13b2bb2b0a"
+    },
+    {
+      "file": "cuda_kernels/forward_T4.ptx",
+      "sha256": "3146a6ead332dd637b98a01107fd415e854f8ce04678782344bd08906ad75b21"
+    },
+    {
+      "file": "cuda_kernels/forward_T5.cubin",
+      "sha256": "05895b8d2e3ca4f52f31f46e65ca5880f6f4702e721674194b5a4ffa3ec8bcc8"
+    },
+    {
+      "file": "cuda_kernels/forward_T5.ptx",
+      "sha256": "95636e23c808df90acde5cd7e4122e8b15928d05f71a18f76ebd03c1fea7b51f"
+    },
+    {
+      "file": "cuda_kernels/forward_T6.cubin",
+      "sha256": "0d5b3837b90ea52ae12ae7ed2d53920f0d120c397a3fea9f737a8f160b178328"
+    },
+    {
+      "file": "cuda_kernels/forward_T6.ptx",
+      "sha256": "e8495328b74c5e2a5b692c7774a0c53ba1a054eba835d0fd9e78d94a38fcd362"
+    },
+    {
+      "file": "cuda_kernels/forward_T7.cubin",
+      "sha256": "0b4b0bcc3aac416a096c53a06603b9f1ce5af3509ef8af28789fc0685e27a8a9"
+    },
+    {
+      "file": "cuda_kernels/forward_T7.ptx",
+      "sha256": "4ed5f7f6ab203aaf43a79727102672195ef19693a411dd2bab43e91fd9d54b0e"
+    },
+    {
+      "file": "cuda_kernels/forward_T8.cubin",
+      "sha256": "b45911d36b1679703c3b1f6d0955b4b78aa6d27373caea8e7c782d9592213023"
+    },
+    {
+      "file": "cuda_kernels/forward_T8.ptx",
+      "sha256": "72a69af9c950007dffa181eb056fee761eb14a827bd82401aa20c8c9c25e2ef2"
+    },
+    {
+      "file": "cuda_kernels/forward_T9.cubin",
+      "sha256": "35101d5f8636f1dae6a2ae3062334278f050bf53ea8b16d88958fd62e0afc7a1"
+    },
+    {
+      "file": "cuda_kernels/forward_T9.ptx",
+      "sha256": "3f42bac66462f5c46ac6a946b4244c7a25e0e6412d211d85cde35a053b607d71"
+    },
+    {
+      "file": "driver.h",
+      "sha256": "af6c6d2dfe1fc3500e5cc73f2bfd881d129ae436512efc0d2b2ccd957d29e711"
+    },
+    {
+      "file": "fuse.cu",
+      "sha256": "97c2806115dc810813c65831592de7fe4b5ed135cf146f509bb6cf3436d548f9"
+    },
+    {
+      "file": "fused.cpp",
+      "sha256": "7511b17d6231cdef5e15d371cbbc0e71cf61b6e5e36fd7621a12e44b02745648"
+    },
+    {
+      "file": "native/binary.h",
+      "sha256": "646896fd9ab871f8e5ed901ac8ddd5b454b28c2749f7c4cc3a52f5d252a620de"
+    },
+    {
+      "file": "native/graph.cpp",
+      "sha256": "ad70b5b8e684adf3b7fab539d5a6a6967c78734a9dc8845943131fe29fd1b021"
+    },
+    {
+      "file": "native/new.cpp",
+      "sha256": "08463343e0d9d9e915c5a626c73448c5d824747cbe74aa7669b4c1c81987c22f"
+    },
+    {
+      "file": "native/torch_ops.cpp",
+      "sha256": "63fc772667a1a30abcf6ab594c3b30ab0a8e516916813b00e1a7078196fa3327"
+    },
+    {
+      "file": "src/aten.rs",
+      "sha256": "7f009e5df678ac750ed550d791e8ea2821819c82fde4b6168a29aaa0f28cc136"
+    },
+    {
+      "file": "src/bin/torch_train.rs",
+      "sha256": "2b84732c2e833ade65c7583d2ce84cc768b76b304ed6b2ec0c71902b6773acd2"
+    },
+    {
+      "file": "src/kernels.rs",
+      "sha256": "da16b4d4760f6d03b74d337abb69ba7ecf5c21d4f0e4531d4c2a2da502374f0c"
+    },
+    {
+      "file": "src/main.rs",
+      "sha256": "e0f1786b66a8fa5f580b85edd28e089ffd1ed31ef42d616a855d65d51eb18172"
+    },
+    {
+      "file": "src/sha.rs",
+      "sha256": "4a911cf53d4f0efbabaa47a9e0e15d6fc7b00afa5ad31535787018b2c73a9d23"
+    },
+    {
+      "file": "src/torchzip.rs",
+      "sha256": "2b145aa8dd450afb507d5917a2bb549b9e0c20bb31ec62fe119e197bce53ad2f"
+    }
+  ],
+  "generated_build_scripts": "native/build_bridge.cmd and native/build_graph.cmd use environment variables instead of private machine paths",
+  "excludes": "model weights, datasets, logs, private paths, target output, DLL and third-party libraries"
+}
