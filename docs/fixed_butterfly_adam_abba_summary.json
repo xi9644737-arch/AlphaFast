@@ -1,0 +1,66 @@
+{
+  "abba": {
+    "A1": {
+      "wall_seconds": 17.1695903,
+      "hot_median_s": 0.2425777,
+      "peak_bytes": 726594048,
+      "graph_nodes": 205960,
+      "capture_setup_s": 1.8725681
+    },
+    "B1": {
+      "wall_seconds": 5.8785815,
+      "hot_median_s": 0.0786199,
+      "peak_bytes": 432665088,
+      "graph_nodes": 43732,
+      "capture_setup_s": 0.4621049
+    },
+    "B2": {
+      "wall_seconds": 5.7982583,
+      "hot_median_s": 0.0789755,
+      "peak_bytes": 432665088,
+      "graph_nodes": 43732,
+      "capture_setup_s": 0.4534718
+    },
+    "A2": {
+      "wall_seconds": 17.2233008,
+      "hot_median_s": 0.2433777,
+      "peak_bytes": 726594048,
+      "graph_nodes": 205960,
+      "capture_setup_s": 1.8688616
+    }
+  },
+  "summary": {
+    "wall_seconds": {
+      "baseline": 17.19644555,
+      "generated": 5.8384199,
+      "change_pct": -66.04868207779136
+    },
+    "hot_median_s": {
+      "baseline": 0.24297770000000002,
+      "generated": 0.0787977,
+      "change_pct": -67.56998687533877
+    },
+    "peak_bytes": {
+      "baseline": 726594048,
+      "generated": 432665088,
+      "change_pct": -40.452982075625265
+    },
+    "graph_nodes": {
+      "baseline": 205960,
+      "generated": 43732,
+      "change_pct": -78.766750825403
+    },
+    "capture_setup_s": {
+      "baseline": 1.8707148500000002,
+      "generated": 0.45778834999999996,
+      "change_pct": -75.52869428496814
+    }
+  },
+  "all_33_batch_and_final_endpoint_files_identical": true,
+  "all_32_actual_loss_and_gradient_norm_rows_identical": true,
+  "three_step_raw_grad_m_v_weights_and_endpoint_files_equal": 484,
+  "optimizer_steps": 32,
+  "hot_definition": "median step_seconds for actual graph replay steps 3..31, includes optimizer and synch; ABBA mean of per-run median",
+  "scope": "same fixed E01 562048 parameter candidate, same real 32 reused training batches, 12\u00d7576 natural and1\u00d7512 binding, original ATen vs generated fixed math, full AdamW; RTX5060Ti; no new model research or held evaluation",
+  "receipt_sha256": "6089a6e0675f199dc38b897275173ba9ff5e63fb4b12d341390305296b06d9eb"
+}
