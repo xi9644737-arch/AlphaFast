@@ -1,0 +1,10 @@
+# Two-input, two-output pure f32 relation graph and explicit VJP.
+# Separate rounded operations deliberately preserve original tensor program.
+fn mix_first(a,b) = add(mul(0.5,a),mul(0.5,b));
+fn mix_second(a,b) = add(mul(-0.5,a),mul(0.5,b));
+fn pair_left(a,b) = add(mix_first(a,b),mix_second(a,b));
+fn pair_right(a,b) = sub(mix_first(a,b),mix_second(a,b));
+fn grad_first(gleft,gright) = add(gleft,gright);
+fn grad_second(gleft,gright) = sub(gleft,gright);
+fn pair_vjp_a(gleft,gright) = add(mul(0.5,grad_first(gleft,gright)),mul(-0.5,grad_second(gleft,gright)));
+fn pair_vjp_b(gleft,gright) = add(mul(0.5,grad_first(gleft,gright)),mul(0.5,grad_second(gleft,gright)));

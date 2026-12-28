@@ -1,0 +1,20 @@
+{
+  "schema":"alphalang_c16_actual_generation_summary_v1",
+  "hardware":"NVIDIA GeForce RTX 5060 Ti",
+  "protocol":"Same actual weights, existing incremental decoder/state, batch 2, 640-byte prefix per row, 32 total sampled bytes (16 per row), same seeded sampling; completed-C16 generated fusion only. Synchronized ABBA runs.",
+  "measurements":[
+    {"run":"A1","synchronized_wall_seconds":0.7794942,"peak_allocated_bytes":83685376},
+    {"run":"B1","synchronized_wall_seconds":0.8166563,"peak_allocated_bytes":83639296},
+    {"run":"B2","synchronized_wall_seconds":0.8114256,"peak_allocated_bytes":83639296},
+    {"run":"A2","synchronized_wall_seconds":0.7859783,"peak_allocated_bytes":83685376}
+  ],
+  "actual_exact_output_files":14,
+  "actual_full_inference_1024_exact":{"logits":true,"history":true,"R":true,"W":true},
+  "reference_mean_synchronized_seconds":0.78273625,
+  "candidate_mean_synchronized_seconds":0.81404095,
+  "candidate_slower_fraction":0.03999264,
+  "candidate_default_enabled":false,
+  "private_acceptance_receipt_sha256":"473e687d1bb7735c421dd27d93cba74187e140a7e4cb0768b476c0e875564549",
+  "generated_cubin_sha256":"9386db2d44d343956093baa0bdedc0f51c9ada2a6854824e58af5e558f3fc8b2",
+  "scope":"Real incremental generation, not training and not a universal inference benchmark. Candidate slower; leave default incremental path unchanged. Full 1024 inference equivalence checks only, no isolated speed claim."
+}

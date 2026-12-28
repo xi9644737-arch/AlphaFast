@@ -114,3 +114,24 @@ or model-accuracy claim. The existing model is unchanged. Read
 and the [anonymous actual measurements](docs/c16_training_abba_summary.json).
 The generic native adapter is in [include/c16_driver.hpp](include/c16_driver.hpp).
 No private model weights, paths, logs or datasets are committed.
+
+### Generation: an important negative result
+
+In separate real incremental generation ABBA, the same two-row, 640-byte
+prefix and same seeded sample gave 14/14 byte-identical outputs (including
+raw logits/probabilities). However, mean synchronized time increased from
+0.782736 to 0.814041 seconds (**4.0% slower**); peak allocator bytes decreased
+83,685,376 → 83,639,296. Generated completed-C16 inference is therefore
+experimental opt-in only, while the default remains the original incremental
+path. A separate real 1024-token full inference verified logits, history
+and both internal outputs exactly, but was not a fair isolated speed
+comparison. See the [negative result summary](docs/c16_generation_abba_summary.json).
+
+### Second compiled target: dual-output pointwise relations
+
+The same verified Rust expression frontend now lowers a second target,
+a generic strided two-input/two-output scalar relation with explicit VJP.
+The actual history-write relation is specified in
+[examples/pair_history.alpha](examples/pair_history.alpha), with original
+rounded operations kept intact; see [pair ABI](docs/pair_native_abi.md).
+Compilation is verified, actual-model performance confirmation is pending.

@@ -97,3 +97,14 @@ the same workload.
 Current deployed model is unchanged. The generic adapter is separately
 compile-tested; actual bitwise and timing validation was performed with
 the existing model's independent C16 integration, not the small header.
+
+## Incremental generation (negative result)
+
+Separate synchronized ABBA real generation, same batch 2/prefix 640
+and same seeded samples, reproduced 14 files byte-for-byte. The candidate
+was **4.0% slower**, 0.782736→0.814041 seconds mean. Allocator peak
+83,685,376→83,639,296 bytes, a small decrease. We do not enable it by default.
+For the independently verified model host, training is opt-in via
+the generated cubin path; inference requires a separate explicit switch.
+Do not interpret this generation test as an inference speedup.
+[Actual anonymous result](c16_generation_abba_summary.json).

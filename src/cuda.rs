@@ -140,3 +140,46 @@
  }
  "#;
 
+ 
+ /// Lower an arbitrary pure two-input/two-output scalar f32 relation plus an
+ /// explicit two-input VJP to an indexed, strided-row CUDA pointwise target.
+ /// Required role names map to ABI slots, not task identity or fixed formulas.
+ pub fn compile_pair(src:&str)->Result<String,Error>{
+    if src.len()>1024*1024{return Err(Error::new("CUDA relation program size limit"));}
+    let mut p=Parser{t:lex(src)?,i:0};let ast=p.body(false,0)?;
+    let mut fns=HashMap::new();let mut names=HashSet::new();
+    let mut out=String::from("// AlphaLang generated pair CUDA source; do not edit.\n\n__device__ __forceinline__ float al_sign_select(float a,float h){return a>0.f?h:a<0.f?-h:0.f;}\n");
+    for st in ast {
+        let (name,params,body)=match st{Stmt::Fn(n,p,b)=>(n,p,b),_=>return Err(Error::new("compile-pair accepts pure scalar relation definitions only"))};
+        if !names.insert(name.clone()) || INTRINSICS.iter().any(|(n,_)|*n==name) || name=="sign_select"{return Err(Error::new(format!("reserved or duplicate CUDA relation {name}")));}
+        let vars:HashMap<_,_>=params.iter().enumerate().map(|(i,n)|(n.clone(),format!("v{i}"))).collect();
+        let params_cpp=(0..params.len()).map(|i|format!("float v{i}")).collect::<Vec<_>>().join(",");
+        let body=emit(&body,&vars,&fns,0)?;
+        writeln!(&mut out,"__device__ __forceinline__ float al_{name}({params_cpp}){{return {body};}}").unwrap();
+        fns.insert(name,params.len());
+    }
+    for n in ["pair_left","pair_right","pair_vjp_a","pair_vjp_b"] {
+        if fns.get(n).copied()!=Some(2){return Err(Error::new(format!("missing or wrong ABI scalar relation {n}/2")));}
+    }
+    out.push_str(PAIR_SCHEDULE);Ok(out)
+ }
+ const PAIR_SCHEDULE:&str=r#"
+ // Flatten [N,64]; first input is a view with arbitrary positive row stride.
+ // Both outputs and both VJP outputs are contiguous. Missing grad = zero.
+ extern "C" __global__ __launch_bounds__(256) void alphalang_pair_fwd(
+     const float*a,int strideA,const float*b,float*left,float*right,int n) {
+   int i=blockIdx.x*blockDim.x+threadIdx.x;
+   if(i>=n)return;
+   float av=a[(i/64)*strideA+i%64], bv=b[i];
+   left[i]=al_pair_left(av,bv);
+   right[i]=al_pair_right(av,bv);
+ }
+ extern "C" __global__ __launch_bounds__(256) void alphalang_pair_bwd(
+     const float*gl,const float*gr,float*ga,float*gb,int n) {
+   int i=blockIdx.x*blockDim.x+threadIdx.x;
+   if(i>=n)return;
+   float gleft=gl?gl[i]:0.f, gright=gr?gr[i]:0.f;
+   ga[i]=al_pair_vjp_a(gleft,gright);
+   gb[i]=al_pair_vjp_b(gleft,gright);
+ }
+ "#;

@@ -1,3 +1,4 @@
 /target/
 *.tmp
 /alpha_integration/
+/alpha_pair_integration/
