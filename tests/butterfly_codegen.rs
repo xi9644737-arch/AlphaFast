@@ -9,3 +9,10 @@
  assert_eq!(out,alphalang::compile_butterfly(source).unwrap());
  assert!(alphalang::compile_butterfly("print 1;").is_err());
 }
+
+#[test] fn alternative_warp_mapping_keeps_math_and_removes_shared_barriers(){
+ let source=include_str!("../examples/butterfly_fixed.alpha");let a=alphalang::compile_butterfly(source).unwrap();let b=alphalang::compile_butterfly_warp(source).unwrap();
+ assert_eq!(a.split("// Actual E01 fixed XOR").next(),b.split("__device__ __forceinline__ int bw_pair").next());
+ assert!(b.contains("v[r^(1<<(s-5))]"));assert!(b.contains("__shfl_xor_sync"));assert!(!b.contains("__syncthreads"));assert!(!b.contains("__shared__"));
+ assert!(b.contains("alphalang_butterfly_warp_bwd"));assert_eq!(b,alphalang::compile_butterfly_warp(source).unwrap());
+}

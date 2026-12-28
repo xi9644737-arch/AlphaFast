@@ -261,3 +261,64 @@ extern "C" __global__ __launch_bounds__(128) void alphalang_butterfly_bwd(const 
   }
 }
 "#;
+/// Alternative hardware mapping for the same fixed XOR mathematical graph.
+/// Each warp owns one row/group and four logical channels per lane. The two
+/// high XOR stages exchange registers within a lane; no shared-memory barrier.
+pub fn compile_butterfly_warp(src:&str)->Result<String,Error>{
+ let base=compile_butterfly(src)?;
+ let head=base.strip_suffix(BUTTERFLY_SCHEDULE).ok_or_else(||Error::new("butterfly schedule mismatch"))?;
+ Ok(format!("{head}{BUTTERFLY_WARP_SCHEDULE}"))
+}
+const BUTTERFLY_WARP_SCHEDULE:&str=r#"
+__device__ __forceinline__ int bw_pair(int c,int s){int bit=1<<s;return (c>>(s+1))*bit+(c&(bit-1));}
+__device__ __forceinline__ float bw_exchange(const float *v,int r,int s){return s<5?__shfl_xor_sync(0xffffffffu,v[r],1<<s):v[r^(1<<(s-5))];}
+__device__ __forceinline__ void bw_stage(float *v,const float*w,int s,int g,int lane){
+ float next[4];
+ #pragma unroll
+ for(int r=0;r<4;r++){
+   int c=lane+32*r,side=(c&(1<<s))!=0;float other=bw_exchange(v,r,s);const float*p=w+((g*7+s)*64+bw_pair(c,s))*4+side*2;
+   next[r]=al_butterfly_linear(side?other:v[r],side?v[r]:other,p[0],p[1]);
+ }
+ #pragma unroll
+ for(int r=0;r<4;r++)v[r]=next[r];
+}
+extern "C" __global__ __launch_bounds__(128) void alphalang_butterfly_warp_fwd(const float*x,const float*w,float*y,int N,int G){
+ int task=blockIdx.x*4+(threadIdx.x>>5),lane=threadIdx.x&31;if(task>=N*G)return;int row=task/G,g=task%G;
+ float v[4];
+ #pragma unroll
+ for(int r=0;r<4;r++)v[r]=x[row*128+lane+32*r];
+ #pragma unroll
+ for(int s=0;s<7;s++)bw_stage(v,w,s,g,lane);
+ #pragma unroll
+ for(int r=0;r<4;r++)y[task*128+lane+32*r]=v[r];
+}
+extern "C" __global__ __launch_bounds__(128) void alphalang_butterfly_warp_bwd(const float*x,const float*w,const float*dy,float*dw_parts,float*dx_parts,int N,int G){
+ int task=blockIdx.x*4+(threadIdx.x>>5),lane=threadIdx.x&31;if(task>=N*G)return;int row=task/G,g=task%G,step=N*G*64;
+ float v[4],saved[7][4],grad[4];
+ #pragma unroll
+ for(int r=0;r<4;r++){v[r]=x[row*128+lane+32*r];grad[r]=dy[task*128+lane+32*r];}
+ #pragma unroll
+ for(int s=0;s<7;s++){
+  #pragma unroll
+  for(int r=0;r<4;r++)saved[s][r]=v[r];
+  bw_stage(v,w,s,g,lane);
+ }
+ #pragma unroll
+ for(int s=6;s>=0;s--){
+  float next[4];
+  #pragma unroll
+  for(int r=0;r<4;r++){
+   int c=lane+32*r,side=(c&(1<<s))!=0,i=task*64+bw_pair(c,s);
+   float v0=saved[s][r],v1=bw_exchange(saved[s],r,s),other=bw_exchange(grad,r,s);
+   float a=side?v1:v0,b=side?v0:v1,ga=side?other:grad[r],gb=side?grad[r]:other;const float*p=w+((g*7+s)*64+bw_pair(c,s))*4;
+   int base=(s*4+side*2)*step+i;dw_parts[base]=al_butterfly_partial(grad[r],a);dw_parts[base+step]=al_butterfly_partial(grad[r],b);
+   float a0=al_butterfly_partial(ga,p[side]),a1=al_butterfly_partial(gb,p[2+side]);
+   if(s==0){dx_parts[(side*2)*step+i]=a0;dx_parts[(side*2+1)*step+i]=a1;}else next[r]=al_butterfly_join(a0,a1);
+  }
+  if(s>0){
+   #pragma unroll
+   for(int r=0;r<4;r++)grad[r]=next[r];
+  }
+ }
+}
+"#;
