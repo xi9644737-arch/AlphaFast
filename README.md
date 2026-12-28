@@ -1,7 +1,7 @@
 # AlphaLang / 阿尔法语言
-**v0.1.0 — CPU interpreter, deterministic, dependency-free Rust.**
+**v0.1.0 — deterministic CPU reference and experimental compiled C16 CUDA target.**
 
-A small numerical language for the modern signed-alpha relation, not a neural-model deployment or GPU compiler. AlphaLang evaluates pure relations, immutable bindings and explicit mutable state. The current operator is
+A small numerical language for the modern signed-alpha relation, not a complete neural-model deployment or general-purpose GPU compiler. AlphaLang evaluates pure relations, immutable bindings and explicit mutable state. The current operator is
 ```text
 a = tanh(q)
 alpha(a, k, s) = a*k + (1 - abs(a))*s
@@ -66,7 +66,7 @@ Function definitions are top-level only. The syntax is ASCII for identifiers and
 
 `cargo test` exercises signed extrema and zero identity, actual scalar/vector recurrence, shape/finite rejection, prefix causality, repeat/state, pure relations, assertion handling, parser negatives and a deterministic finite grid of bounded inputs. The grid is an empirical finite property test, not proof of unbounded continuous generalization.
 
-The language does **not** replace the user's Alpha model or its Rust/CUDA runtime. It has no optimizer, automatic differentiation, training, tensor kernel compiler, image decoder, GPU backend, filesystem effects, or production interoperability.
+The language does **not** replace the user's Alpha model or its Rust/CUDA runtime. The CPU reference has no optimizer, automatic differentiation, training, image decoder, filesystem effects, or production interoperability. The separate specialized C16 compiler target below emits actual CUDA kernels without adding these features to the reference interpreter.
 
 Next extensions, only after separate controlled implementation and review:
 1. Typed observation packets: a separate host adapter can map continuous visual regions or byte observations into typed finite numeric tensors, explicitly recording shape, mask and order. Never embed file paths, labels or answer identities as shortcuts; preserve input semantics and causal visibility.
@@ -74,7 +74,7 @@ Next extensions, only after separate controlled implementation and review:
 3. Content-addressed tests/cache: any future cache must key the complete source, imported dependencies, interpreter version, input content, and semantic options; tests must distinguish deterministic numeric conformance from fresh model training/evaluation. This version has no cache or imports, so no stale-cache claims.
 
 中文概述：这是可以实际运行的数值 DSL。它集中表达签名 α 运算、可组合纯关系与显式状态递推；当前只提供 CPU 参考解释器。所有数学测试与未来真实模型训练分离，既不证明模型能力提高，也不会读取或修改现役模型。
-## Experimental actual C16 GPU backend (not a performance result)
+## Experimental actual C16 GPU backend
 
 The reference interpreter remains useful for scalar semantics. The specialized compiler path now compiles the actual signed-alpha C16 work unit to CUDA, without pretending the interpreter itself accelerates a model.
 
@@ -96,4 +96,21 @@ grid = (B, 8, 1), block = (128, 1, 1), dynamic shared = 0
 
 Contiguous f32 x is [B,16,384] ordered q/k/r; b/z/out/dy [B,16,128]; previous state [B,128] with stride(0) supplied; tail/dt/dp [B,128]; history h/dh [B,16,64]. Null prev, h, dt are allowed; matching dp/dh must be supplied when corresponding input is non-null. The calling host must validate shapes, lengths, device, finite input contract and pointer ownership; the device kernel does not inspect array sizes. Only B>0 with matching geometry is supported. This interface saves b and z for backward and fuses surrounding preparation and gate computations into the scan boundaries.
 
-NVIDIA NVRTC must be installed (the tool accepts an explicit library path). The build receipt hashes the source relation program, compiled AlphaLang executable, generated CUDA, cubin, NVRTC library and compiler flags. No build cache is used. The build script uses Python standard-library ctypes only to invoke NVIDIA's compiler; it does not execute generated code or access model data. No GPU performance gain is claimed until an independent actual-model equivalence and end-to-end comparison passes.
+NVIDIA NVRTC must be installed (the tool accepts an explicit library path). The build receipt hashes the source relation program, compiled AlphaLang executable, generated CUDA, cubin, NVRTC library and compiler flags. No build cache is used. The build script uses Python standard-library ctypes only to invoke NVIDIA's compiler; it does not execute generated code or access model data. The independent actual-model equivalence and training ABBA comparison has now passed for this fixed C16 shape. See the measured result and limitations below.
+
+### Actual-model performance receipt
+
+On a real 693,376-parameter Alpha training model with CUDA Graph and the same
+initial state, real batches and optimizer, the generated C16 kernels
+reduced 32-step mean process wall time **5.3221 → 5.1643 s (−2.96%)** and
+hot compute **69.775 → 69.035 ms/step (−1.06%)**. All four alternating-run
+final weights matched exactly; the prior 3-step comparison matched **613/613
+files**. Graph nodes fell 33,878 → 32,726; measured peak allocation was
+unchanged at 857,360,384 bytes.
+
+These results are for one device and fixed shape, not a blanket improvement
+or model-accuracy claim. The existing model is unchanged. Read
+[ABI and reproducible integration instructions](docs/c16_native_abi.md)
+and the [anonymous actual measurements](docs/c16_training_abba_summary.json).
+The generic native adapter is in [include/c16_driver.hpp](include/c16_driver.hpp).
+No private model weights, paths, logs or datasets are committed.

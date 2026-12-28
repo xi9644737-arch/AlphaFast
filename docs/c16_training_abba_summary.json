@@ -1,0 +1,32 @@
+{
+  "schema": "alphalang_c16_actual_benchmark_summary_v1",
+  "backend": "c16 ABI v1, generated signed-alpha f32 CUDA forward/backward",
+  "hardware": "NVIDIA GeForce RTX 5060 Ti",
+  "reference": "existing fused preparation/gate and exact C16 scan, CUDA Graph enabled",
+  "candidate": "generated C16 fused preparation + scan + gate, CUDA Graph enabled",
+  "model_parameter_count": 693376,
+  "training_steps_per_run": 32,
+  "tensor_batch": {
+    "natural": [12, 1024],
+    "binding": [3, 512]
+  },
+  "design": "A1, B1, B2, A2; same actual initial weights, batches, optimizer, host binary and GPU; A=reference, B=generated",
+  "measurements": [
+    {"run":"A1","wall_seconds":5.3261081,"hot_ms_per_step":69.78430,"graph_seconds":4.7970759},
+    {"run":"B1","wall_seconds":5.1934156,"hot_ms_per_step":69.10925,"graph_seconds":4.6796424},
+    {"run":"B2","wall_seconds":5.1352732,"hot_ms_per_step":68.95985,"graph_seconds":4.6174283},
+    {"run":"A2","wall_seconds":5.3181437,"hot_ms_per_step":69.76600,"graph_seconds":4.8057939}
+  ],
+  "reference_graph_nodes":33878,
+  "candidate_graph_nodes":32726,
+  "peak_allocated_bytes_each":857360384,
+  "equal_final_weight_bytes_all_four":true,
+  "prior_equivalence_run_steps":3,
+  "prior_equivalence_files_byte_equal":613,
+  "source_relation_sha256":"a29449b8e8dadc4b6666d3ca5b844ab8af76fef73959bc92414f2244cd5e8415",
+  "generated_cuda_sha256":"108a854e386a4620fa410c6a522cee31c7e0d9d1b06146be8147a42c1475e86a",
+  "generated_cubin_sha256":"9386db2d44d343956093baa0bdedc0f51c9ada2a6854824e58af5e558f3fc8b2",
+  "nvrtc_flags":["--gpu-architecture=sm_120"],
+  "private_measurement_receipt_sha256":"cb01cfa45f55552301c4be929b787371c2b68db00c388ec1ed59c77ba532ec6a",
+  "scope":"One actual same-model GPU training design; no claim about all shapes, cards, inference, model quality or training stability. Raw private receipts, weights, data and machine paths intentionally excluded. Digest establishes identity for a holder of the original evidence, not public independent reproducibility."
+}
