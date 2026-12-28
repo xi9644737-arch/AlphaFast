@@ -32,3 +32,18 @@ const SOURCE:&str=include_str!("../examples/c16_fused.alpha");
     assert!(compile_c16(&SOURCE.replace("mul(a, k)","mul(a)")).is_err());
     assert!(compile_c16(&SOURCE.replace("mul(a, k)","1e100")).is_err());
 }
+
+#[test] fn recompute_b_storage_policy_is_explicit_and_preserves_original_relations(){
+ let original=compile_c16(SOURCE).unwrap();
+ let changed=alphalang::compile_c16_recompute_b(SOURCE).unwrap();
+ assert!(original.contains("b[i]=b0;b[i+1]=b1;"));
+ assert!(!changed.contains("b[i]"));
+ assert!(!changed.contains("b[i+"));
+ assert!(changed.contains("alphalang_c16_recompute_b_fwd("));
+ assert!(changed.contains("alphalang_c16_recompute_b_bwd("));
+ assert!(changed.contains("t<15?al_prepare_b(al_prepare_a(x[j+384])):0.f"));
+ assert!(changed.contains("al_backward_prior_p(du0,al_prepare_b(al_prepare_a(x[j])))"));
+ assert_eq!(original.split("struct ALPair").next(),changed.split("struct ALPair").next());
+ assert_eq!(changed,alphalang::compile_c16_recompute_b(SOURCE).unwrap());
+ assert!(alphalang::compile_c16_recompute_b("print 1;").is_err());
+}

@@ -3,3 +3,4 @@
 /alpha_integration/
 /alpha_pair_integration/
 /alpha_gemm_audit/
+/alpha_recompute_integration/

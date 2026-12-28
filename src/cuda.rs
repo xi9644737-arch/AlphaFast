@@ -56,7 +56,26 @@
     out.push_str(SCHEDULE);
     Ok(out)
  }
- // Fixed target [B,16,384] q/k/r, [B,16,128] state, [B,16,64] history.
+ /// C16 strict storage-policy candidate: keep immutable qkr and z, recompute
+/// the original scalar coefficient on its only backward uses. This changes
+/// storage, not the declared relations or the audited scan association.
+/// Distinct ABI symbols prevent accidentally passing a null b to old code.
+pub fn compile_c16_recompute_b(src:&str)->Result<String,Error>{
+   let mut out=compile_c16(src)?;
+   for (from,to) in [
+      ("alphalang_c16_fwd(","alphalang_c16_recompute_b_fwd("),
+      ("alphalang_c16_bwd(","alphalang_c16_recompute_b_bwd("),
+      ("   b[i]=b0;b[i+1]=b1;", "   // b is not saved; immutable x supplies the backward coefficient."),
+      ("ALPair p0={t<15?b[i+128]:0.f,gz0},p1={t<15?b[i+129]:0.f,gz1};", "ALPair p0={t<15?al_prepare_b(al_prepare_a(x[j+384])):0.f,gz0},p1={t<15?al_prepare_b(al_prepare_a(x[j+385])):0.f,gz1};"),
+      ("dp[n*128+c]=al_backward_prior_p(du0,b[i]);dp[n*128+c+1]=al_backward_prior_p(du1,b[i+1]);", "dp[n*128+c]=al_backward_prior_p(du0,al_prepare_b(al_prepare_a(x[j])));dp[n*128+c+1]=al_backward_prior_p(du1,al_prepare_b(al_prepare_a(x[j+1])));"),
+   ]{
+      if out.matches(from).count()!=1{return Err(Error::new("C16 storage policy schedule mismatch"));}
+      out=out.replacen(from,to,1);
+   }
+   Ok(out)
+}
+
+// Fixed target [B,16,384] q/k/r, [B,16,128] state, [B,16,64] history.
  // The floating value computations invoke functions generated from the source.
  const SCHEDULE:&str=r#"
  struct ALPair { float b,u; };
