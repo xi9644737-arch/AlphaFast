@@ -153,3 +153,7 @@ and no accuracy or universal inference improvement is claimed.
 ## Semantic compiler roadmap
 
 See [the measured roadmap and numerical contracts](docs/semantic_compiler_roadmap.md). A real-GPU probe rejects naive common-subexpression elimination of a duplicated normalization and query projection: mathematical equality is not strict floating-point forward/backward equality. No model weights were updated and no speed claim is made for the rejected rewrite.
+
+## Complete stable dense candidate
+
+The combined generated C16 + pair backend can now be reproduced from the verified stable dense source snapshot with a local build and explicit launcher. Direct actual 32-step AdamW ABBA against the original stable executable measured **−1.18% wall, −3.33% hot-step**, with all optimizer endpoints bit-identical and generation left on the preserved original path. See [the integration, build and true comparison](docs/dense_backend_integration.md). This is an opt-in execution candidate, not a model or production deployment change.

@@ -1,0 +1,103 @@
+{
+  "abba": {
+    "A1": {
+      "wall_seconds": 5.1575241,
+      "hot_median_s": 0.06991510000000023,
+      "peak_bytes": 857360384,
+      "graph_nodes": 33878,
+      "capture_setup_ms": 357.7112
+    },
+    "B1": {
+      "wall_seconds": 5.1157974,
+      "hot_median_s": 0.06762169999999967,
+      "peak_bytes": 857360384,
+      "graph_nodes": 31318,
+      "capture_setup_ms": 341.27819999999997
+    },
+    "B2": {
+      "wall_seconds": 5.1841492,
+      "hot_median_s": 0.06748770000000004,
+      "peak_bytes": 857360384,
+      "graph_nodes": 31318,
+      "capture_setup_ms": 340.0369
+    },
+    "A2": {
+      "wall_seconds": 5.2655165,
+      "hot_median_s": 0.06984070000000031,
+      "peak_bytes": 857360384,
+      "graph_nodes": 33878,
+      "capture_setup_ms": 357.5353
+    }
+  },
+  "summary": {
+    "wall_seconds": {
+      "baseline": 5.2115203,
+      "candidate": 5.1499733,
+      "change_pct": -1.1809797613184014
+    },
+    "hot_median_s": {
+      "baseline": 0.06987790000000027,
+      "candidate": 0.06755469999999986,
+      "change_pct": -3.324656293335093
+    },
+    "peak_bytes": {
+      "baseline": 857360384,
+      "candidate": 857360384,
+      "change_pct": 0.0
+    },
+    "graph_nodes": {
+      "baseline": 33878,
+      "candidate": 31318,
+      "change_pct": -7.556526359289217
+    },
+    "capture_setup_ms": {
+      "baseline": 357.62325,
+      "candidate": 340.65755,
+      "change_pct": -4.7440148256579935
+    }
+  },
+  "all_33_batch_and_final_endpoint_files_identical": true,
+  "all_32_loss_and_gradient_norm_rows_identical": true,
+  "three_step_full_file_equivalence_count": 613,
+  "optimizer_steps": 32,
+  "hot_definition": "median elapsed differences steps 3..31 includes optimizer and graph replay",
+  "scope": "actual stable modern dense 693376 parameters, fixed true parent, same real natural12\u00d71024 and binding3\u00d7512, native actual stable executable versus reproducibly built compiled C16+pair, exclusive RTX5060Ti; no new model performance supervision",
+  "receipt_sha256": "58982a123eb1ce0c86a724d28d69f83e3b3ff69043d479e6a865ac857bf2212d",
+  "generation_exact": {
+    "sample": {
+      "matched_files": 14,
+      "total_files_excluding_timing": 14,
+      "timing_file_excluded": true,
+      "all_non_timing_files_identical": true
+    },
+    "generate": {
+      "matched_files": 13,
+      "total_files_excluding_timing": 13,
+      "timing_file_excluded": true,
+      "all_non_timing_files_identical": true
+    }
+  },
+  "generation_scope": "same real two-row 640-byte prefix, 32-byte greedy and fixed-seed sample via original default incremental path; no timing claims",
+  "candidate_runtime_build_receipt": {
+    "schema": "alpha_fast_dense_backend_candidate_v1",
+    "original_snapshot_manifest_sha256": "1c8a69728e9d9b5f1af8fc68e0f454c010bfecf26c6d0f3efea440f6c7252b39",
+    "reviewed_patch_sha256": "60d27ad1c302d2f3bbd9da18843ad70d559bbc88bfc323e5b04037addded66a4",
+    "changed_source_normalized_sha256": {
+      "src/bin/torch_train.rs": "35c4d2612af1ed5bd316c5f3985a069f3a1046121d8cf2babacd374a16b97bf5",
+      "src/aten.rs": "e78eb081d8354dad70fb472772c56b79bd2218d7b8b04392675ea821766f31ce",
+      "fused.cpp": "c65365ad94d00c5f5c83dc00ce0f770a499d8b4736ec3d4960b8ef44fe54dcb1",
+      "native/new.cpp": "b444b8cd502ef16c050c7d3c26922ddeb33feaa04cca8ac1774b8d6c60db8bc1"
+    },
+    "built": true,
+    "runtime_artifact_sha256": {
+      "target/release/torch_train.exe": "8cc43f3895cbd8cb4b092d19ecd3d05f107872594489c163fc605c238755a6e1",
+      "native/alpha_torch_bridge.dll": "38b335cd278574cac0f24095dee78f2a7475a45b111f487aa401cdc81f7f6f33",
+      "native/graph.dll": "0a9ddfd6bea9385358720e2501758ffd6551f399861625d53407f4e2639303d0"
+    }
+  },
+  "stable_runtime_executable_sha256": "05610aec3218c2e1fb7410ff8198543cae2c189c99660edb5d875b9da736f052",
+  "generated_cubin_sha256": {
+    "c16": "9386db2d44d343956093baa0bdedc0f51c9ada2a6854824e58af5e558f3fc8b2",
+    "pair": "9f86131b82987245d608e5ddd4fa12e0f967d7da3cd3e1e3055c3d4ca0e6606d"
+  }
+}

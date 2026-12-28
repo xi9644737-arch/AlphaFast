@@ -1,0 +1,2 @@
+# Unified diff context lines intentionally include a leading space.
+tools/dense_c16_pair.patch -text -whitespace
