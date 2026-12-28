@@ -1,0 +1,57 @@
+{
+  "scope": "Same actual 693376-parameter FP32 real next-byte/binding model, same input/optimizer/seed, RTX5060Ti, CUDA Graph. C16 + pair with saved b versus C16 + pair recompute b, single 32-step ABBA.",
+  "raw_abba_anonymized": {
+    "A1": {
+      "wall_seconds": 5.0405044,
+      "hot_step_median_s": 0.06573714999999991,
+      "graph_elapsed": 4.525507,
+      "peak_bytes": 857360384
+    },
+    "B1": {
+      "wall_seconds": 5.0858441,
+      "hot_step_median_s": 0.06577330000000003,
+      "graph_elapsed": 4.5607274,
+      "peak_bytes": 836126720
+    },
+    "B2": {
+      "wall_seconds": 5.1211719,
+      "hot_step_median_s": 0.06572884999999973,
+      "graph_elapsed": 4.5943213,
+      "peak_bytes": 836126720
+    },
+    "A2": {
+      "wall_seconds": 5.0139657,
+      "hot_step_median_s": 0.06568930000000006,
+      "graph_elapsed": 4.5000721,
+      "peak_bytes": 857360384
+    }
+  },
+  "mean": {
+    "wall_seconds": {
+      "baseline": 5.02723505,
+      "recompute": 5.103508,
+      "relative_change_percent": 1.517194824618362
+    },
+    "hot_step_median_s": {
+      "baseline": 0.06571322499999999,
+      "recompute": 0.06575107499999988,
+      "relative_change_percent": 0.05759875580584328
+    },
+    "peak_bytes": {
+      "baseline": 857360384,
+      "recompute": 836126720,
+      "relative_change_percent": -2.476632276958579
+    },
+    "graph_elapsed": {
+      "baseline": 4.51278955,
+      "recompute": 4.57752435,
+      "relative_change_percent": 1.4344741602231315
+    }
+  },
+  "all_four_endpoints_bit_identical": true,
+  "three_step_all_files_bit_identical": 613,
+  "graph_nodes_both": 31318,
+  "peak_reduction_bytes": 21233664,
+  "candidate_recommendation": "optional memory-constrained path, not speed default; wall slower and hot indistinguishable",
+  "measurement_receipt_sha256": "1e83c830a8b0f6690da98e5ff1545f3ae9f860c5c4f66abea931cfa785feb1a0"
+}
