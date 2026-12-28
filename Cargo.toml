@@ -1,0 +1,13 @@
+[package]
+name = "alphalang"
+version = "0.1.0"
+edition = "2021"
+description = "A small, deterministic language for signed-alpha state relations"
+
+[lib]
+name = "alphalang"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alpha"
+path = "src/main.rs"
