@@ -1,0 +1,66 @@
+{
+  "benchmark": {
+    "A1": {
+      "wall_seconds": 5.1508831,
+      "hot_median_s": 0.06583390000000033,
+      "graph_elapsed_s": 4.5943795,
+      "peak_bytes": 857360384,
+      "graph_nodes": 31318
+    },
+    "B1": {
+      "wall_seconds": 5.7636812,
+      "hot_median_s": 0.07158219999999993,
+      "graph_elapsed_s": 5.1577651,
+      "peak_bytes": 778471424,
+      "graph_nodes": 32446
+    },
+    "B2": {
+      "wall_seconds": 5.3097236,
+      "hot_median_s": 0.07157610000000014,
+      "graph_elapsed_s": 4.7987323,
+      "peak_bytes": 778471424,
+      "graph_nodes": 32446
+    },
+    "A2": {
+      "wall_seconds": 5.0003535,
+      "hot_median_s": 0.0658306999999998,
+      "graph_elapsed_s": 4.4969414,
+      "peak_bytes": 857360384,
+      "graph_nodes": 31318
+    }
+  },
+  "summary": {
+    "wall_seconds": {
+      "baseline": 5.0756183,
+      "candidate": 5.536702399999999,
+      "relative_change_percent": 9.084294222833877
+    },
+    "hot_median_s": {
+      "baseline": 0.06583230000000007,
+      "candidate": 0.07157915000000004,
+      "relative_change_percent": 8.729529425525095
+    },
+    "graph_elapsed_s": {
+      "baseline": 4.54566045,
+      "candidate": 4.9782487,
+      "relative_change_percent": 9.516510411594869
+    },
+    "peak_bytes": {
+      "baseline": 857360384,
+      "candidate": 778471424,
+      "relative_change_percent": -9.201376862311383
+    },
+    "graph_nodes": {
+      "baseline": 31318,
+      "candidate": 32446,
+      "relative_change_percent": 3.6017625646592943
+    }
+  },
+  "hot_median_definition": "elapsed differences for step 3 to 31, excluding first two warm-up and capture step 2",
+  "parent_same": true,
+  "all_endpoints_equal": true,
+  "exact3_files_equal": 613,
+  "receipt_sha256": "576c302388d06f7b2b7c96cc27d9e59a6ea4a678ac8f4b5745f663420ce77140",
+  "scope": "Same real FP32 693376 parameters, natural 12\u00d71024 + binding 3\u00d7512, same optimizer, input/seed and CUDA Graph RTX5060Ti; generated C16+pair baseline, one 32-step ABBA. Strict history recompute changes storage only, not learned architecture.",
+  "recommendation": "Memory-constrained opt-in only; slower both hot and full wall, original default remains."
+}
