@@ -1,7 +1,7 @@
-# AlphaLang / 阿尔法语言
+# Alpha Fast / 阿尔法语言
 **v0.1.0 — deterministic CPU reference and experimental compiled C16 CUDA target.**
 
-A small numerical language for the modern signed-alpha relation, not a complete neural-model deployment or general-purpose GPU compiler. AlphaLang evaluates pure relations, immutable bindings and explicit mutable state. The current operator is
+A small numerical language for the modern signed-alpha relation, not a complete neural-model deployment or general-purpose GPU compiler. Alpha Fast (CLI/ABI compatibility name: AlphaLang) evaluates pure relations, immutable bindings and explicit mutable state. The current operator is
 ```text
 a = tanh(q)
 alpha(a, k, s) = a*k + (1 - abs(a))*s
@@ -149,3 +149,7 @@ Graph nodes **32,726 → 31,318**; allocated peak unchanged.
 [measured-profile/forward-traffic reasoning](docs/profile_history_pair_analysis.md).
 The two measured optimizations are not multiplied across separate runs,
 and no accuracy or universal inference improvement is claimed.
+
+## Semantic compiler roadmap
+
+See [the measured roadmap and numerical contracts](docs/semantic_compiler_roadmap.md). A real-GPU probe rejects naive common-subexpression elimination of a duplicated normalization and query projection: mathematical equality is not strict floating-point forward/backward equality. No model weights were updated and no speed claim is made for the rejected rewrite.

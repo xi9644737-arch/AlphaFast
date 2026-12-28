@@ -1,0 +1,534 @@
+{
+  "actual_loss": 1.0123767,
+  "optimizer_steps": 0,
+  "batch_byte_equal": true,
+  "comparisons": [
+    {
+      "site": "b12_len1024_lo1008",
+      "shapes": {
+        "v": [
+          12,
+          16,
+          128
+        ],
+        "full": [
+          12,
+          16,
+          384
+        ],
+        "query": [
+          12,
+          16,
+          64
+        ],
+        "vjp_order": "v,gamma,beta,weight,bias"
+      },
+      "LN": {
+        "total": 24576,
+        "bit_different": 0,
+        "max_abs": 0.0
+      },
+      "qkr_vs_query": {
+        "total": 12288,
+        "bit_different": 10944,
+        "max_abs": 2.384185791015625e-06
+      },
+      "VJP": {
+        "1": {
+          "v": {
+            "total": 24576,
+            "bit_different": 14916,
+            "max_abs": 7.275957614183426e-12
+          },
+          "gamma": {
+            "total": 128,
+            "bit_different": 92,
+            "max_abs": 3.8198777474462986e-11
+          },
+          "beta": {
+            "total": 128,
+            "bit_different": 96,
+            "max_abs": 2.9103830456733704e-11
+          },
+          "weight": {
+            "total": 49152,
+            "bit_different": 0,
+            "max_abs": 0.0
+          },
+          "bias": {
+            "total": 384,
+            "bit_different": 0,
+            "max_abs": 0.0
+          }
+        },
+        "2": {
+          "v": {
+            "total": 24576,
+            "bit_different": 24568,
+            "max_abs": 1.063472154783085e-08
+          },
+          "gamma": {
+            "total": 128,
+            "bit_different": 128,
+            "max_abs": 2.486922312527895e-08
+          },
+          "beta": {
+            "total": 128,
+            "bit_different": 128,
+            "max_abs": 2.87109287455678e-08
+          },
+          "weight": {
+            "total": 49152,
+            "bit_different": 8191,
+            "max_abs": 1.4784745872020721e-07
+          },
+          "bias": {
+            "total": 384,
+            "bit_different": 52,
+            "max_abs": 1.4551915228366852e-11
+          }
+        }
+      }
+    },
+    {
+      "site": "b12_len1024_lo16",
+      "shapes": {
+        "v": [
+          12,
+          16,
+          128
+        ],
+        "full": [
+          12,
+          16,
+          384
+        ],
+        "query": [
+          12,
+          16,
+          64
+        ],
+        "vjp_order": "v,gamma,beta,weight,bias"
+      },
+      "LN": {
+        "total": 24576,
+        "bit_different": 0,
+        "max_abs": 0.0
+      },
+      "qkr_vs_query": {
+        "total": 12288,
+        "bit_different": 10816,
+        "max_abs": 1.9073486328125e-06
+      },
+      "VJP": {
+        "1": {
+          "v": {
+            "total": 24576,
+            "bit_different": 14673,
+            "max_abs": 7.275957614183426e-12
+          },
+          "gamma": {
+            "total": 128,
+            "bit_different": 101,
+            "max_abs": 3.2741809263825417e-11
+          },
+          "beta": {
+            "total": 128,
+            "bit_different": 95,
+            "max_abs": 5.820766091346741e-11
+          },
+          "weight": {
+            "total": 49152,
+            "bit_different": 0,
+            "max_abs": 0.0
+          },
+          "bias": {
+            "total": 384,
+            "bit_different": 0,
+            "max_abs": 0.0
+          }
+        },
+        "2": {
+          "v": {
+            "total": 24576,
+            "bit_different": 24565,
+            "max_abs": 8.953065844252706e-09
+          },
+          "gamma": {
+            "total": 128,
+            "bit_different": 128,
+            "max_abs": 2.61206878349185e-08
+          },
+          "beta": {
+            "total": 128,
+            "bit_different": 128,
+            "max_abs": 3.109744284301996e-08
+          },
+          "weight": {
+            "total": 49152,
+            "bit_different": 8192,
+            "max_abs": 1.553562469780445e-07
+          },
+          "bias": {
+            "total": 384,
+            "bit_different": 43,
+            "max_abs": 5.820766091346741e-11
+          }
+        }
+      }
+    },
+    {
+      "site": "b12_len1024_lo512",
+      "shapes": {
+        "v": [
+          12,
+          16,
+          128
+        ],
+        "full": [
+          12,
+          16,
+          384
+        ],
+        "query": [
+          12,
+          16,
+          64
+        ],
+        "vjp_order": "v,gamma,beta,weight,bias"
+      },
+      "LN": {
+        "total": 24576,
+        "bit_different": 0,
+        "max_abs": 0.0
+      },
+      "qkr_vs_query": {
+        "total": 12288,
+        "bit_different": 10849,
+        "max_abs": 1.9073486328125e-06
+      },
+      "VJP": {
+        "1": {
+          "v": {
+            "total": 24576,
+            "bit_different": 14826,
+            "max_abs": 7.275957614183426e-12
+          },
+          "gamma": {
+            "total": 128,
+            "bit_different": 98,
+            "max_abs": 3.637978807091713e-11
+          },
+          "beta": {
+            "total": 128,
+            "bit_different": 98,
+            "max_abs": 2.9103830456733704e-11
+          },
+          "weight": {
+            "total": 49152,
+            "bit_different": 0,
+            "max_abs": 0.0
+          },
+          "bias": {
+            "total": 384,
+            "bit_different": 0,
+            "max_abs": 0.0
+          }
+        },
+        "2": {
+          "v": {
+            "total": 24576,
+            "bit_different": 24565,
+            "max_abs": 1.0034455044660717e-08
+          },
+          "gamma": {
+            "total": 128,
+            "bit_different": 128,
+            "max_abs": 4.572211764752865e-08
+          },
+          "beta": {
+            "total": 128,
+            "bit_different": 128,
+            "max_abs": 3.245622792746872e-08
+          },
+          "weight": {
+            "total": 49152,
+            "bit_different": 8191,
+            "max_abs": 9.383074939250946e-08
+          },
+          "bias": {
+            "total": 384,
+            "bit_different": 51,
+            "max_abs": 2.546585164964199e-11
+          }
+        }
+      }
+    },
+    {
+      "site": "b3_len512_lo16",
+      "shapes": {
+        "v": [
+          3,
+          16,
+          128
+        ],
+        "full": [
+          3,
+          16,
+          384
+        ],
+        "query": [
+          3,
+          16,
+          64
+        ],
+        "vjp_order": "v,gamma,beta,weight,bias"
+      },
+      "LN": {
+        "total": 6144,
+        "bit_different": 0,
+        "max_abs": 0.0
+      },
+      "qkr_vs_query": {
+        "total": 3072,
+        "bit_different": 2664,
+        "max_abs": 1.9073486328125e-06
+      },
+      "VJP": {
+        "1": {
+          "v": {
+            "total": 6144,
+            "bit_different": 3645,
+            "max_abs": 5.329070518200751e-15
+          },
+          "gamma": {
+            "total": 128,
+            "bit_different": 113,
+            "max_abs": 7.105427357601002e-14
+          },
+          "beta": {
+            "total": 128,
+            "bit_different": 117,
+            "max_abs": 4.263256414560601e-14
+          },
+          "weight": {
+            "total": 49152,
+            "bit_different": 0,
+            "max_abs": 0.0
+          },
+          "bias": {
+            "total": 384,
+            "bit_different": 0,
+            "max_abs": 0.0
+          }
+        },
+        "2": {
+          "v": {
+            "total": 6144,
+            "bit_different": 6139,
+            "max_abs": 4.861000491018785e-12
+          },
+          "gamma": {
+            "total": 128,
+            "bit_different": 128,
+            "max_abs": 1.3038459201197838e-11
+          },
+          "beta": {
+            "total": 128,
+            "bit_different": 128,
+            "max_abs": 1.2896350654045818e-11
+          },
+          "weight": {
+            "total": 49152,
+            "bit_different": 8192,
+            "max_abs": 6.964739895920502e-11
+          },
+          "bias": {
+            "total": 384,
+            "bit_different": 54,
+            "max_abs": 1.0658141036401503e-14
+          }
+        }
+      }
+    },
+    {
+      "site": "b3_len512_lo256",
+      "shapes": {
+        "v": [
+          3,
+          16,
+          128
+        ],
+        "full": [
+          3,
+          16,
+          384
+        ],
+        "query": [
+          3,
+          16,
+          64
+        ],
+        "vjp_order": "v,gamma,beta,weight,bias"
+      },
+      "LN": {
+        "total": 6144,
+        "bit_different": 0,
+        "max_abs": 0.0
+      },
+      "qkr_vs_query": {
+        "total": 3072,
+        "bit_different": 2675,
+        "max_abs": 1.9073486328125e-06
+      },
+      "VJP": {
+        "1": {
+          "v": {
+            "total": 6144,
+            "bit_different": 3676,
+            "max_abs": 2.6645352591003757e-15
+          },
+          "gamma": {
+            "total": 128,
+            "bit_different": 110,
+            "max_abs": 1.0658141036401503e-14
+          },
+          "beta": {
+            "total": 128,
+            "bit_different": 108,
+            "max_abs": 1.4210854715202004e-14
+          },
+          "weight": {
+            "total": 49152,
+            "bit_different": 0,
+            "max_abs": 0.0
+          },
+          "bias": {
+            "total": 384,
+            "bit_different": 0,
+            "max_abs": 0.0
+          }
+        },
+        "2": {
+          "v": {
+            "total": 6144,
+            "bit_different": 6141,
+            "max_abs": 2.801314735734195e-12
+          },
+          "gamma": {
+            "total": 128,
+            "bit_different": 128,
+            "max_abs": 5.524469770534779e-12
+          },
+          "beta": {
+            "total": 128,
+            "bit_different": 128,
+            "max_abs": 4.837019673686882e-12
+          },
+          "weight": {
+            "total": 49152,
+            "bit_different": 8190,
+            "max_abs": 1.7777779248717707e-11
+          },
+          "bias": {
+            "total": 384,
+            "bit_different": 49,
+            "max_abs": 3.552713678800501e-15
+          }
+        }
+      }
+    },
+    {
+      "site": "b3_len512_lo496",
+      "shapes": {
+        "v": [
+          3,
+          16,
+          128
+        ],
+        "full": [
+          3,
+          16,
+          384
+        ],
+        "query": [
+          3,
+          16,
+          64
+        ],
+        "vjp_order": "v,gamma,beta,weight,bias"
+      },
+      "LN": {
+        "total": 6144,
+        "bit_different": 0,
+        "max_abs": 0.0
+      },
+      "qkr_vs_query": {
+        "total": 3072,
+        "bit_different": 2749,
+        "max_abs": 2.384185791015625e-06
+      },
+      "VJP": {
+        "1": {
+          "v": {
+            "total": 6144,
+            "bit_different": 232,
+            "max_abs": 4.547473508864641e-13
+          },
+          "gamma": {
+            "total": 128,
+            "bit_different": 88,
+            "max_abs": 1.8189894035458565e-12
+          },
+          "beta": {
+            "total": 128,
+            "bit_different": 79,
+            "max_abs": 9.094947017729282e-13
+          },
+          "weight": {
+            "total": 49152,
+            "bit_different": 0,
+            "max_abs": 0.0
+          },
+          "bias": {
+            "total": 384,
+            "bit_different": 0,
+            "max_abs": 0.0
+          }
+        },
+        "2": {
+          "v": {
+            "total": 6144,
+            "bit_different": 384,
+            "max_abs": 3.9335645851679146e-10
+          },
+          "gamma": {
+            "total": 128,
+            "bit_different": 128,
+            "max_abs": 7.528342393925413e-10
+          },
+          "beta": {
+            "total": 128,
+            "bit_different": 128,
+            "max_abs": 5.325091478880495e-10
+          },
+          "weight": {
+            "total": 49152,
+            "bit_different": 8108,
+            "max_abs": 4.420598997967318e-09
+          },
+          "bias": {
+            "total": 384,
+            "bit_different": 37,
+            "max_abs": 4.547473508864641e-13
+          }
+        }
+      }
+    }
+  ],
+  "interpretation": "mode1 shared LN; mode2 shared LN plus first64 qkr. Local VJP true upstream from full real model.",
+  "model_fixture": "actual 693376-parameter FP32 model, same fixed parent and original first 12\u00d71024 natural plus 3\u00d7512 binding sequences as pair training comparison",
+  "parent_and_data_unchanged": true,
+  "gpu": "RTX 5060 Ti",
+  "scope": "full original forward/backward plus local branch VJP from captured actual upstream; no optimizer, no replacement training or speed claim"
+}
