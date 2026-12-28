@@ -1,0 +1,190 @@
+{
+  "abba": {
+    "A1": {
+      "wall_seconds": 6.3470955,
+      "hot_median_s": 0.07218809999999998,
+      "peak_bytes": 857360384,
+      "graph_nodes": 31318,
+      "capture_setup_ms": 599.4253000000001
+    },
+    "B1": {
+      "wall_seconds": 6.1607634,
+      "hot_median_s": 0.06840389999999985,
+      "peak_bytes": 924207104,
+      "graph_nodes": 31318,
+      "capture_setup_ms": 619.0647
+    },
+    "B2": {
+      "wall_seconds": 5.5856684,
+      "hot_median_s": 0.06806139999999994,
+      "peak_bytes": 924207104,
+      "graph_nodes": 31318,
+      "capture_setup_ms": 469.178
+    },
+    "A2": {
+      "wall_seconds": 6.0908715,
+      "hot_median_s": 0.07172339999999977,
+      "peak_bytes": 857360384,
+      "graph_nodes": 31318,
+      "capture_setup_ms": 492.1225
+    }
+  },
+  "summary": {
+    "wall_seconds": {
+      "baseline": 6.2189835,
+      "candidate": 5.8732159,
+      "change_pct": -5.559873249382319
+    },
+    "hot_median_s": {
+      "baseline": 0.07195574999999987,
+      "candidate": 0.0682326499999999,
+      "change_pct": -5.174152169909963
+    },
+    "peak_bytes": {
+      "baseline": 857360384,
+      "candidate": 924207104,
+      "change_pct": 7.796805316351074
+    },
+    "graph_nodes": {
+      "baseline": 31318,
+      "candidate": 31318,
+      "change_pct": 0.0
+    },
+    "capture_setup_ms": {
+      "baseline": 545.7739,
+      "candidate": 544.12135,
+      "change_pct": -0.3027902213718958
+    }
+  },
+  "all_33_batch_and_final_endpoint_files_identical": true,
+  "all_32_loss_and_gradient_norm_rows_identical": true,
+  "initial_three_step_full_file_equivalence_count": 613,
+  "initial_candidate_exit_nonzero_after_complete_output": true,
+  "lifecycle_repair_two_independent_runs_exit_zero_each_613_file_equal": true,
+  "peak_extra_bytes": 66846720,
+  "warnings_preserved": "AccumulateGrad producer stream mismatch, actual capture succeeded",
+  "optimizer_steps": 32,
+  "hot_definition": "median elapsed differences steps3..31 includes optimizer and graph replay",
+  "scope": "same actual stable dense 693376 FP32, same real 32 prior training batches, combined C16+pair, one stream vs original autograd branch placement with explicit fork/join; RTX5060Ti, no new model performance supervision",
+  "receipt_sha256": "ecb0dbdad69afdb2e8be9005c37b7b247206abcc062a1d77b78ea4098abbf3ce",
+  "actual_combined_single_stream_profile": {
+    "graph_count": 4,
+    "nodes_per_graph": 30558,
+    "streams": 1,
+    "graphs": [
+      {
+        "graph": 0,
+        "span_ms": 72.818365,
+        "branch_c16_boundaries": {
+          "alphalang_c16_fwd_B12": {
+            "n": 192,
+            "begin_ms": 0.038079,
+            "end_ms": 12.207444
+          },
+          "alphalang_c16_fwd_B3": {
+            "n": 96,
+            "begin_ms": 12.382066,
+            "end_ms": 16.57325
+          },
+          "alphalang_c16_bwd_B3": {
+            "n": 96,
+            "begin_ms": 16.714208,
+            "end_ms": 30.173734
+          },
+          "alphalang_c16_bwd_B12": {
+            "n": 192,
+            "begin_ms": 30.538562,
+            "end_ms": 72.708383
+          }
+        }
+      },
+      {
+        "graph": 1,
+        "span_ms": 65.986567,
+        "branch_c16_boundaries": {
+          "alphalang_c16_fwd_B12": {
+            "n": 192,
+            "begin_ms": 0.035423,
+            "end_ms": 10.985057
+          },
+          "alphalang_c16_fwd_B3": {
+            "n": 96,
+            "begin_ms": 11.154111,
+            "end_ms": 14.701686
+          },
+          "alphalang_c16_bwd_B3": {
+            "n": 96,
+            "begin_ms": 14.822261,
+            "end_ms": 25.79007
+          },
+          "alphalang_c16_bwd_B12": {
+            "n": 192,
+            "begin_ms": 26.139442,
+            "end_ms": 65.880136
+          }
+        }
+      },
+      {
+        "graph": 2,
+        "span_ms": 68.961157,
+        "branch_c16_boundaries": {
+          "alphalang_c16_fwd_B12": {
+            "n": 192,
+            "begin_ms": 0.033919,
+            "end_ms": 10.975489
+          },
+          "alphalang_c16_fwd_B3": {
+            "n": 96,
+            "begin_ms": 11.144447,
+            "end_ms": 14.690838
+          },
+          "alphalang_c16_bwd_B3": {
+            "n": 96,
+            "begin_ms": 14.811797,
+            "end_ms": 25.778967
+          },
+          "alphalang_c16_bwd_B12": {
+            "n": 192,
+            "begin_ms": 26.125043,
+            "end_ms": 68.85207
+          }
+        }
+      },
+      {
+        "graph": 3,
+        "span_ms": 68.742151,
+        "branch_c16_boundaries": {
+          "alphalang_c16_fwd_B12": {
+            "n": 192,
+            "begin_ms": 0.035231,
+            "end_ms": 10.978337
+          },
+          "alphalang_c16_fwd_B3": {
+            "n": 96,
+            "begin_ms": 11.148319,
+            "end_ms": 14.697462
+          },
+          "alphalang_c16_bwd_B3": {
+            "n": 96,
+            "begin_ms": 14.818229,
+            "end_ms": 25.78607
+          },
+          "alphalang_c16_bwd_B12": {
+            "n": 192,
+            "begin_ms": 26.136626,
+            "end_ms": 68.634728
+          }
+        }
+      }
+    ],
+    "total_gpu_kernel_ns": 364452689
+  },
+  "baseline_profile_sha256": "5ba0cc31f4790bbcd9e0dd3fdc55dcc38683ceb2c7fe1995adeb41ee2fb691a6",
+  "compiled_artifact_sha256": {
+    "target/release/torch_train.exe": "bd67655a96354c77a17c9fbbec42e754c1a7d878beb785718ac27364d8d7cecf",
+    "native/alpha_torch_bridge.dll": "e45f6cdf9924a1307cafc6e9761befca9ec0ba091338aa7bf9611def13f793df",
+    "native/graph.dll": "aa1b8551af1278bd2786170e41983acbf40b584d45f62e515636b3d5b7508465"
+  },
+  "source_patch_sha256": "917982fb3fdd431a5d63bc8f180f9fd7ef196ea32c516d6a1b6b63d90a04debd",
+  "decision": "opt-in speed-versus-memory candidate only, default single-stream unchanged; actual warning preserved; no generic race-free proof or inferred exact overlap claim"
+}
