@@ -119,7 +119,7 @@ def restore_course(a):
         pass
     elif previous['stage']=='02a imitate one sign' and not previous['passed']:
         pass
-    elif previous['stage'].startswith(('03a contextual expression','03b contextual direction')):
+    elif previous['stage'].startswith(('03a contextual expression','03b contextual direction','04a composite direction','04b partial consequence','04c modest sample growth')):
         pass
     else:raise ValueError('course transition is not appropriate')
     device='cuda' if torch.cuda.is_available() else 'cpu'

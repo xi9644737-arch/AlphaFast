@@ -83,3 +83,21 @@ They test the effect forecasts directly, beyond the output choice itself.
 Selected packet acquisition uses indexed gather and reduction only over
 actually selected samples; forward and gradient equivalence are checked.
 
+
+## Partial contribution and modest sample growth
+
+An actual useful partial movement and a completed intended movement are
+different outcomes. The existing brain effect readout learns both using
+real virtual listener replays of correct, wrong, incomplete and terminated
+expression paths. A finite readout correction uses the actual predicted
+states and observed consequences; ranking and calibration are reported
+separately. The held-out correct composition remains excluded from positive
+demonstrations.
+
+The user explicitly requested a modest sample-growth test. The learner
+continues through +12, +12, +24 independent composition scenes with unchanged
+mechanics and repeated non-training evaluation of the same retained set.
+The final independent set is separate. Record fitting and compositional
+transfer independently, and do not claim a generalization transition merely
+from perfect reproduction of new training examples.
+Research comparison: Power et al., Grokking, https://arxiv.org/abs/2201.02177.

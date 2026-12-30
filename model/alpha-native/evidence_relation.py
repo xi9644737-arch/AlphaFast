@@ -1041,11 +1041,16 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         Selected output tokens become available as own observations; the
         deterministic codec supplies text, not inferred meaning.
         """
+        prospective=self.prospective_expression_state(h,utterance_ids)
+        return torch.einsum('bixyz,kixyz->bk',prospective[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
+
+    def prospective_expression_state(self,h,utterance_ids):
+        # Same actual self-action dynamics used by free expression.
         prospective=h
         for j in range(utterance_ids.shape[1]):
             o=self.direction(utterance_ids[:,j])+self.action_delta
             prospective=self.observe_single(prospective,o)
-        return torch.einsum('bixyz,kixyz->bk',prospective[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
+        return prospective
 
     def expression_path(self,h,ids,*,completed):
         """Actual or teacher-demonstrated external action sequence.
@@ -1064,7 +1069,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         return dict(logprob=torch.stack(decisions).mean() if decisions else None,
                     final_effect=final,steps=effect_scores)
 
-    def learn_expression_loss(self,h,teacher_ids,actual_ids,*,semantic_success,actual_stopped):
+    def learn_expression_loss(self,h,teacher_ids,actual_ids,*,semantic_success,actual_stopped,actual_effect_quality=None):
         """Teacher imitation plus actual externally verified communication.
         Completion is semantic success AND a deliberate end, never just EOS.
         Real feedback changes the brain's shared action scores and predicted
@@ -1072,7 +1077,8 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         """
         teacher=self.expression_path(h,teacher_ids,completed=True)
         actual=self.expression_path(h,actual_ids,completed=actual_stopped)
-        target=h.new_tensor([[float(semantic_success),float(semantic_success and actual_stopped)]])
+        quality=semantic_success if actual_effect_quality is None else actual_effect_quality
+        target=h.new_tensor([[float(quality),float(semantic_success and actual_stopped)]])
         bce=torch.nn.functional.binary_cross_entropy_with_logits
         outcome=bce(actual['final_effect'],target)+bce(teacher['final_effect'],torch.ones_like(target))
         # Every demonstrated prefix can be continued. Only the demonstrated
