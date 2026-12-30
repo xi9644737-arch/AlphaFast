@@ -27,3 +27,31 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         residual=target-mv(X,b);a=unit(residual)
         t=self.duration.tanh()*residual.norm(dim=-1,keepdim=True)*br.norm(dim=-1,keepdim=True)/math.sqrt(self.k)
         return local_reorganize(open_flow(X,a,b,t)).flatten(1)
+
+    def consequence(self,h,ids):
+        """Joint log probability of a supplied actual outcome and its native continuation.
+        ids includes the terminal event if the outcome is complete. Only actual
+        nonterminal actions advance the relation field. This is the model's
+        conditional output law, not a calibrated posterior over latent hypotheses.
+        """
+        if ids.ndim!=2 or ids.shape[1]<1:raise ValueError("expected batch and outcome sequence")
+        if ids.shape[1]>1 and (ids[:,:-1]==0).any():raise ValueError("terminal must be last")
+        if ids.shape[1]==1:
+            logits=self.read(h)[:,None,:];hnext=h
+        else:
+            z,hnext,_=self.generated(ids[:,:-1],h)
+            logits=torch.cat((self.read(h)[:,None,:],z),1)
+        logmass=logits.log_softmax(-1).gather(-1,ids.unsqueeze(-1)).squeeze(-1)
+        if (ids[:,-1]!=0).any():
+            _,advanced,_=self.generated(ids[:,-1:],hnext)
+            hnext=torch.where((ids[:,-1]!=0).unsqueeze(-1),advanced,hnext)
+        return logmass.sum(-1),hnext,logits
+
+    def conditional_consequences(self,h,observations,outcomes):
+        """Compare actual alternative consequences under current conditions.
+        Temporary differentiable branches use the same field; no persistent
+        hypothesis, fixed semantic label, or separately learned relation table.
+        """
+        states=[self(q,h,True)[1] for q in observations]
+        matrix=torch.stack([torch.stack([self.consequence(s,y)[0] for y in outcomes],-1) for s in states],-2)
+        return matrix,states
