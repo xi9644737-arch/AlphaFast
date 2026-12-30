@@ -16,3 +16,7 @@ python model/alpha-native/check_math.py
 ```
 
 No pretrained weights, private corpus, personal conversation, or third-party working paper is bundled. Source is a research candidate, not a production or competent language model. It still had weak semantic transfer in actual sequential teaching. See the adjacent research notes for evidence and limitations.
+
+## Feedback correction
+
+The tenth research derivation emphasizes externally distinguishable consequences rather than hidden-coordinate similarity. Two models that both identify a bounded quantity may still disagree about the meaning of the bound; evidence must distinguish the alternatives. `feedback.py` implements the existing open relation tangent and a projected, finite-step guarded shared-parameter correction. It operates on caller-supplied verified training feedback, not a fixed evaluation set. `python model/alpha-native/check_feedback.py` checks the algebra. The projection only constrains provided outcome losses; it is not a guarantee of old competence or correct free generation.
