@@ -245,6 +245,50 @@ def normalized_readout_proposal(coordinates,features,target_logits,rtol=1e-9):
     info.update(beta=beta,norm=float(dW.norm()),normalization_error=abs(float(V[:256].norm())-16))
     return delta,info
 
+def compact_inverse_root(samples,ridge=.1):
+    """Return a compact application of the measured trace-scaled metric.
+    C=ridge*I+U.T@U; U has at most the number of sampled real events.
+    The only eigensolve is the event Gram, not the full parameter matrix.
+    """
+    n,d=samples.shape
+    sq=samples.square().sum()
+    if n==0 or float(sq)<=1e-25:return lambda x:x
+    U=samples*((1-ridge)*d/sq).sqrt()
+    e,Q=torch.linalg.eigh(U@U.T)
+    e=e.clamp_min(0)
+    a=ridge**.5;b=(ridge+e).sqrt()
+    # ((ridge+e)^(-1/2)-ridge^(-1/2))/e, evaluated without cancellation.
+    f=-1/(a*b*(a+b))
+    H=(Q*f)@Q.T
+    def apply(x):return x/a+((x@U.T)@H)@U
+    return apply
+
+class RealRecurrenceMetric:
+    """Paired actual recurrence inputs and output adjoints, no extra inference state."""
+    def __init__(self,model,limit=48):
+        self.model=model;self.limit=limit;self.rows=[];self.handle=None
+    def __enter__(self):
+        def hook(module,args,out):
+            if out.requires_grad:
+                x=args[0].detach().reshape(-1,args[0].shape[-1])
+                def capture(g):
+                    self.rows.append((x,g.detach().reshape(-1,g.shape[-1])))
+                out.register_hook(capture)
+        self.handle=self.model.rec.register_forward_hook(hook)
+        return self
+    def __exit__(self,*args):
+        self.handle.remove()
+    def operators(self,step):
+        if not self.rows:return None
+        x=torch.cat([a for a,b in self.rows]);y=torch.cat([b for a,b in self.rows])
+        ix=torch.where(y.square().sum(-1)>0)[0]
+        if not ix.numel():return None
+        # Draw evenly across observed active events; rotate the offset by step.
+        k=min(self.limit,ix.numel())
+        base=torch.arange(k,device=x.device)*ix.numel()//k
+        ix=ix[(base+step)%ix.numel()]
+        return compact_inverse_root(x[ix]),compact_inverse_root(y[ix])
+
 class EffectiveRelationOptimizer:
     """Momentum lives in explicit physical relation coordinates, never raw R.
 
@@ -257,21 +301,28 @@ class EffectiveRelationOptimizer:
     and the continuing state are left intact.
     """
     coordinate_system="effective_relation_block_v1"
-    def __init__(self,lr=.0015,beta1=.9,beta2=.98,trust=.6,protect_visual=True):
+    def __init__(self,lr=.0015,beta1=.9,beta2=.98,trust=.6,protect_visual=True,relation_geometry=False):
         self.lr,self.beta1,self.beta2,self.trust=lr,beta1,beta2,trust
-        self.protect_visual=protect_visual;self.moments={};self.steps=0
+        self.protect_visual=protect_visual;self.relation_geometry=relation_geometry;self.moments={};self.steps=0
     def state_dict(self):
         return dict(coordinate_system=self.coordinate_system,lr=self.lr,beta1=self.beta1,
                     beta2=self.beta2,trust=self.trust,protect_visual=self.protect_visual,
-                    steps=self.steps,moments=copy.deepcopy(self.moments))
+                    steps=self.steps,moments=copy.deepcopy(self.moments),relation_geometry=self.relation_geometry)
     def load_state_dict(self,state):
         if state['coordinate_system']!=self.coordinate_system:
             raise ValueError('incompatible moment coordinates; do not silently reinterpret')
         for k in ('lr','beta1','beta2','trust','protect_visual','steps','moments'):
             setattr(self,k,copy.deepcopy(state[k]))
+        self.relation_geometry=state.get('relation_geometry',False)
     def step(self, model, objective):
         c=ActionCoordinates(model)
-        loss=objective();old=float(loss.detach());g=c.row(loss,retain_graph=False).detach()
+        if self.relation_geometry:
+            with RealRecurrenceMetric(model) as metric:
+                loss=objective();old=float(loss.detach());g=c.row(loss,retain_graph=False).detach()
+            operators=metric.operators(self.steps)
+        else:
+            loss=objective();old=float(loss.detach());g=c.row(loss,retain_graph=False).detach()
+            operators=None
         if not torch.isfinite(g).all() or not torch.isfinite(loss):
             raise ValueError('nonfinite physical gradient')
         pieces=[];offset=0
@@ -301,7 +352,14 @@ class EffectiveRelationOptimizer:
                 w,w0=direction('readout_W',dw);o,o0=direction('input_O',do)
                 directions.append(torch.cat((w,o),-1));instant.append(torch.cat((w0,o0),-1))
             else:
-                d,d0=direction(name,gi);directions.append(d);instant.append(d0)
+                d,d0=direction(name,gi)
+                if i==c.a and operators is not None:
+                    right,left=operators
+                    def shape(v):
+                        z=left(right(v).T).T
+                        return z*(v.norm()/z.norm().clamp_min(1e-20))
+                    d,d0=shape(d),shape(d0)
+                directions.append(d);instant.append(d0)
         d=torch.cat([x.flatten() for x in directions])
         # Momentum may point uphill after novel feedback. Use the current
         # physically preconditioned gradient in that case.
