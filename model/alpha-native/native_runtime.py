@@ -222,19 +222,21 @@ def express_from_state(model,h,ready,*,limit=40):
     outputs=[[] for _ in range(h.shape[0])];stopped=[False]*h.shape[0]
     for _ in range(limit):
         z=model.read(h)
-        events=[]
+        events=[0]*len(outputs);active=[];options=[]
         for i,prefix in enumerate(outputs):
-            if stopped[i] or not ready[i]:events.append(0);continue
+            if stopped[i] or not ready[i]:continue
             legal,complete=prefix_legal(model,prefix)
-            raw=z[i].log_softmax(-1)
-            # All physically legal outgoing events compete. The codec
-            # only rejects invalid transport sequences; it supplies no
-            # semantic shortlist or hard-coded preferred character.
-            candidates=list(dict.fromkeys([int(k) for k in legal if k!=0]+([0] if complete else [])))
-            k=model.choose_expression(h[i:i+1],candidates,raw)
-            events.append(k)
-            if k==0:stopped[i]=True
-            else:prefix.append(k)
+            # All physically legal outgoing events compete, grouped only
+            # for actual parallel evaluation of independent previews.
+            active.append(i)
+            options.append(list(dict.fromkeys([int(k) for k in legal if k!=0]+([0] if complete else []))))
+        if active:
+            indices=torch.tensor(active,device=h.device)
+            chosen=model.choose_expression_batch(h.index_select(0,indices),options,z.index_select(0,indices).log_softmax(-1))
+            for i,k in zip(active,chosen):
+                events[i]=k
+                if k==0:stopped[i]=True
+                else:outputs[i].append(k)
         if all(done or not avail for done,avail in zip(stopped,ready)):break
         t=torch.tensor(events,device=h.device);nxt=model.observe_single(h,model.direction(t)+model.action_delta)
         h=torch.where((t!=0).reshape(h.shape[0], *([1]*(h.ndim-1))),nxt,h)

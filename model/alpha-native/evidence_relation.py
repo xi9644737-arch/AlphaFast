@@ -1090,22 +1090,31 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
                 decision=torch.nn.functional.softplus(actual['logprob']-teacher['logprob'])
         return imitate+.35*outcome+.35*decision,dict(meaning=float(target[0,0]),complete=float(target[0,1]),predicted=actual['final_effect'].detach().sigmoid().tolist()[0],imitation=float(imitate.detach()),outcome=float(outcome.detach()),decision=float(decision.detach()))
 
-    def choose_expression(self,h,legal,log_prob=None):
-        """Brain chooses meaning-bearing expression, including completion.
-        No shortlist or semantic operation belongs to the mouth interface.
-        The batch limit is a memory bound, not a restriction on candidates.
+    def choose_expression_batch(self,h,legal,log_prob=None):
+        """Same full physical action choice, batching independent previews.
+
+        Every transport-legal event is considered for the corresponding brain.
+        The chunk size is only a memory boundary; no semantic shortlist.
         """
-        if not legal:raise ValueError('no physically legal expression')
-        if log_prob is None:log_prob=self.read(h)[0].log_softmax(-1)
-        ids=torch.tensor(legal,dtype=torch.long,device=h.device)
+        if any(not group for group in legal):raise ValueError('no physically legal expression')
+        if log_prob is None:log_prob=self.read(h).log_softmax(-1)
+        row=torch.repeat_interleave(torch.arange(len(legal),device=h.device),torch.tensor([len(g) for g in legal],device=h.device))
+        ids=torch.tensor([k for group in legal for k in group],dtype=torch.long,device=h.device)
         parts=[]
-        for block in ids.split(48):
-            state=h.expand(len(block),*h.shape[1:])
-            consequence=self.predict_expression_effect(state,block[:,None])
+        for indices,block in zip(row.split(192),ids.split(192)):
+            consequence=self.predict_expression_effect(h.index_select(0,indices),block[:,None])
             quality=torch.nn.functional.logsigmoid(consequence[:,0])
             completion=torch.where(block==0,torch.nn.functional.logsigmoid(consequence[:,1]),torch.zeros_like(quality))
-            parts.append(log_prob[block]+quality+completion)
-        return int(ids[torch.cat(parts).argmax()].item())
+            parts.append(log_prob[indices,block]+quality+completion)
+        scores=torch.cat(parts);result=[];offset=0
+        for group in legal:
+            j=int(scores[offset:offset+len(group)].argmax())
+            result.append(int(group[j]));offset+=len(group)
+        return result
+
+    def choose_expression(self,h,legal,log_prob=None):
+        if log_prob is not None:log_prob=log_prob.reshape(1,-1)
+        return self.choose_expression_batch(h,[legal],log_prob)[0]
 
     def read(self,h):
         # Brain chooses external symbols through the shared language action

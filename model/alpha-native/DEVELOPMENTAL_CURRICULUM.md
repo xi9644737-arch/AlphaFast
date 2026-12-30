@@ -58,3 +58,14 @@ This is a deliberately narrow environment for the first communicative intent.
 Physical observation and earlier imitated signs are reviewed concurrently on
 new contexts. A learner may continue to later concrete meaning lessons even
 while single-sign reproduction remains imperfect; retain actual prior abilities.
+
+## Conditional physical context
+
+The next lesson keeps an object's x/y displacement unchanged while changing
+a visible horizontal or vertical rail vector. These two genuinely different
+physical contexts require different listener movement, with the intended
+word never supplied in autonomous use. Paired teacher experiences distinguish
+the conditional relationship. Previous horizontal-only scenes and numerical
+observation/imitated signs are concurrently reviewed. Candidate expression
+previews are batched across independent brain states; the complete set of
+transport-legal actions and the original consequence score remain unchanged.
