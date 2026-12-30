@@ -677,11 +677,13 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
         change=self.observation_phase_step(self.observation_features(h))
         return self.observation_phase(h)+change
 
-    def adaptive_observe(self,h,packet,lengths,*,sample=False,budget=None):
+    def adaptive_observe(self,h,packet,lengths,*,sample=False,budget=None,demonstration=None):
         """One physical observation policy, including repeated and finer reads.
 
         The controller sees current eye/brain state, physical extent, coverage
         and elapsed time only. Content is obtained *after* selecting a region.
+        Optional teacher demonstrations execute actual actions through this
+        same interface during training; they never control autonomous tests.
         A coarse read returns an ordered zeroth/first moment of quantized
         samples; precise singleton reads retain the original coordinate.
         Dwell is repeated processing of an actual observation, not a second
@@ -694,20 +696,25 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
         visits=torch.zeros_like(idx);finished=~valid.any(-1)
         cost=h.new_zeros(B);trace=[];actions=[];logps=[];gates=[]
         cursor=torch.zeros(B,device=h.device,dtype=torch.long)
-        def choose(logits):
+        def choose(logits,demonstrated=None):
             dist=torch.distributions.Categorical(logits=logits)
-            v=dist.sample() if sample else logits.argmax(-1)
+            if demonstrated is None:v=dist.sample() if sample else logits.argmax(-1)
+            else:
+                v=torch.as_tensor(demonstrated,dtype=torch.long,device=logits.device).expand(logits.shape[0])
+                if bool((~torch.isfinite(logits.gather(1,v[:,None]))).any()):raise ValueError('illegal teacher action')
             return v,dist.log_prob(v),dist.entropy()
         for tick in range(budget):
             if bool(finished.all()):break
             alive=~finished
             coverage=((visits>0)&valid).sum(-1).to(h.dtype)/lengths.clamp_min(1)
             meta=torch.stack((coverage,torch.full_like(coverage,tick/max(budget-1,1)),lengths.to(h.dtype).log1p()/8),-1)
-            raw=self.observation_action(torch.cat((self.observation_features(h),meta),-1))
+            features=torch.cat((self.observation_features(h),meta),-1)
+            raw=self.observation_action(features)
+            shown=demonstration[tick] if demonstration is not None and tick<len(demonstration) else {}
             mode,extent,precision,dwell=raw.split(3,-1)
             # No coverage prerequisite for stopping. The policy may learn
             # to stop from real prediction improvement and physical cost.
-            act,lp,ent=choose(mode);act=torch.where(alive,act,torch.full_like(act,2))
+            act,lp,ent=choose(mode,shown.get('mode'));act=torch.where(alive,act,torch.full_like(act,2))
             # Sequential next position is a neutral coordinate prior only;
             # it is independent of whether an address was ever observed.
             prior=pos.gather(1,cursor[:,None])
@@ -715,8 +722,8 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
             score,_,_=self.gaze_distribution(h,pos,safe,prior)
             # Every valid physical location, including previously observed
             # locations, remains legal. The decision depends on current state.
-            center,loclp,locent=choose(score)
-            width,wlp,we=choose(extent);prec,plp,pe=choose(precision);stay,dlp,de=choose(dwell)
+            center,loclp,locent=choose(score,shown.get('center'))
+            width,wlp,we=choose(extent,shown.get('width'));prec,plp,pe=choose(precision,shown.get('precision'));stay,dlp,de=choose(dwell,shown.get('stay'))
             radius=torch.where(width==0,0,torch.where(width==1,(lengths//4).clamp_min(1),lengths))
             looking=(act==0)&alive
             thinking=(act==1)&alive
@@ -749,7 +756,7 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
             cost=cost+physical
             logps.append((lp+looking.to(lp.dtype)*(loclp+wlp+plp+dlp))*alive)
             gates.append(gate);trace.append(h)
-            actions.append(dict(mode=act,position=center,radius=radius,precision=prec,dwell=stay+1,region=region,phase=angle,physical_cost=physical,look=looking,alive=alive,mode_logits=mode,entropy=(ent+looking*(locent+we+pe+de))*alive))
+            actions.append(dict(mode=act,position=center,radius=radius,width=width,precision=prec,dwell=stay+1,features=features,region=region,phase=angle,physical_cost=physical,look=looking,alive=alive,mode_logits=mode,entropy=(ent+looking*(locent+we+pe+de))*alive))
             finished=finished|((act==2)&alive)
         states=torch.stack(trace,1) if trace else h[:,None][:,:0]
         return dict(state=h,trace=states,actions=actions,logp=logps,cost=cost,visits=visits,finished=finished,gates=gates)

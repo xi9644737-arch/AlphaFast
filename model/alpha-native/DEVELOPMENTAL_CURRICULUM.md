@@ -1,0 +1,46 @@
+# Developmental curriculum for the single native Alpha field
+
+Educational inspiration:
+- Ministry of Education, 3–6-year-old learning and development guide:
+  https://www.moe.gov.cn/jyb_xwfb/xw_zt/moe_357/jyzt_2015nztzl/xueqianjiaoyu/yaowen/202104/W020210820338905908083.pdf
+- Ministry of Education, 2022 compulsory education Chinese-language curriculum:
+  https://www.moe.gov.cn/srcsite/A26/s8001/202204/W020220420582344386456.pdf
+
+This is an engineered curriculum inspired by observation, demonstration,
+practice, contextual understanding and expression, not a claim that the
+machine has a human developmental age.
+
+1. Physical observation. First identify actual simple signals, and voluntarily
+   stop after sufficient information. Then distinguish new physical directions,
+   changes, noise, and information requiring additional or finer observation.
+2. Imitation. Teacher presents one sign, then short ordered sign sequences and
+   simple utterances. Student attempts voluntary reproduction, learns use of
+   the passive codec and deliberate completion. No direct input-ID copying.
+3. Meaning. Use a real referent or action with independently observed
+   consequences; learn the same meaning across different expression and
+   contexts, and different meanings under changed conditions. Praise actual
+   successful communication, not glyph matches alone.
+4. Compositional application. Progress from concrete object and position to
+   condition, counts, relations, multi-step prediction and expression of new
+   solutions. Verify actual new consequences independent of training examples.
+
+The teacher's demonstrated physical action goes through the exact same
+acquisition and tensor eye-brain dynamics as the student's action. It is only
+supplied in a teaching interaction after an autonomous attempt. Autonomous
+course checks omit the demonstration. No separate imitation/meaning model or
+learnable mouth is introduced. Course progress is a single sequence of
+weights and optimizer state; historical snapshots and raw results are private.
+
+Before advancing to the next lesson, check voluntary completion, physical
+accuracy, actual communication, new contexts, resource cost, and real earlier
+abilities. If one is lost, teach both on newly acquired actual experiences
+instead of freezing internal coordinates or changing acceptance criteria.
+No bulk benchmark or memorized answer score is used as an ability claim.
+
+The experimental first lesson uses measured numerical signals repeated over
+several positions. One read is sufficient for that lesson only. The policy
+learns that choice from teacher trajectories, not an inference constraint.
+This does NOT establish selective acquisition for unknown diverse scenes.
+The first imitation lesson uses one directly supported external sign,
+initially six familiar signs, with different actual prior experiences.
+Unseen signs are examined separately from reproduction of demonstrated signs.
