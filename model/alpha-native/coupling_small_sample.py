@@ -19,11 +19,9 @@ def question_states(model,h,rows):
     seq=[torch.tensor(model.encode(x['input']),device=h.device) for x in rows]
     lengths=torch.tensor([len(x) for x in seq],device=h.device)
     ids=pad_sequence(seq,batch_first=True)
-    o=model.direction(ids);state=h.expand(len(seq),*h.shape[1:]);total=o.new_zeros(());count=o.new_zeros(())
-    for j in range(o.shape[1]):
-        nxt,gate=model.advance_with_gate(state,o[:,j]);valid=(lengths>j)[:,None]
-        state=torch.where(valid.reshape(state.shape[0],*([1]*(state.ndim-1))),nxt,state);total=total+(gate*valid).sum();count=count+valid.sum()*gate.shape[-1]
-    return state,total/count.clamp_min(1)
+    o=model.direction(ids);state=h.expand(len(seq),*h.shape[1:])
+    _,state,_,gate,_=model.observe_packet(state,o,lengths,read=False)
+    return state,gate
 
 
 def score(model,state,texts):
@@ -32,7 +30,7 @@ def score(model,state,texts):
     target=pad_sequence(ys,batch_first=True,padding_value=-100)
     feed=target[:,:-1].clamp_min(0)
     if feed.shape[1]:
-        _,_,trace=model.advance_directions(model.direction(feed)+model.action_delta,lengths,state,read=False)
+        _,_,trace=model.advance_generated_directions(model.direction(feed)+model.action_delta,lengths,state,read=False)
         logit=torch.cat((model.read(state)[:,None],model.read(trace)),1)
     else:logit=model.read(state)[:,None]
     valid=target!=-100

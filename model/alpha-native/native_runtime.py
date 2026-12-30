@@ -232,6 +232,31 @@ def respond(model, state, questions, limit=40):
     ids = pad_sequence(seq, batch_first=True).to(state.device)
     h = state.expand(len(seq), *state.shape[1:])
     _, h, _ = model.advance_directions(model.direction(ids), lengths, h, read=False)
+    # The multimode brain may predict an expression's external effect before
+    # choosing a legal outgoing event. The mouth only decodes those events.
+    if hasattr(model,'predict_expression_effect'):
+        outputs=[[] for _ in seq];stopped=[False]*len(seq)
+        for _ in range(limit):
+            z=model.read(h)
+            events=[]
+            for i,prefix in enumerate(outputs):
+                if stopped[i]:events.append(0);continue
+                legal,complete=prefix_legal(model,prefix)
+                raw=z[i].log_softmax(-1)
+                top=[legal[j] for j in z[i,legal].topk(min(2,len(legal))).indices.tolist()]
+                if complete:top.append(0)
+                ids=torch.tensor(top,device=h.device,dtype=torch.long)
+                prospective=h[i:i+1].expand(len(top),*h.shape[1:])
+                effect=model.predict_expression_effect(prospective,ids[:,None])
+                score=raw[ids]+torch.nn.functional.logsigmoid(effect[:,0])
+                score=score+torch.where(ids==0,torch.nn.functional.logsigmoid(effect[:,1]),torch.zeros_like(score))
+                k=top[int(score.argmax())];events.append(k)
+                if k==0:stopped[i]=True
+                else:prefix.append(k)
+            if all(stopped):break
+            t=torch.tensor(events,device=h.device);nxt=model.observe_single(h,model.direction(t)+model.action_delta)
+            h=torch.where((t!=0).reshape(h.shape[0], *([1]*(h.ndim-1))),nxt,h)
+        return [dict(answer=model.decode_bytes(x).decode('utf8','replace'),stopped=done,ids=x) for x,done in zip(outputs,stopped)]
     outputs = [[] for _ in seq]
     stopped = [False] * len(seq)
     full, _ = prefix_legal(model, [])
@@ -258,7 +283,8 @@ def respond(model, state, questions, limit=40):
         if all(stopped):
             break
         t = torch.tensor(events, device=h.device)
-        nxt = model.advance(h, model.direction(t) + model.action_delta)
+        event = model.direction(t) + model.action_delta
+        nxt = model.observe_single(h,event) if hasattr(model,"observe_single") else model.advance(h,event)
         h = torch.where((t != 0).reshape(h.shape[0], *([1]*(h.ndim-1))), nxt, h)
     return [
         dict(answer=model.decode_bytes(s).decode("utf8", "replace"), stopped=b, ids=s)

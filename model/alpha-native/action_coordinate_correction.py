@@ -434,3 +434,162 @@ def finite_descent_scale(old,slope,cap,trial):
             if best:break
             s*=.5
     return best,score,calls,(old-score)/(best*slope) if best else 0.
+
+class CoupledPhysicalCoordinates(ActionCoordinates):
+    """Astra effective input/readout chart plus a joint low-rank coupling map.
+
+    Coupling factor gauge is not a physical degree of freedom. Reconstruct its
+    tangent gradient in M=L R, learn M directly, and retract to rank r. Tensor
+    state fibers use the same parameters, so autograd already accumulates their
+    actual common response; never fabricate separate per-fiber weights.
+    """
+    def __init__(self,model):
+        super().__init__(model)
+        self.num=sum(p.numel() for p in self.params)
+        self.rank=getattr(model,'coupling_rank',0)
+        self.offsets=[];off=0
+        for p in self.params:self.offsets.append(off);off+=p.numel()
+        if self.rank:
+            outputs=[model.feedback_eye.weight,model.feedback_gate.weight,model.gaze_center.weight]
+            self.li=[next(i for i,p in enumerate(self.params) if p is x) for x in outputs]
+            self.ri=next(i for i,p in enumerate(self.params) if p is model.feedback_in.weight)
+            self.L=torch.cat([self.base[i] for i in self.li]).double();self.Rmap=self.base[self.ri].double()
+            self.M=self.L@self.Rmap
+            self.Lpinv=torch.linalg.pinv(self.L.T);self.Rpinv=torch.linalg.pinv(self.Rmap.T)
+            self.PL=self.Lpinv@self.L.T
+
+    def row(self,value,retain_graph=True):
+        raw=super().row(value,retain_graph)
+        if not self.rank:return raw
+        def block(i):return raw[self.offsets[i]:self.offsets[i]+self.params[i].numel()].view_as(self.params[i]).double()
+        gl=torch.cat([block(i) for i in self.li]);gr=block(self.ri)
+        left=self.Lpinv@gr;right=gl@self.Rpinv
+        physical=left+right-self.PL@right
+        # These factor gradients are already represented in the tangent map.
+        # Counting them again would depend on the arbitrary chosen factor basis.
+        raw=raw.clone()
+        for i in self.li+[self.ri]:raw[self.offsets[i]:self.offsets[i]+self.params[i].numel()]=0
+        return torch.cat((raw,physical.flatten().to(raw)))
+
+    @torch.no_grad()
+    def write(self,delta,scale=1.):
+        super().write(delta[:self.num],scale)
+        if not self.rank or scale==0:return
+        dM=delta[self.num:].reshape_as(self.M).double()
+        if not bool(dM.abs().any()):return
+        U,S,V=torch.linalg.svd(self.M+scale*dM,full_matrices=False)
+        root=S[:self.rank].clamp_min(0).sqrt()
+        L=U[:,:self.rank]*root[None,:]
+        R=root[:,None]*V[:self.rank]
+        start=0
+        for i in self.li:
+            n=self.params[i].shape[0];self.params[i].copy_(L[start:start+n].to(self.params[i]));start+=n
+        self.params[self.ri].copy_(R.to(self.params[self.ri]))
+
+
+class NativeDecisionOptimizer:
+    """Astra 14–16: true decision gaps, shared physical directions, and finite
+    acceptance. No hard protection of old answers or hidden geometry.
+    """
+    def __init__(self,trust=2.,target=.2):
+        self.trust=trust;self.target=target;self.steps=0
+
+    def state_dict(self):
+        return dict(coordinate_system='native_coupling_tangent_decisions_v1',trust=self.trust,target=self.target,steps=self.steps)
+
+    def step(self,model,evaluate):
+        c=CoupledPhysicalCoordinates(model)
+        objective,margins=evaluate()
+        # Actual weakest necessary decisions are included in the merit, not
+        # merely average language likelihood or projected internal error.
+        deficit=torch.relu(self.target-margins)
+        merit=objective+deficit.mean()
+        old=float(merit.detach());m0=margins.detach();g=c.row(merit,retain_graph=True).detach()
+        if not torch.isfinite(g).all():raise FloatingPointError('nonfinite action gradient')
+        p=-g*(.5*self.trust/g.norm().clamp_min(1e-12))
+        active=torch.where(m0<self.target)[0];j=[]
+        for i in active:j.append(c.row(margins[i],retain_graph=True).detach())
+        if j:
+            J=torch.stack(j);need=(self.target-m0[active])-J@p
+            correction,residual=minimum_inequality_step(J,need,sweeps=70);d=p+correction
+            predicted_unrepaired=float(residual.clamp_min(0).norm())
+        else:d=p;predicted_unrepaired=0.
+        if float(g@d)>=0:d=p
+        length=float(d.norm());d=d*min(1.,self.trust/max(length,1e-12));length=float(d.norm())
+        slope=-float(g@d)
+        def actual(s):
+            c.write(d,s)
+            with torch.no_grad():o,m=evaluate();v=o+torch.relu(self.target-m).mean()
+            return float(v)
+        try:
+            scale,new,calls,ratio=finite_descent_scale(old,slope,1.,actual)
+            c.write(d,scale)
+            if scale>0:
+                self.steps+=1
+                if ratio>.75 and scale>.8:self.trust=min(12.,self.trust*1.5)
+                elif ratio<.2:self.trust=max(.25,self.trust*.7)
+            else:self.trust=max(.25,self.trust*.5)
+            with torch.no_grad():newobjective,newmargin=evaluate()
+        except BaseException:
+            c.write(d,0.);raise
+        return dict(accepted=bool(scale),old=old,new=new,objective_before=float(objective.detach()),objective_after=float(newobjective),initial_worst=float(m0.min()),final_worst=float(newmargin.min()),complete_before=int((m0>0).sum()),complete_after=int((newmargin>0).sum()),active=len(j),predicted_residual=predicted_unrepaired,actual_norm=length*scale,trust=self.trust,trials=calls)
+
+
+class MultimodeGradientOptimizer:
+    """Conventional gradient optimization in effective coordinates, with
+    covariance factors on the actual internal tensor modes (not eight
+    scalar optimizers). Physical input/readout compensation is preserved.
+    Mode matrices are only 2x2 and all tensor axes share the same rule.
+    """
+    tensor_axes={'tensor_feedback':3,'tensor_eye_input':3,'tensor_eye_feedback':3,
+                 'tensor_eye_output':3,'tensor_target':1,'tensor_phase':2,
+                 'tensor_brain_read':3,'tensor_expression_effect':3}
+    def __init__(self,lr=.0003,beta1=.9,beta2=.98):
+        self.lr=lr;self.beta1=beta1;self.beta2=beta2;self.steps=0;self.moments={}
+
+    def state_dict(self):return dict(coordinate_system='multimode_effective_gradient_v1',lr=self.lr,beta1=self.beta1,beta2=self.beta2,steps=self.steps,moments=copy.deepcopy(self.moments))
+
+    @torch.no_grad()
+    def _direction(self,name,g,axes):
+        t=self.steps+1
+        old=self.moments.get(name)
+        m0=torch.zeros_like(g) if old is None else old['m']
+        m=self.beta1*m0+(1-self.beta1)*g
+        if not axes:
+            v0=torch.zeros_like(g) if old is None else old['v']
+            v=self.beta2*v0+(1-self.beta2)*g.square()
+            self.moments[name]=dict(m=m,v=v)
+            return -(m/(1-self.beta1**t))/((v/(1-self.beta2**t)).sqrt()+1e-8)
+        v0=g.new_zeros(()) if old is None else old['v']
+        v=self.beta2*v0+(1-self.beta2)*g.square().mean()
+        direction=(m/(1-self.beta1**t))/((v/(1-self.beta2**t)).sqrt()+1e-8)
+        original_norm=direction.norm();covariances=[]
+        for k,axis in enumerate(range(g.ndim-axes,g.ndim)):
+            # Contract every other tensor coordinate. Off-diagonal covariance
+            # retains joint update information across the internal axis.
+            G=g.movedim(axis,-1).reshape(-1,g.shape[axis]);C=G.T@G/max(len(G),1)
+            prev=torch.zeros_like(C) if old is None else old['C'][k]
+            C=self.beta2*prev+(1-self.beta2)*C;covariances.append(C)
+            scale=C.diagonal().mean().clamp_min(1e-20)
+            A=C/scale+torch.eye(C.shape[0],device=C.device,dtype=C.dtype)*.1
+            eig,Q=torch.linalg.eigh(A);P=(Q*eig.clamp_min(.1).pow(-.5/axes))@Q.T
+            direction=(direction.movedim(axis,-1)@P).movedim(-1,axis)
+        self.moments[name]=dict(m=m,v=v,C=covariances)
+        direction=direction*(original_norm/direction.norm().clamp_min(1e-20))
+        if float((direction*g).sum())<0:direction=g/(g.square().mean().sqrt()+1e-8)
+        return -direction
+
+    def step(self,model,objective):
+        c=ActionCoordinates(model);loss=objective();raw=c.row(loss,retain_graph=False)
+        if not torch.isfinite(raw).all():raise FloatingPointError('nonfinite tensor gradient')
+        names={id(p):n for n,p in model.named_parameters()};pieces=[];off=0
+        for i,p in enumerate(c.params):
+            g=raw[off:off+p.numel()].view_as(p);off+=p.numel();name=names[id(p)]
+            if i==c.c:
+                dw,do=g.split((c.d,model.m+model.k),-1)
+                step=torch.cat((self._direction('readout_W',dw,0),self._direction('input_O',do,0)),-1)
+            else:step=self._direction(name,g,self.tensor_axes.get(name,0))
+            pieces.append(step.flatten())
+        change=torch.cat(pieces)*self.lr
+        c.write(change);self.steps+=1
+        return dict(loss=float(loss.detach()),norm=float(change.norm()),tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))

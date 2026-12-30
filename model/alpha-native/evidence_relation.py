@@ -455,7 +455,7 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
     eye_dim=120
     brain_dim=360
 
-    def __init__(self,symbols=(),condition_rank=0,normalization_reference_m=40,coupling_rank=0,gaze=False):
+    def __init__(self,symbols=(),condition_rank=0,normalization_reference_m=40,coupling_rank=16,gaze=True):
         super().__init__(symbols,rel_m=20,normalization_reference_m=normalization_reference_m,condition_rank=condition_rank)
         a=self.m+self.k
         # A nonsemantic orthonormal physical encoding, used only to initialize
@@ -464,8 +464,7 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
         basis=torch.linalg.qr(torch.randn(120,a,generator=generator,dtype=torch.float64)).Q.float()
         self.register_buffer('eye_basis',basis)
         self.coupling_rank=coupling_rank
-        self.gaze_enabled=gaze
-        if gaze and not coupling_rank:raise ValueError("gaze shares learned low-rank feedback modes")
+        self.gaze_enabled=True
         if coupling_rank:
             # Joint low-rank feedback: eye correction and transmission share
             # the same learned modes of the entire continuous field.
@@ -481,9 +480,9 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
         self.extra_transfer=nn.Linear(40,a,bias=False)
         self.extra_language=nn.Linear(40,self.vocab_size,bias=False)
         self.future_readout=nn.Linear(360,a)
-        if gaze:
-            self.gaze_center=nn.Linear(coupling_rank,1)
-            self.gaze_brain_mix=nn.Parameter(torch.tensor(-1.0986122887))
+        self.gaze_center=nn.Linear(coupling_rank if coupling_rank else 480,1)
+        self.gaze_brain_mix=nn.Parameter(torch.tensor(-1.0986122887))
+        self.position_effect=nn.Linear(2,a,bias=False)
         with torch.no_grad():
             if coupling_rank:
                 self.feedback_in.weight.normal_(std=.02)
@@ -496,6 +495,8 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
             self.extra_target.weight.normal_(std=.01);self.extra_transfer.weight.normal_(std=.001)
             self.extra_language.weight.zero_()
             self.future_readout.weight.zero_();self.future_readout.bias.zero_()
+            self.gaze_center.weight.normal_(std=.001);self.gaze_center.bias.zero_()
+            self.position_effect.weight.zero_()
 
     def tensorize(self,h,shape=(2,2,2),perturb=0.,seed=480):
         """Lift each of 480 real entries to an order-three tensor. No new
@@ -542,34 +543,75 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
         if h.shape[-1]!=self.state_dim:raise ValueError('expected one 480-dimensional state')
         return h[...,:120],h[...,120:440],h[...,440:]
 
-    def gaze_distribution(self,h,positions,available=None):
-        """Choose a physical observation location BEFORE reading its contents.
+    def gaze_distribution(self,h,positions,available=None,prior=None):
+        """The sole observation choice, with relative physical addresses.
 
-        Both eye and brain have independent contributions through their shared
-        low-rank modes. The brain contribution is a learnable bounded mixture.
-        positions are relative physical locations, never per-sample memory IDs.
+        A causal next-available location is a prior, not an independent
+        sequential processing route. The same learned eye/brain correction
+        may choose that location or a different one. No unseen content enters
+        the position score. Tensor fibers share one physical gaze.
         """
-        if not self.gaze_enabled:raise ValueError('gaze not enabled')
-        eye,b,extra=self.split_field(h)
-        W=self.feedback_in.weight
-        e=torch.nn.functional.linear(eye,W[:,:120])
-        brain=torch.nn.functional.linear(torch.cat((b,extra),-1),W[:,120:])
-        mix=self.gaze_brain_mix.sigmoid()
-        center=self.gaze_center((1-mix)*e+mix*brain).tanh()
+        if h.ndim>2:
+            flat,shape,n=self._tensor_components(h);b=h.shape[0]
+            pp=positions[:,None,:].expand(b,n,-1).reshape(b*n,-1)
+            rr=None if prior is None else prior[:,None,:].expand(b,n,-1).reshape(b*n,-1)
+            _,cc,mix=self.gaze_distribution(flat,pp,None,rr)
+            center=cc.reshape(b,n,1).mean(1)
+        else:
+            eye,b,extra=self.split_field(h);brain=torch.cat((b,extra),-1)
+            if self.coupling_rank:
+                W=self.feedback_in.weight
+                e=torch.nn.functional.linear(eye,W[:,:120]);br=torch.nn.functional.linear(brain,W[:,120:])
+            else:
+                e=torch.cat((eye,eye.new_zeros((eye.shape[0],360))),-1)
+                br=torch.cat((eye.new_zeros(eye.shape),brain),-1)
+            mix=self.gaze_brain_mix.sigmoid()
+            shift=self.gaze_center((1-mix)*e+mix*br).tanh()
+            center=shift if prior is None else (prior+2*shift).clamp(-1,1)
         score=-12*(positions-center).square()
         if available is not None:score=score.masked_fill(~available,-torch.inf)
         return score,center,mix
 
-    def select_observation(self,h,packet,positions,available=None,*,sample=False):
-        """Only the selected external row reaches the eye; all other rows
-        remain unread, and the selected eye result is then transmitted normally.
-        """
-        scores,center,mix=self.gaze_distribution(h,positions,available)
+    def select_observation(self,h,packet,positions,available=None,*,sample=False,prior=None):
+        """Only the selected data become visible to the eye and then brain."""
+        scores,center,mix=self.gaze_distribution(h,positions,available,prior)
         choice=(torch.distributions.Categorical(logits=scores).sample() if sample else scores.argmax(-1))
         value=packet.gather(1,choice[:,None,None].expand(-1,1,packet.shape[-1])).squeeze(1)
-        eye=self.receive_eye(h,value)
-        nxt,gate,_=self.couple_brain(eye)
+        coord=positions.gather(1,choice[:,None]);size=coord.new_full(coord.shape,math.log1p(packet.shape[1]))
+        value=value+self.position_effect(torch.cat((coord,size),-1))
+        nxt,gate=self.advance_with_gate(h,value)
         return nxt,choice,scores,center,mix,gate
+
+    def observe_packet(self,h,o,lengths,*,read=True):
+        """Unified active observation of an ordered available packet.
+
+        Physical availability and the current state determine each choice.
+        Sequential order is the neutral initial prior, never a special
+        forward path. Each selected observation is immediately processed by
+        eye and offered to brain; no hidden raw packet bypass.
+        """
+        n=o.shape[1];idx=torch.arange(n,device=o.device)[None,:].expand(o.shape[0],-1)
+        available=idx<lengths[:,None]
+        pos=2*idx.to(o.dtype)/(lengths[:,None]-1).clamp_min(1)-1
+        states=[];choices=[];total=o.new_zeros(());count=o.new_zeros(())
+        for _ in range(n):
+            alive=available.any(-1)
+            safe=available.clone();safe[:,0]|=~alive
+            first=idx.masked_fill(~safe,n).min(-1).values
+            prior=pos.gather(1,first[:,None])
+            nxt,choice,scores,center,mix,gate=self.select_observation(h,o,pos,safe,prior=prior)
+            h=torch.where(alive.reshape(h.shape[0],*([1]*(h.ndim-1))),nxt,h)
+            available=available.scatter(1,choice[:,None],False)
+            total=total+(gate*alive[:,None]).sum();count=count+alive.sum()*gate.shape[-1]
+            states.append(h);choices.append(choice)
+        trace=torch.stack(states,1) if states else h.new_empty((h.shape[0],0,*h.shape[1:]))
+        return self.read(trace) if read else None,h,trace,total/count.clamp_min(1),choices
+
+    def observe_single(self,h,o):
+        # A freshly emitted self-action is the only currently visible event;
+        # it still uses exactly the same selection/eye/brain path.
+        pos=o.new_zeros((o.shape[0],1))
+        return self.select_observation(h,o[:,None,:],pos)[0]
 
     def receive_eye(self,h,o):
         """Input is first processed *within the eye*. No brain coordinate is changed.
@@ -666,15 +708,23 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
         return self.advance_directions(o,torch.full((o.shape[0],),o.shape[1],device=o.device),h) if details else self.advance_directions(o,torch.full((o.shape[0],),o.shape[1],device=o.device),h)[0]
 
     def advance_directions(self,o,lengths,h,read=True):
+        return self.observe_packet(h,o,lengths,read=read)[:3]
+
+    def advance_generated_directions(self,o,lengths,h,read=True):
         states=[]
         for j in range(o.shape[1]):
-            nxt=self.advance(h,o[:,j]);valid=(j<lengths).reshape(h.shape[0],*([1]*(h.ndim-1)))
+            nxt=self.observe_single(h,o[:,j]);valid=(j<lengths).reshape(h.shape[0],*([1]*(h.ndim-1)))
             h=torch.where(valid,nxt,h);states.append(h)
         trace=torch.stack(states,1) if states else h.new_empty((h.shape[0],0,*h.shape[1:]))
         return self.read(trace) if read else None,h,trace
 
+    def generated(self,x,h):
+        o=self.direction(x)+self.action_delta
+        lengths=torch.full((o.shape[0],),o.shape[1],device=o.device)
+        return self.advance_generated_directions(o,lengths,h)
 
-def migrate_coupled_eye_brain(parent, initial_state, coupling_rank=0,gaze=False):
+
+def migrate_coupled_eye_brain(parent, initial_state, coupling_rank=16,gaze=True):
     """Copy inherited native parameters, expand the evolving field without
     introducing a second learned model. Does not overwrite the parent."""
     candidate=CoupledEyeBrainAlpha(parent.symbols,parent.condition_rank,parent.normalization_reference_m,coupling_rank=coupling_rank,gaze=gaze).to(parent.code)
@@ -686,3 +736,179 @@ def migrate_coupled_eye_brain(parent, initial_state, coupling_rank=0,gaze=False)
     for attr in ('eye_mix','residual_transport_strength','endpoint_transport_mix','endpoint_innovation_mix','curvature_transport_mix','closed_exposure_mix'):
         setattr(candidate,attr,getattr(parent,attr))
     return candidate,candidate.initial(initial_state)
+
+
+class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
+    """Genuine multilinear relation field, not eight scalar state copies.
+
+    A tensor X[i,j,a,b,c] is matricized as X[(i,a),(j,b,c)]. The native
+    Riccati contraction G-X G^T X sums over the compound indices; hence one
+    changed internal component can affect other tensor components. No axis
+    is assigned a semantic role. The chosen matricization is an explicit
+    testable algebraic representation, not a claim of uniqueness.
+    """
+    def __init__(self,symbols=(),condition_rank=0,normalization_reference_m=40,coupling_rank=16):
+        super().__init__(symbols,condition_rank,normalization_reference_m,coupling_rank,True)
+        r=coupling_rank;a=self.m+self.k
+        def tparam(*shape):return nn.Parameter(torch.randn(*shape)*.002)
+        self.tensor_feedback=tparam(r,480,2,2,2)
+        self.tensor_eye_input=tparam(120,a,2,2,2)
+        self.tensor_eye_feedback=tparam(120,r,2,2,2)
+        self.tensor_eye_output=tparam(a,120,2,2,2)
+        self.tensor_target=tparam(45,r,2)
+        self.tensor_phase=tparam(8,r,2,2)
+        self.tensor_brain_read=tparam(2,2,2)
+        # Brain predictions of real communicative consequences; the mouth
+        # itself remains a deterministic codec, never a semantic learner.
+        self.tensor_expression_effect=tparam(2,360,2,2,2)
+        self.expression_effect_bias=nn.Parameter(torch.zeros(2))
+        self.tensor_exposure=nn.Linear(r,1)
+        self.register_buffer('tensor_unit',torch.zeros(2,2,2))
+        self.tensor_unit[0,0,0]=1
+        self.initialize_tensor_coordinates()
+
+    @torch.no_grad()
+    def initialize_tensor_coordinates(self):
+        self.tensor_feedback[...,0,0,0].copy_(self.feedback_in.weight)
+        self.tensor_eye_input[...,0,0,0].copy_(self.eye_basis)
+        self.tensor_eye_feedback[...,0,0,0].copy_(self.feedback_eye.weight)
+        self.tensor_eye_output[...,0,0,0].copy_(self.eye_output.weight)
+        self.tensor_brain_read[0,0,0]=1
+        self.tensor_exposure.weight.zero_();self.tensor_exposure.bias.fill_(0.)
+        self.feedback_gate.bias.fill_(2.2)
+
+    def tensorize(self,h,shape=(2,2,2),perturb=0.,seed=480):
+        if tuple(shape)!=(2,2,2):raise ValueError('current native tensor candidate uses three axes of length two')
+        return h[...,None,None,None]*self.tensor_unit
+
+    def tensor_features(self,h):
+        return torch.einsum('bixyz,rixyz->br',h,self.tensor_feedback)
+
+    def brain_projection(self,h):
+        return torch.einsum('...ixyz,xyz->...i',h,self.tensor_brain_read)
+
+    def receive_eye(self,h,o):
+        if h.shape[1:]!=(480,2,2,2):raise ValueError('multimode candidate needs a 480-position tensor field')
+        f=self.tensor_features(h)
+        v=torch.einsum('bo,ioxyz->bixyz',o,self.tensor_eye_input)+torch.einsum('br,irxyz->bixyz',f,self.tensor_eye_feedback)
+        e=.5*v/(1+v.square().sum((1,2,3,4),keepdim=True)).sqrt()
+        return torch.cat((e,h[:,120:]),1)
+
+    def eye_result(self,h):
+        E=h[:,:120];den=(.25-E.square().sum((1,2,3,4),keepdim=True)).clamp_min(1e-10).sqrt()
+        return torch.einsum('bixyz,oixyz->bo',E/den,self.tensor_eye_output)
+
+    def transmission(self,h):
+        # Smooth continuous directional selection is trainable away from hard
+        # clamp saturation. Explicit zero/full transfer can still be requested.
+        return self.feedback_gate(self.tensor_features(h)).sigmoid()
+
+    def gaze_distribution(self,h,positions,available=None,prior=None):
+        eye=torch.einsum('bixyz,rixyz->br',h[:,:120],self.tensor_feedback[:,:120])
+        brain=torch.einsum('bixyz,rixyz->br',h[:,120:],self.tensor_feedback[:,120:])
+        mix=self.gaze_brain_mix.sigmoid()
+        shift=self.gaze_center((1-mix)*eye+mix*brain).tanh()
+        center=shift if prior is None else (prior+2*shift).clamp(-1,1)
+        score=-12*(positions-center).square()
+        if available is not None:score=score.masked_fill(~available,-torch.inf)
+        return score,center,mix
+
+    @staticmethod
+    def unfold_tensor(X,rows):
+        return X.reshape(-1,rows,8,2,2,2).permute(0,1,3,2,4,5).reshape(-1,rows*2,32)
+
+    @staticmethod
+    def fold_tensor(X,rows):
+        return X.reshape(-1,rows,2,8,2,2).permute(0,1,3,2,4,5).reshape(-1,rows*8,2,2,2)
+
+    def tensor_open(self,X,target,b,rate):
+        # Same primitive as scalar alpha but contractions now run over both
+        # external relation and internal tensor axes. Negative direction
+        # correction remains a learnable signed tangent action.
+        residual=target-mv(X,b)
+        g=mv(X.transpose(-1,-2),residual)
+        g=g-(b*g).sum(-1,keepdim=True)*b
+        S=X.transpose(-1,-2)@X
+        v=g-mv(S,g);v=v-(b*v).sum(-1,keepdim=True)*b
+        b=unit(b+self.evidence_step.tanh()*v)
+        q=mv(X,b);r=target-q
+        if self.residual_transport_strength:r=innovation_residual(q,r,self.residual_transport_strength)
+        # Exposure from the full relation tensor is independent of phase norm.
+        fraction=-torch.expm1(-rate.abs())
+        endpoint=bounded_relation_endpoint(q,fraction*r)
+        return rational_open_flow(X,endpoint_boost_coordinate(q,endpoint),b)
+
+    def couple_brain(self,h,transfer=None,*,internal=False):
+        eye=h[:,:120];b0=h[:,120:440];extra=h[:,440:]
+        if transfer is None:transfer=self.transmission(h)
+        else:
+            transfer=torch.as_tensor(transfer,dtype=h.dtype,device=h.device)
+            if transfer.ndim==0:transfer=transfer.expand(h.shape[0])
+            if transfer.ndim==1:transfer=transfer[:,None]
+        result=self.eye_result(h)
+        observed=torch.zeros_like(result) if internal else transfer*result
+        # The old learned conditional effect remains available at the scalar
+        # embedding, while all tensor coordinates participate in common modes.
+        scalar=self.brain_projection(h)
+        z=self.interaction(scalar[:,120:440],observed+self.extra_transfer(scalar[:,440:]))
+        z=z/(1+z.square().mean(-1,keepdim=True)).sqrt();ar,br=z.split((40,8),-1)
+        active=h if not internal else torch.cat((torch.zeros_like(eye),h[:,120:]),1)
+        if not internal:active=torch.cat((eye*transfer.mean(-1,keepdim=True)[:,:,None,None,None],h[:,120:]),1)
+        features=self.tensor_features(active)
+        ar=torch.cat((ar,ar.new_zeros((ar.shape[0],5))),-1)
+        left=ar[:,:,None]*self.tensor_unit[:,0,0]+torch.einsum('br,ira->bia',features,self.tensor_target)
+        right=br[:,:,None,None]*self.tensor_unit[0]+torch.einsum('br,irxy->bixy',features,self.tensor_phase)
+        phase=unit(right.tanh().reshape(-1,32));rate=self.tensor_exposure(features).sigmoid()*self.duration.tanh().abs()
+        blocks=[]
+        for start,rows in ((0,20),(20,20),(40,5)):
+            source=(b0[:,start*8:(start+rows)*8] if start<40 else extra)
+            X=self.unfold_tensor(source,rows)
+            target=left[:,start:start+rows].tanh().reshape(-1,rows*2)/math.sqrt(rows)
+            blocks.append(self.tensor_open(X,target,phase,rate))
+        # Existing coupled right action on the actual extended matrices, not
+        # eight separate scalar slices. The extra relation shares all modes.
+        closed=local_reorganize(torch.stack(blocks[:2],1))
+        out=torch.cat((eye,self.fold_tensor(closed[:,0],20),self.fold_tensor(closed[:,1],20),self.fold_tensor(blocks[2],5)),1)
+        return out,transfer,result
+
+    def advance_with_gate(self,h,o,amplitude=None):
+        return self.couple_brain(self.receive_eye(h,o),amplitude)[:2]
+
+    def think(self,h,amplitude=1.):
+        return self.couple_brain(h,amplitude,internal=True)[0]
+
+    def predict_observation(self,h):
+        return self.future_readout(self.brain_projection(h)[:,120:])
+
+    def predict_expression_effect(self,h,utterance_ids):
+        """Predict consequences of a contemplated/emitted utterance by the
+        same internal state transition, before external feedback is revealed.
+        Selected output tokens become available as own observations; the
+        deterministic codec supplies text, not inferred meaning.
+        """
+        prospective=h
+        for j in range(utterance_ids.shape[1]):
+            o=self.direction(utterance_ids[:,j])+self.action_delta
+            prospective=self.observe_single(prospective,o)
+        return torch.einsum('bixyz,kixyz->bk',prospective[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
+
+    def read(self,h):
+        # Brain chooses external symbols through the shared language action
+        # coordinates. The physical mouth itself has no persistent state.
+        if h.shape[-3:]==(2,2,2):h=self.brain_projection(h)
+        return super().read(h)
+
+
+def migrate_multimode(parent,initial_state):
+    m=MultimodeCoupledAlpha(parent.symbols,parent.condition_rank,parent.normalization_reference_m,16).to(parent.code)
+    old=parent.state_dict();new=m.state_dict()
+    with torch.no_grad():
+        for k,x in old.items():
+            if k in new and new[k].shape==x.shape:new[k].copy_(x)
+        m.load_state_dict(new);m.initialize_tensor_coordinates()
+        # Superseded scalar coupling weights only initialized the tensor
+        # maps. Do not leave them as unused trainable branches.
+        del m.feedback_in,m.feedback_eye,m.eye_output,m.extra_target
+    for attr in ('eye_mix','residual_transport_strength','endpoint_transport_mix','endpoint_innovation_mix','curvature_transport_mix','closed_exposure_mix'):
+        setattr(m,attr,getattr(parent,attr))
+    return m,m.tensorize(m.initial(initial_state))
