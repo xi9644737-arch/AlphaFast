@@ -1,0 +1,42 @@
+{
+  "schema": "alpha_fast_dense_history_prefix_audit_v1",
+  "accepted": false,
+  "stop_reason": "full reverse graph changes FP32 gradient bits despite exact forward and locally verified descending cotangent fold",
+  "scope": "CPU actual same-batch one forward/backward, no AdamW, no GPU",
+  "natural_shape": [
+    12,
+    1025
+  ],
+  "forward_exact": true,
+  "loss_exact": true,
+  "original_local_descending_fold_exact": [
+    126,
+    126
+  ],
+  "append_leaf_gradient_exact": [
+    3,
+    126
+  ],
+  "append_parameter_tensor_gradient_exact": [
+    2,
+    40
+  ],
+  "append_parameter_values_different": 618806,
+  "parameter_values": 693376,
+  "max_abs_parameter_gradient_difference": 1.30385160446167e-08,
+  "last_leaf_index": 62,
+  "last_leaf_both_exact": true,
+  "first_seen_diff_reverse_order": {
+    "leaf": 61,
+    "value_gradient_different": 4649,
+    "elements": 12288
+  },
+  "observed_profile": {
+    "four_captured_graphs_strided_add_grid48": 15616,
+    "aggregate_ms": 23.837933,
+    "expected_natural_reverse_leaf_adds_per_graph": 3906,
+    "observed_per_graph": 3904,
+    "attribution": "near correspondence, not instrumented exclusive source attribution"
+  },
+  "private_receipt_sha256": "b8f7cccb1acce4eb1261c0798d224cee9b07cfae8e7a1519a90886ac93d1d8f4"
+}

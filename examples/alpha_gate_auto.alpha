@@ -1,0 +1,6 @@
+# Two-output scalar relation built from the signed-alpha gate.
+# a = tanh(q); alpha(a,k,s) = a*k + (1-|a|)*s.
+# The compiler derives VJP for both outputs; no explicit VJP is provided.
+fn gate(q,k,s) = add(mul(tanh(q),k),mul(sub(1.0,abs(tanh(q))),s));
+fn pair_left(a,b) = gate(a,b,0.25);
+fn pair_right(a,b) = gate(a,0.5,b);

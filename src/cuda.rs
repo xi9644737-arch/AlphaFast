@@ -10,7 +10,7 @@
     ("gateback_r",4),("gateback_history_r",4),("gateback_history_h",2),
     ("backward_b",2),("backward_prior_b",3),("backward_prior_p",2),
     ("backward_a",4),("backward_q",2),("backward_k",2)];
- const INTRINSICS:&[(&str,usize)]=&[("tanh",1),("abs",1),("exp",1),("add",2),("sub",2),("mul",2),("div",2),("fma",3),("sign_select",2)];
+ pub(super) const INTRINSICS:&[(&str,usize)]=&[("tanh",1),("abs",1),("exp",1),("add",2),("sub",2),("mul",2),("div",2),("fma",3),("sign_select",2)];
  fn emit(e:&Expr,vars:&HashMap<String,String>,fns:&HashMap<String,usize>,d:usize)->Result<String,Error>{
     if d>super::MAX_DEPTH{return Err(Error::new("CUDA expression nesting limit"));}
     Ok(match e{
@@ -182,7 +182,7 @@ pub fn compile_c16_recompute_b(src:&str)->Result<String,Error>{
     }
     out.push_str(PAIR_SCHEDULE);Ok(out)
  }
- const PAIR_SCHEDULE:&str=r#"
+ pub(super) const PAIR_SCHEDULE:&str=r#"
  // Flatten [N,64]; first input is a view with arbitrary positive row stride.
  // Both outputs and both VJP outputs are contiguous. Missing grad = zero.
  extern "C" __global__ __launch_bounds__(256) void alphalang_pair_fwd(

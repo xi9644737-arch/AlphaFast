@@ -240,5 +240,4 @@ pub fn execute(src:&str,emit:bool)->Result<Vec<String>,Error>{
 }
 
 
-mod cuda; pub use cuda::{compile_c16,compile_c16_recompute_b,compile_pair,compile_butterfly,compile_butterfly_warp};
-
+mod cuda; mod vjp; pub use cuda::{compile_c16,compile_c16_recompute_b,compile_pair,compile_butterfly,compile_butterfly_warp}; pub use vjp::compile_pair_auto;

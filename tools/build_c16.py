@@ -15,7 +15,7 @@ ap.add_argument("--source", required=True, type=Path, help="actual .alpha scalar
 ap.add_argument("--out", required=True, type=Path, help="output directory (build artifacts)")
 ap.add_argument("--nvrtc", required=True, type=Path, help="explicit NVIDIA nvrtc dynamic library")
 ap.add_argument("--arch", default="sm_120")
-ap.add_argument("--target", choices=("c16","c16-recompute-b","pair","butterfly","butterfly-warp"), default="c16")
+ap.add_argument("--target", choices=("c16","c16-recompute-b","pair","pair-auto","butterfly","butterfly-warp"), default="c16")
 args = ap.parse_args()
 if args.arch != "sm_120":
     ap.error("v0.2.0 audited C16 target uses sm_120")
@@ -24,6 +24,7 @@ symbol = args.target.replace("-", "_")
 cu = args.out / f"alphalang_{symbol}.cu"
 cubin = args.out / f"alphalang_{symbol}.cubin"
 subprocess.run([str(args.alpha.resolve()), f"compile-{args.target}", str(args.source.resolve()), str(cu.resolve())], check=True)
+auto_new = args.target == "pair-auto" and "alphalang_pair_auto_bwd" in cu.read_text(encoding="utf-8")
 os.environ["PATH"] = str(args.nvrtc.resolve().parent) + os.pathsep + os.environ.get("PATH","")
 handle = os.add_dll_directory(str(args.nvrtc.resolve().parent)) if os.name == "nt" else None
 n = c.CDLL(str(args.nvrtc.resolve()))
@@ -58,10 +59,19 @@ try:
 finally:
     check(n.nvrtcDestroyProgram(c.byref(pr)),"destroy")
 sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-meta={"schema":f"alphalang_{args.target}_build_v1","source_sha256":sha(args.source),"interpreter_sha256":sha(args.alpha),
+if args.target == "pair-auto":
+    schema = "alphalang_pair_auto_build_v1" if auto_new else "alphalang_pair_build_v1"
+    abi = ["alphalang_pair_fwd", "alphalang_pair_auto_bwd" if auto_new else "alphalang_pair_bwd"]
+else:
+    schema = f"alphalang_{args.target}_build_v1"
+    abi = [f"alphalang_{symbol}_fwd", f"alphalang_{symbol}_bwd"]
+meta={"schema":schema,"source_sha256":sha(args.source),"interpreter_sha256":sha(args.alpha),
       "generated_cuda_sha256":sha(cu),"cubin_sha256":sha(cubin),"nvrtc_sha256":sha(args.nvrtc),
-      "flags":flags,"abi": [f"alphalang_{symbol}_fwd",f"alphalang_{symbol}_bwd"],"launch":({"grid":["B",8,1],"block":[128,1,1],"shared_static_bytes":512} if args.target.startswith("c16") else {"grid":["N","G",1],"block":[128,1,1],"shared_static_bytes":512} if args.target=="butterfly" else {"grid":["ceil(N*G/4)",1,1],"block":[128,1,1],"shared_static_bytes":0} if args.target=="butterfly-warp" else {"grid":["ceil(n/256)",1,1],"block":[256,1,1],"shared_static_bytes":0}),"compile_log":log}
+      "flags":flags,"abi": abi,"launch":({"grid":["B",8,1],"block":[128,1,1],"shared_static_bytes":512} if args.target.startswith("c16") else {"grid":["N","G",1],"block":[128,1,1],"shared_static_bytes":512} if args.target=="butterfly" else {"grid":["ceil(N*G/4)",1,1],"block":[128,1,1],"shared_static_bytes":0} if args.target=="butterfly-warp" else {"grid":["ceil(n/256)",1,1],"block":[256,1,1],"shared_static_bytes":0}),"compile_log":log}
+if args.target == "pair-auto":
+    meta["generator_target"] = "pair-auto"
+    meta["vjp_mode"] = "automatic"
+    meta["vjp_input_dependent"] = auto_new
 (args.out/"build_receipt.json").write_text(json.dumps(meta,indent=2)+"\n",encoding="utf-8")
 print(json.dumps(meta,indent=2))
-
 
