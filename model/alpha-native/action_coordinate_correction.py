@@ -50,3 +50,35 @@ def minimum_inequality_step(J,need,sweeps=120):
     delta=J.T@x.to(J)
     residual=need-J@delta
     return delta,residual
+def correct_decisions(model,margins_fn,target=.2,active_window=.65,trust=1.5,sweeps=180):
+    """Use only the near-boundary constraints to propose a step; verify every
+    supplied constraint on actual recomputation. Existing positive decisions
+    may move, but cannot cross zero. No inference-time correction or label input.
+    """
+    if active_window < target or trust<=0:raise ValueError('invalid correction bounds')
+    coordinates=ActionCoordinates(model)
+    mm=margins_fn()
+    if mm.ndim!=1 or not mm.numel():raise ValueError('expected nonempty actual margins')
+    v=mm.detach()
+    if not torch.isfinite(v).all():raise ValueError('nonfinite actual margin')
+    active=torch.where(v<active_window)[0].tolist()
+    if not active or bool((v>=target).all()):return dict(accepted=False,reason='target margins reached')
+    J=torch.stack([coordinates.row(mm[i],j+1<len(active)) for j,i in enumerate(active)])
+    delta,residual=minimum_inequality_step(J,(target-v)[active],sweeps)
+    norm=float(delta.norm());scale=min(1.,trust/max(norm,1e-12))
+    old=float((target-v).clamp_min(0).square().sum());worst=float(v.min())
+    trials=[]
+    try:
+        for k in (scale,.5*scale,.25*scale,.125*scale):
+            coordinates.write(delta,k)
+            with torch.no_grad():new=margins_fn()
+            cost=float((target-new).clamp_min(0).square().sum())
+            preserved=bool((new[v>0]>0).all())
+            trials.append(dict(scale=k,new=cost,worst=float(new.min()),preserved=preserved))
+            if preserved and cost<old and float(new.min())>worst:
+                return dict(accepted=True,active=len(active),norm=norm,linear_residual=float(residual.max()),old=old,trials=trials)
+        coordinates.write(delta,0.)
+        return dict(accepted=False,active=len(active),norm=norm,linear_residual=float(residual.max()),old=old,trials=trials)
+    except BaseException:
+        coordinates.write(delta,0.)
+        raise

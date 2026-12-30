@@ -33,7 +33,7 @@ class SharedRelationAlpha(UnicodeRelationAlpha):
 
     def read(self,h):
         W=self.code[:,:self.d]
-        scale=self.d**.5*W[:256].detach().square().mean().sqrt().clamp_min(1e-6)
+        scale=self.d**.5*W[:256].square().mean().sqrt().clamp_min(1e-6)
         return F.linear(self.read_norm(h*self.state_scale),W)/scale
 
     def direction(self,x):
