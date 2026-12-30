@@ -543,7 +543,7 @@ class MultimodeGradientOptimizer:
     """
     tensor_axes={'tensor_feedback':3,'tensor_eye_input':3,'tensor_eye_feedback':3,
                  'tensor_eye_output':3,'tensor_target':1,'tensor_phase':2,
-                 'tensor_brain_read':3,'tensor_expression_effect':3}
+                 'tensor_brain_read':3,'tensor_expression_effect':3,'tensor_world_intent':3}
     def __init__(self,lr=.0003,beta1=.9,beta2=.98):
         self.lr=lr;self.beta1=beta1;self.beta2=beta2;self.steps=0;self.moments={}
 

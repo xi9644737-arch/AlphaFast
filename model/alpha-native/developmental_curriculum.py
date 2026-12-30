@@ -119,12 +119,15 @@ def restore_course(a):
         pass
     elif previous['stage']=='02a imitate one sign' and not previous['passed']:
         pass
-    elif previous['stage'].startswith(('03a contextual expression','03b contextual direction','04a composite direction','04b partial consequence','04c modest sample growth')):
+    elif previous['stage'].startswith(('03a contextual expression','03b contextual direction','04a composite direction','04b partial consequence','04c modest sample growth','05a world goals and whole actions','05b causal action difference','05c counterfactual concept and frame','06a natural and intervened future','06b continuous outcome choice')):
         pass
     else:raise ValueError('course transition is not appropriate')
     device='cuda' if torch.cuda.is_available() else 'cpu'
     parent,s=load(a.parent,device=device);m,h=migrate_multimode(parent,s)
-    m.load_state_dict(torch.load(a.resume/'curriculum_state.pt',map_location=device,weights_only=True))
+    state=torch.load(a.resume/'curriculum_state.pt',map_location=device,weights_only=True)
+    incompat=m.load_state_dict(state,strict=False)
+    if set(incompat.missing_keys)-{'tensor_world_intent','world_intent_bias'} or incompat.unexpected_keys:
+        raise ValueError(f'unexpected migration mismatch: {incompat}')
     h=torch.load(a.resume/'curriculum_initial.pt',map_location=device,weights_only=True)
     d=torch.load(a.resume/'curriculum_optimizer.pt',map_location=device,weights_only=True)
     opt=MultimodeGradientOptimizer(d['lr'],d['beta1'],d['beta2'])

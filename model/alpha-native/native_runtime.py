@@ -215,8 +215,25 @@ def evolve_observation(model, state, packet, decisions):
 
 
 @torch.inference_mode()
-def express_from_state(model,h,ready,*,limit=40):
+def express_from_state(model,h,ready,*,limit=40,return_state=False):
     """Actual brain expression from attained state; no semantic input to mouth."""
+    if hasattr(model,'plan_expression'):
+        # Native unified brain forms an intended outcome before proposing
+        # external actions. No actual character is generated while the brain
+        # compares imagined plans; an independent internal thought is legal.
+        result=[];attained=[]
+        for i,available in enumerate(ready):
+            if not available:
+                result.append(dict(answer='',stopped=False,ids=[],acquisition_finished=False))
+                attained.append(h[i:i+1]);continue
+            planned=model.plan_expression(h[i:i+1],prefix_legal,max_actions=limit,thought_budget=2)
+            # Only now does the passive transport codec emit the selected
+            # complete utterance. No greedy continuation or semantic decoder.
+            text=model.decode_bytes(planned['ids']).decode('utf8','replace')
+            result.append(dict(**planned,answer=text,acquisition_finished=True))
+            attained.append(model.execute_plan_state(h[i:i+1],planned) if return_state else h[i:i+1])
+        return (result,torch.cat(attained,0)) if return_state else result
+    # Historical non-multimode implementations remain readable.
     # Resource exhaustion is not a brain decision to start speaking.
     # Only a brain-selected transition out of observation offers speech.
     outputs=[[] for _ in range(h.shape[0])];stopped=[False]*h.shape[0]

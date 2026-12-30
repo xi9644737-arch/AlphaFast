@@ -917,6 +917,12 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # itself remains a deterministic codec, never a semantic learner.
         self.tensor_expression_effect=tparam(2,360,2,2,2)
         self.expression_effect_bias=nn.Parameter(torch.zeros(2))
+        # External physical coordinates, not a semantic subdivision of the
+        # brain. Roles: future world observation, desired outcome, and
+        # predicted actual outcome of a complete contemplated action.
+        self.tensor_world_intent=tparam(3,2,360,2,2,2)
+        self.world_intent_bias=nn.Parameter(torch.zeros(3,2))
+
         self.tensor_exposure=nn.Linear(r,1)
         self.register_buffer('tensor_unit',torch.zeros(2,2,2))
         self.tensor_unit[0,0,0]=1
@@ -1044,13 +1050,19 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         prospective=self.prospective_expression_state(h,utterance_ids)
         return torch.einsum('bixyz,kixyz->bk',prospective[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
 
-    def prospective_expression_state(self,h,utterance_ids):
-        # Same actual self-action dynamics used by free expression.
+    def prospective_action_state(self,h,action_directions):
+        """Common physical action preview, independent of language.
+        A caller supplies physical action directions, not semantic targets.
+        Internal thought may also advance without any external action.
+        """
         prospective=h
-        for j in range(utterance_ids.shape[1]):
-            o=self.direction(utterance_ids[:,j])+self.action_delta
-            prospective=self.observe_single(prospective,o)
+        for j in range(action_directions.shape[1]):
+            prospective=self.observe_single(prospective,action_directions[:,j])
         return prospective
+
+    def prospective_expression_state(self,h,utterance_ids):
+        # Language is merely one external action interface to the same brain.
+        return self.prospective_action_state(h,self.direction(utterance_ids)+self.action_delta)
 
     def expression_path(self,h,ids,*,completed):
         """Actual or teacher-demonstrated external action sequence.
@@ -1095,6 +1107,111 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
                 # the teacher demonstration, rather than a reward for EOS.
                 decision=torch.nn.functional.softplus(actual['logprob']-teacher['logprob'])
         return imitate+.35*outcome+.35*decision,dict(meaning=float(target[0,0]),complete=float(target[0,1]),predicted=actual['final_effect'].detach().sigmoid().tolist()[0],imitation=float(imitate.detach()),outcome=float(outcome.detach()),decision=float(decision.detach()))
+
+    def world_intent_prediction(self,h):
+        """The same brain predicts development and an intended effect.
+        The physical two-dimensional interface belongs to this course's
+        world, not to internal semantic slots. Neither value is an input
+        supplied by the teacher at autonomous decision time.
+        """
+        values=torch.einsum('bixyz,rkixyz->brk',h[:,120:],self.tensor_world_intent)+self.world_intent_bias
+        return values[:,0],values[:,1].tanh()
+
+    def predict_actual_action_outcome(self,prospective,baseline):
+        # Predict external displacement attributable to this action path.
+        # Independent internal thought is included in the counterfactual
+        # baseline, never mistaken for external motion.
+        difference=prospective[:,120:]-baseline[:,120:]
+        return (torch.einsum('bixyz,kixyz->bk',difference,self.tensor_world_intent[2])+self.world_intent_bias[2]).tanh()
+
+    def plan_score(self,prospective,baseline,natural,goal,affinity):
+        effect=self.predict_actual_action_outcome(prospective,baseline)
+        confidence=torch.einsum('bixyz,kixyz->bk',prospective[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
+        understood,completion=confidence.sigmoid().unbind(-1)
+        # All these readouts have COMMON external outcome coordinates.
+        # Prediction without intervention is not a desired outcome or an
+        # action effect. The causal intervention adds its predicted change.
+        final=natural+effect
+        mismatch=(final-goal).square().sum(-1)
+        # A planned utterance carries an actual intervention cost; reward
+        # meaningful reception separately from goal satisfaction. The old
+        # symbol-affinity remains only an inexpensive proposal preference.
+        # Expected result of intervention includes the listener failing to
+        # understand: in that branch the world follows its natural future.
+        # Both branches are compared to the SAME desired external state.
+        natural_error=(natural-goal).square().sum(-1)
+        expected=understood*mismatch+(1-understood)*natural_error
+        score=-expected-.02-.04*(1-completion)+.025*affinity.clamp(-20,0)
+        return score,effect,completion
+
+    def plan_expression(self,h,legal_fn,*,max_actions,beam_width=5,proposal_width=16,thought_budget=1):
+        """Contemplate completed action paths before any external emission.
+        The physical action readout proposes possible actions. Whole-path
+        terminal consequences, NOT next-token probability, select a plan.
+        An independent internal-thought proposal may be chosen instead of
+        immediate action. Budget bounds resources, not expression length.
+        """
+        if h.shape[0]!=1 or max_actions<1:raise ValueError('one brain and positive planning budget')
+        world,goal=self.world_intent_prediction(h)
+        roots=[(h,0)];inner=h
+        for tick in range(thought_budget):
+            inner=self.think(inner);roots.append((inner,tick+1))
+        # Tuple contains attained prospective state, planned emitted symbols,
+        # action proposal affinity, and internal thought count.
+        live=[(state,[],0.,tick,state) for state,tick in roots]
+        # Genuine deliberate nonintervention: no synthetic end action and
+        # no mouth call; the world is predicted to continue naturally.
+        natural_score=-float((world-goal).square().sum())
+        terminal=[(natural_score,[],0,1.,[0.]*goal.shape[-1],0.)];considered=0
+        for depth in range(max_actions+1):
+            if not live:break
+            states=torch.cat([v[0] for v in live],0)
+            raw=self.read(states).log_softmax(-1)
+            parent=[];event=[];next_affinity=[];prefixes=[];ticks=[];is_end=[]
+            for i,(_,prefix,prior,thinks,_) in enumerate(live):
+                allowed,complete=legal_fn(self,prefix)
+                if complete and prefix:
+                    parent.append(i);event.append(0);next_affinity.append(prior+float(raw[i,0]));prefixes.append(prefix);ticks.append(thinks);is_end.append(True)
+                if depth<max_actions:
+                    ids=torch.tensor([int(x) for x in allowed if int(x)!=0],device=h.device)
+                    if len(ids):
+                        best=ids[raw[i,ids].topk(min(proposal_width,len(ids))).indices]
+                        for k in best.tolist():
+                            parent.append(i);event.append(k);next_affinity.append(prior+float(raw[i,k]));prefixes.append(prefix+[k]);ticks.append(thinks);is_end.append(False)
+            if not event:break
+            p=torch.tensor(parent,device=h.device);a=torch.tensor(event,device=h.device)
+            nextstate=self.observe_single(states.index_select(0,p),self.direction(a)+self.action_delta)
+            affinities=h.new_tensor([v/max(len(prefix)+int(end),1) for v,prefix,end in zip(next_affinity,prefixes,is_end)])
+            baselines=torch.cat([v[4] for v in live],0).index_select(0,p)
+            scores,outcomes,completion=self.plan_score(nextstate,baselines,world.expand(len(event),-1),goal.expand(len(event),-1),affinities)
+            considered+=len(event)
+            continuations=[]
+            for j in range(len(event)):
+                record=(float(scores[j]),prefixes[j],ticks[j],float(completion[j]),outcomes[j].tolist(),float(affinities[j]))
+                if is_end[j]:terminal.append(record)
+                else:continuations.append((float(scores[j]),j))
+            # A resource-bounded proposal frontier; each completion remains
+            # in the whole-plan comparison. It is not emitted as a token.
+            continuations.sort(reverse=True)
+            live=[(nextstate[j:j+1],prefixes[j],next_affinity[j],ticks[j],baselines[j:j+1]) for _,j in continuations[:beam_width]]
+        if not terminal:
+            return dict(ids=[],stopped=False,goal=goal[0].tolist(),world=world[0].tolist(),forecast=None,thoughts=0,considered=considered,plans=0)
+        terminal.sort(key=lambda row:row[0],reverse=True)
+        score,ids,thoughts,complete,effect,affinity=terminal[0]
+        forecast=(world[0]+world.new_tensor(effect)).tolist()
+        return dict(ids=ids,stopped=True,intervened=bool(ids),goal=goal[0].tolist(),world=world[0].tolist(),forecast=forecast,effect=effect,thoughts=thoughts,considered=considered,plans=len(terminal),completion=complete if ids else None,score=score,alternatives=[dict(ids=x[1],forecast=(world[0]+world.new_tensor(x[4])).tolist(),effect=x[4],score=x[0],thoughts=x[2],stopped=True,intervened=bool(x[1])) for x in terminal[:4]])
+
+    def execute_plan_state(self,h,plan):
+        """Commit only the chosen native actions, then receive real external
+        feedback on this attained state. Speculative branches never write it.
+        """
+        actual=h
+        for _ in range(int(plan.get('thoughts',0))):actual=self.think(actual)
+        if plan.get('intervened',bool(plan.get('ids'))):
+            ids=list(plan['ids'])+([0] if plan['stopped'] else [])
+            utterance=torch.tensor([ids],device=h.device,dtype=torch.long)
+            actual=self.prospective_expression_state(actual,utterance)
+        return actual
 
     def choose_expression_batch(self,h,legal,log_prob=None):
         """Same full physical action choice, batching independent previews.

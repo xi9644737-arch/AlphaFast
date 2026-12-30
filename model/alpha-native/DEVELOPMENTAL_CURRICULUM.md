@@ -101,3 +101,23 @@ The final independent set is separate. Record fitting and compositional
 transfer independently, and do not claim a generalization transition merely
 from perfect reproduction of new training examples.
 Research comparison: Power et al., Grokking, https://arxiv.org/abs/2201.02177.
+
+## Goal-first prediction and intervention
+
+The brain forms a forecast of natural external development and an intended
+future in the same external physical outcome space. A contemplated complete
+action produces a predicted incremental external effect. An actual choice
+compares no intervention with entire proposed action paths, including
+predicted listener understanding. The native internal thought action
+remains independent of text. Only a selected complete plan is transferred
+to the codec. Its actual native endpoint can be committed and used to
+receive the subsequent physical feedback. No next-token prediction loss
+is required in the goal and intervention lessons.
+
+The early curricula here use virtual physical observations, listeners and
+different frames of reference. They are scaffolding, not an assertion of
+general language capability. The graduation criterion is the continuous
+closed loop actually moving novel situations toward inferred goals,
+including the correct choice of no intervention. Language, mathematics
+and programming can subsequently learn from actual interaction, calculation
+and code-execution outcomes.
