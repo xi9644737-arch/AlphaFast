@@ -1,5 +1,5 @@
 """Finite correction in effective input/readout coordinates, not a new inference path."""
-import torch,copy
+import torch,copy,math
 
 class ActionCoordinates:
     """Represent a shared row as (W,O), O=W A^T+R, using exact compensation.
@@ -303,17 +303,18 @@ class EffectiveRelationOptimizer:
     coordinate_system="effective_relation_block_v1"
     def __init__(self,lr=.0015,beta1=.9,beta2=.98,trust=.6,protect_visual=True,relation_geometry=False):
         self.lr,self.beta1,self.beta2,self.trust=lr,beta1,beta2,trust
-        self.protect_visual=protect_visual;self.relation_geometry=relation_geometry;self.moments={};self.steps=0
+        self.protect_visual=protect_visual;self.relation_geometry=relation_geometry;self.moments={};self.steps=0;self.adaptive_finite=False;self.max_trust=8.;self.min_trust=.15
     def state_dict(self):
         return dict(coordinate_system=self.coordinate_system,lr=self.lr,beta1=self.beta1,
                     beta2=self.beta2,trust=self.trust,protect_visual=self.protect_visual,
-                    steps=self.steps,moments=copy.deepcopy(self.moments),relation_geometry=self.relation_geometry)
+                    steps=self.steps,moments=copy.deepcopy(self.moments),relation_geometry=self.relation_geometry,adaptive_finite=self.adaptive_finite,max_trust=self.max_trust,min_trust=self.min_trust)
     def load_state_dict(self,state):
         if state['coordinate_system']!=self.coordinate_system:
             raise ValueError('incompatible moment coordinates; do not silently reinterpret')
         for k in ('lr','beta1','beta2','trust','protect_visual','steps','moments'):
             setattr(self,k,copy.deepcopy(state[k]))
         self.relation_geometry=state.get('relation_geometry',False)
+        self.adaptive_finite=state.get('adaptive_finite',False);self.max_trust=state.get('max_trust',8.);self.min_trust=state.get('min_trust',.15)
     def step(self, model, objective, behavior_guard=None):
         c=ActionCoordinates(model)
         with torch.no_grad():initial_behavior=behavior_guard() if behavior_guard is not None else None
@@ -366,6 +367,28 @@ class EffectiveRelationOptimizer:
         # physically preconditioned gradient in that case.
         if float(g@d)>=0:d=torch.cat([x.flatten() for x in instant])
         d=d*min(1.,self.trust/max(float(d.norm()),1e-12))
+        if self.adaptive_finite:
+            radius=self.trust
+            length=float(d.norm());slope=-float(g@d)
+            cap=min(16.,radius/max(length,1e-20))
+            def trial(scale):
+                c.write(d,scale)
+                with torch.no_grad():value=float(objective())
+                if behavior_guard is not None and math.isfinite(value):
+                    with torch.no_grad():now=behavior_guard()
+                    if not bool((now[initial_behavior>0]>0).all()):return float('inf')
+                return value
+            try:
+                scale,new,calls,ratio=finite_descent_scale(old,slope,cap,trial)
+                if scale>0:
+                    c.write(d,scale);self.moments=proposal;self.steps=t
+                    if ratio>.75 and scale>=.8*cap:self.trust=min(self.max_trust,1.6*radius)
+                    elif ratio<.2:self.trust=max(self.min_trust,.7*radius)
+                else:
+                    c.write(d,0.);self.trust=max(self.min_trust,.5*radius)
+            except BaseException:
+                c.write(d,0.);raise
+            return dict(accepted=scale>0,old=old,new=new,norm=length*scale,scale=scale,trial_count=calls,ratio=ratio,trust=self.trust)
         accepted=False;new=old
         for scale in (1.,.5,.25):
             c.write(d,scale)
@@ -379,3 +402,35 @@ class EffectiveRelationOptimizer:
                 self.moments=proposal;self.steps=t;accepted=True;break
         if not accepted:c.write(d,0.)
         return dict(accepted=accepted,old=old,new=new if accepted else old,norm=float(d.norm())*scale if accepted else 0.)
+
+
+def finite_descent_scale(old,slope,cap,trial):
+    """Bounded directional finite correction, no Hessian or old-answer constraint.
+
+    One unit trial estimates curvature along the actual effective direction.
+    A second bounded trial may jump farther toward the predicted minimum.
+    Acceptance uses actual objective and sufficient decrease, never the
+    quadratic estimate alone. At most four fallback trials.
+    """
+    if not (math.isfinite(old) and math.isfinite(slope) and math.isfinite(cap)) or slope<=0 or cap<=0:
+        return 0.,old,0,0.
+    first=min(1.,cap);val=trial(first);calls=1
+    best=0.;score=old
+    def consider(s,v):
+        nonlocal best,score
+        if math.isfinite(v) and v<=old-1e-4*s*slope and v<score:
+            best,score=s,v
+    consider(first,val)
+    curvature=2*(val-old+slope*first)/(first*first)
+    if math.isfinite(val):
+        optimum=min(cap,slope/curvature) if curvature>0 else cap
+        optimum=max(min(first*.125,cap),optimum)
+        if abs(optimum-first)>.1*first:
+            consider(optimum,trial(optimum));calls+=1
+    if not best:
+        s=first*.5
+        for _ in range(4):
+            consider(s,trial(s));calls+=1
+            if best:break
+            s*=.5
+    return best,score,calls,(old-score)/(best*slope) if best else 0.

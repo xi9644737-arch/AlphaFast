@@ -28,5 +28,16 @@ def main():
     q=torch.randn(64,20,dtype=torch.float64);r=torch.randn_like(q)*1e-5
     p=innovation_residual(q,r,.5)
     assert (p.norm(dim=-1)+1e-12>=.5*r.norm(dim=-1)).all()
-    print('physical coordinate finite descent, visual invariance, exact history resume, weak innovation floor')
+    opt.adaptive_finite=True
+    v0=ActionCoordinates(m).V.clone();res=opt.step(m,lambda:objective(m))
+    assert res['accepted'] and res['new']<res['old'] and res['norm']<=.6+1e-10
+    assert (ActionCoordinates(m).V-v0).abs().max()<1e-12
+    n.load_state_dict(m.state_dict());opt2.load_state_dict(opt.state_dict())
+    assert opt.step(m,lambda:objective(m))==opt2.step(n,lambda:objective(n))
+    for a,b in zip(m.parameters(),n.parameters()):assert torch.equal(a,b)
+    parent=[x.detach().clone() for x in m.parameters()];steps=opt.steps
+    bad=opt.step(m,lambda:objective(m) if torch.is_grad_enabled() else objective(m)*float('nan'))
+    assert not bad['accepted'] and opt.steps==steps
+    for a,b in zip(m.parameters(),parent):assert torch.equal(a,b)
+    print('physical coordinate finite descent, visual invariance, exact history resume, weak innovation floor, adaptive finite resume and rollback')
 if __name__=='__main__':main()

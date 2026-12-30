@@ -35,7 +35,7 @@ def batch_objective(model,examples,observation_weight=0.):
   result=result+observation_weight*(obs*mask).sum()/mask.sum().clamp_min(1)
  return result
 
-def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=(),groups=(),checkpoint_groups=(),reference_nll=None,conditional_weight=0.):
+def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=(),groups=(),checkpoint_groups=(),reference_nll=None,conditional_weight=0.,first_failure=None,first_failure_weight=0.):
     """A single shared native trajectory objective preserving the hard decisions.
     Evidence is a verified question/answer, not an assigned latent feature.
     Each real answer contributes its worst unresolved legal decision plus
@@ -58,7 +58,7 @@ def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=
     ce=F.cross_entropy(logits.transpose(1,2),t,reduction='none')
     complete=(ce*valid).sum(-1)/tl
     # Each verified utterance is a constraint, even if most positions are correct.
-    risks=complete+batched_decision_cost(model,logits,targets)
+    risks=complete+batched_decision_cost(model,logits,targets,first_failure,first_failure_weight)
     if conditional_weight:
         if reference_nll is None or reference_nll.shape!=complete.shape:
             raise ValueError('conditional evidence needs one fixed reference per answer')
@@ -204,7 +204,7 @@ def verified_behavior_margins(model,examples):
     return torch.stack([actual_decision_margins(model,l[i,:len(y)],t[i,:len(y)])[0].min() for i,y in enumerate(tt)])
 
 
-def batched_decision_cost(model, logits, targets):
+def batched_decision_cost(model, logits, targets, first_failure=None, first_failure_weight=0.):
     """Exact mean/worst legal decision risk per verified answer, in a ragged batch.
 
     The legal masks depend on the real answer prefixes, not on predicted
@@ -246,7 +246,29 @@ def batched_decision_cost(model, logits, targets):
     gc=F.softplus(.3-margin)*content
     gs=F.softplus(.3-stop*signed_stop)*mask_stop
     count=content.sum(-1)+mask_stop.sum(-1)
-    return .5*(gc.sum(-1)+gs.sum(-1))/count+.5*torch.cat((gc,gs),-1).amax(-1)
+    risk=.5*(gc.sum(-1)+gs.sum(-1))/count+.5*torch.cat((gc,gs),-1).amax(-1)
+    if first_failure_weight:
+        if first_failure is None or len(first_failure)!=n:
+            raise ValueError('one observed failure or None per answer')
+        # The recorded, actually reached first failure stays fixed throughout
+        # a finite update, even if a trial corrects it. No counterfactual
+        # teacher-prefix decision can take its credit away during the trial.
+        take=torch.tensor([0 if x is None else x[0]+width*x[1] for x in first_failure],device=device)
+        has=torch.tensor([x is not None for x in first_failure],device=device)
+        risk=risk+first_failure_weight*torch.cat((gc,gs),-1).gather(-1,take[:,None]).squeeze(-1)*has
+    return risk
+
+
+def first_actual_divergence(emitted, stopped, target):
+    """First observed wrong decision against a canonical verified answer.
+
+    Returns (position, kind), kind 0 content / 1 stop-or-continue.
+    A capped, still matching prefix has not demonstrated a wrong decision.
+    """
+    actual=list(emitted)+([0] if stopped else [])
+    for j,(a,b) in enumerate(zip(actual,target)):
+        if a!=b:return j,int(a==0 or b==0)
+    return None
 
 @torch.no_grad()
 def answer_context_reference(model,examples):
