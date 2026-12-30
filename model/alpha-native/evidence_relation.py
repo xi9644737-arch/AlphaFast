@@ -1040,6 +1040,49 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
             prospective=self.observe_single(prospective,o)
         return torch.einsum('bixyz,kixyz->bk',prospective[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
 
+    def expression_path(self,h,ids,*,completed):
+        """Actual or teacher-demonstrated external action sequence.
+        Input ids are already chosen symbols, not a semantic decoder.
+        A nonterminated sequence never receives a fabricated end action.
+        """
+        events=list(ids)+([0] if completed else [])
+        current=h;decisions=[];effect_scores=[]
+        for event in events:
+            index=torch.tensor([event],device=h.device)
+            z=self.read(current).log_softmax(-1)
+            current=self.observe_single(current,self.direction(index)+self.action_delta)
+            effect=torch.einsum('bixyz,kixyz->bk',current[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
+            decisions.append(z[0,event]);effect_scores.append(effect)
+        final=torch.einsum('bixyz,kixyz->bk',current[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
+        return dict(logprob=torch.stack(decisions).mean() if decisions else None,
+                    final_effect=final,steps=effect_scores)
+
+    def learn_expression_loss(self,h,teacher_ids,actual_ids,*,semantic_success,actual_stopped):
+        """Teacher imitation plus actual externally verified communication.
+        Completion is semantic success AND a deliberate end, never just EOS.
+        Real feedback changes the brain's shared action scores and predicted
+        consequences. The mouth has no trainable parameters.
+        """
+        teacher=self.expression_path(h,teacher_ids,completed=True)
+        actual=self.expression_path(h,actual_ids,completed=actual_stopped)
+        target=h.new_tensor([[float(semantic_success),float(semantic_success and actual_stopped)]])
+        bce=torch.nn.functional.binary_cross_entropy_with_logits
+        outcome=bce(actual['final_effect'],target)+bce(teacher['final_effect'],torch.ones_like(target))
+        # Every demonstrated prefix can be continued. Only the demonstrated
+        # finished utterance receives the positive completion supervision.
+        if len(teacher['steps'])>1:
+            early=torch.cat(teacher['steps'][:-1],0)[:,1]
+            outcome=outcome+bce(early,torch.zeros_like(early))
+        imitate=-teacher['logprob']
+        decision=imitate.new_zeros(())
+        if actual['logprob'] is not None:
+            if semantic_success and actual_stopped:decision=-actual['logprob']
+            else:
+                # Finite contrast of the actual failed expression against
+                # the teacher demonstration, rather than a reward for EOS.
+                decision=torch.nn.functional.softplus(actual['logprob']-teacher['logprob'])
+        return imitate+.35*outcome+.35*decision,dict(meaning=float(target[0,0]),complete=float(target[0,1]),predicted=actual['final_effect'].detach().sigmoid().tolist()[0],imitation=float(imitate.detach()),outcome=float(outcome.detach()),decision=float(decision.detach()))
+
     def choose_expression(self,h,legal,log_prob=None):
         """Brain chooses meaning-bearing expression, including completion.
         No shortlist or semantic operation belongs to the mouth interface.

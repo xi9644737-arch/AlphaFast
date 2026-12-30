@@ -231,16 +231,17 @@ def respond(model, state, questions, limit=40):
     lengths = torch.tensor(list(map(len, seq)), device=state.device)
     ids = pad_sequence(seq, batch_first=True).to(state.device)
     h = state.expand(len(seq), *state.shape[1:])
-    _, h, _ = model.advance_directions(model.direction(ids), lengths, h, read=False)
-    # The multimode brain may predict an expression's external effect before
-    # choosing a legal outgoing event. The mouth only decodes those events.
     if hasattr(model,'predict_expression_effect'):
+        acquisition=model.adaptive_observe(h,model.direction(ids),lengths)
+        h=acquisition['state'];ready=acquisition['finished'].tolist()
+        # Resource exhaustion is not a brain decision to start speaking.
+        # Only a brain-selected transition out of observation offers speech.
         outputs=[[] for _ in seq];stopped=[False]*len(seq)
         for _ in range(limit):
             z=model.read(h)
             events=[]
             for i,prefix in enumerate(outputs):
-                if stopped[i]:events.append(0);continue
+                if stopped[i] or not ready[i]:events.append(0);continue
                 legal,complete=prefix_legal(model,prefix)
                 raw=z[i].log_softmax(-1)
                 # All physically legal outgoing events compete. The codec
@@ -251,10 +252,11 @@ def respond(model, state, questions, limit=40):
                 events.append(k)
                 if k==0:stopped[i]=True
                 else:prefix.append(k)
-            if all(stopped):break
+            if all(done or not avail for done,avail in zip(stopped,ready)):break
             t=torch.tensor(events,device=h.device);nxt=model.observe_single(h,model.direction(t)+model.action_delta)
             h=torch.where((t!=0).reshape(h.shape[0], *([1]*(h.ndim-1))),nxt,h)
-        return [dict(answer=model.decode_bytes(x).decode('utf8','replace'),stopped=done,ids=x) for x,done in zip(outputs,stopped)]
+        return [dict(answer=model.decode_bytes(x).decode('utf8','replace'),stopped=done,ids=x,acquisition_finished=avail) for x,done,avail in zip(outputs,stopped,ready)]
+    _,h,_=model.advance_directions(model.direction(ids),lengths,h,read=False)
     outputs = [[] for _ in seq]
     stopped = [False] * len(seq)
     full, _ = prefix_legal(model, [])
