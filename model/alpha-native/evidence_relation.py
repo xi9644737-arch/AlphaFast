@@ -40,6 +40,63 @@ class ObservedEvidence:
     effective: torch.Tensor
 
 
+@dataclass(frozen=True)
+class PhysicalObservation:
+    mean: torch.Tensor
+    ordered_moment: torch.Tensor
+    position: torch.Tensor
+    region: torch.Tensor
+    sample_cost: torch.Tensor
+    phase: torch.Tensor | None = None
+
+
+class PhysicalObservationPacket:
+    """External acquisition boundary: only chosen samples cross to the eye.
+
+    The policy receives positions and valid lengths, never the packet contents.
+    Quantization, range and sample cost describe the physical interface, not
+    semantic importance. A new source can implement this same contract.
+    """
+    precision_steps=(.25,.0625,0.)
+    precision_costs=(.25,.5,1.)
+
+    def __init__(self,values,lengths):
+        if values.ndim!=3 or lengths.shape!=(values.shape[0],):
+            raise ValueError('expected B,N,C observations and B valid lengths')
+        if values.shape[1]<1 or bool(((lengths<0)|(lengths>values.shape[1])).any()):
+            raise ValueError('invalid packet extent')
+        self._values=values
+        self.lengths=lengths
+        self.index=torch.arange(values.shape[1],device=values.device)[None,:].expand(values.shape[0],-1)
+        self.valid=self.index<lengths[:,None]
+        self.positions=2*self.index.to(values.dtype)/(lengths[:,None]-1).clamp_min(1)-1
+
+    def acquire(self,center,radius,precision,active,phase=None):
+        region=((self.index-center[:,None]).abs()<=radius[:,None])&self.valid&active[:,None]
+        means=[];moments=[]
+        for i in range(len(center)):
+            selected=self._values[i,region[i]]
+            if not len(selected):
+                means.append(self._values.new_zeros(self._values.shape[-1]))
+                moments.append(means[-1]);continue
+            # Directional observation, not amplitude normalization: each
+            # pair of physical axes is viewed along a periodic angle. The
+            # perpendicular component is not delivered to the eye.
+            if phase is not None:
+                axis=torch.stack((phase[i].cos(),phase[i].sin()),-1)
+                pairs=selected.reshape(len(selected),-1,2)
+                selected=((pairs*axis).sum(-1,keepdim=True)*axis).flatten(1)
+            step=self.precision_steps[int(precision[i])]
+            measured=selected if not step else (selected/step).round()*step
+            # Exact acquired value in forward; identity surrogate for the
+            # derivative of quantization, not an extra physical observation.
+            if step:measured=measured+(selected-selected.detach())
+            relative=(self.positions[i,region[i]]-self.positions[i,center[i]])[:,None]
+            means.append(measured.mean(0));moments.append((measured*relative).mean(0))
+        cost=region.sum(-1).to(self._values.dtype)*self._values.new_tensor(self.precision_costs)[precision]
+        return PhysicalObservation(torch.stack(means),torch.stack(moments),self.positions.gather(1,center[:,None]),region,cost,phase)
+
+
 def action_exposure(amplitude, reference):
     a = torch.as_tensor(amplitude, dtype=reference.dtype, device=reference.device)
     if a.ndim == 0:
@@ -483,6 +540,19 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
         self.gaze_center=nn.Linear(coupling_rank if coupling_rank else 480,1)
         self.gaze_brain_mix=nn.Parameter(torch.tensor(-1.0986122887))
         self.position_effect=nn.Linear(2,a,bias=False)
+        # Physical control, shared over every packet length and location.
+        # Mode: look, deliberate without external data, finish observing.
+        # Extent, precision and dwell are independent physical choices.
+        self.observation_action=nn.Linear((coupling_rank or 480)+3,3+3+3+3)
+        self.observation_moment=nn.Linear(a,a,bias=False)
+        self.observation_phase_step=nn.Linear(coupling_rank or 480,a//2)
+        self.observation_phase_feedback=nn.Linear(a,a//2,bias=False)
+        with torch.no_grad():
+            self.observation_action.weight.zero_()
+            self.observation_action.bias.copy_(torch.tensor([1.,-2.,-2.,1.,0.,-1.,-1.,0.,1.,1.,-1.,-2.]))
+            self.observation_moment.weight.copy_(torch.eye(a)*.25)
+            self.observation_phase_step.weight.normal_(std=.02);self.observation_phase_step.bias.zero_()
+            self.observation_phase_feedback.weight.normal_(std=.01)
         with torch.no_grad():
             if coupling_rank:
                 self.feedback_in.weight.normal_(std=.02)
@@ -582,60 +652,138 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
         nxt,gate=self.advance_with_gate(h,value)
         return nxt,choice,scores,center,mix,gate
 
-    def observe_packet(self,h,o,lengths,*,read=True):
-        """Unified active observation of an ordered available packet.
+    def observation_features(self,h):
+        if hasattr(self,'tensor_feedback'):return self.tensor_features(h)
+        if h.ndim>2:
+            flat,_,n=self._tensor_components(h)
+            return self.observation_features(flat).reshape(h.shape[0],n,-1).mean(1)
+        return self.feedback_in(h) if self.coupling_rank else h
 
-        Physical availability and the current state determine each choice.
-        Sequential order is the neutral initial prior, never a special
-        forward path. Each selected observation is immediately processed by
-        eye and offered to brain; no hidden raw packet bypass.
+    def observation_phase(self,h):
+        # Angle is an actual eye-state coordinate. Its periodicity is carried
+        # by sin/cos at the acquisition boundary; it is not an amplitude.
+        if h.ndim==2:return h[:,:self.observation_phase_step.out_features]
+        return h[:,:self.observation_phase_step.out_features,1,1,1]
+
+    def with_observation_phase(self,h,angle):
+        n=angle.shape[1]
+        if h.ndim==2:return torch.cat((angle,h[:,n:]),1)
+        # Preserve every other component. The designated tensor coordinate
+        # is physical orientation, not an assigned semantic feature.
+        result=h.clone();result[:,:n,1,1,1]=angle
+        return result
+
+    def next_observation_phase(self,h):
+        change=self.observation_phase_step(self.observation_features(h))
+        return self.observation_phase(h)+change
+
+    def adaptive_observe(self,h,packet,lengths,*,sample=False,budget=None):
+        """One physical observation policy, including repeated and finer reads.
+
+        The controller sees current eye/brain state, physical extent, coverage
+        and elapsed time only. Content is obtained *after* selecting a region.
+        A coarse read returns an ordered zeroth/first moment of quantized
+        samples; precise singleton reads retain the original coordinate.
+        Dwell is repeated processing of an actual observation, not a second
+        route. Finishing observation does not mean ending language expression.
         """
-        n=o.shape[1];idx=torch.arange(n,device=o.device)[None,:].expand(o.shape[0],-1)
-        available=idx<lengths[:,None]
-        pos=2*idx.to(o.dtype)/(lengths[:,None]-1).clamp_min(1)-1
-        states=[];choices=[];total=o.new_zeros(());count=o.new_zeros(())
-        for _ in range(n):
-            alive=available.any(-1)
-            safe=available.clone();safe[:,0]|=~alive
-            first=idx.masked_fill(~safe,n).min(-1).values
-            prior=pos.gather(1,first[:,None])
-            nxt,choice,scores,center,mix,gate=self.select_observation(h,o,pos,safe,prior=prior)
-            h=torch.where(alive.reshape(h.shape[0],*([1]*(h.ndim-1))),nxt,h)
-            available=available.scatter(1,choice[:,None],False)
-            total=total+(gate*alive[:,None]).sum();count=count+alive.sum()*gate.shape[-1]
-            states.append(h);choices.append(choice)
-        trace=torch.stack(states,1) if states else h.new_empty((h.shape[0],0,*h.shape[1:]))
-        return self.read(trace) if read else None,h,trace,total/count.clamp_min(1),choices
+        source=packet if isinstance(packet,PhysicalObservationPacket) else PhysicalObservationPacket(packet,lengths)
+        idx=source.index;valid=source.valid;pos=source.positions
+        B,n=idx.shape;a=self.m+self.k
+        if budget is None:budget=max(1,n*2+2)
+        visits=torch.zeros_like(idx);finished=~valid.any(-1)
+        cost=h.new_zeros(B);trace=[];actions=[];logps=[];gates=[]
+        cursor=torch.zeros(B,device=h.device,dtype=torch.long)
+        def choose(logits):
+            dist=torch.distributions.Categorical(logits=logits)
+            v=dist.sample() if sample else logits.argmax(-1)
+            return v,dist.log_prob(v),dist.entropy()
+        for tick in range(budget):
+            if bool(finished.all()):break
+            alive=~finished
+            coverage=((visits>0)&valid).sum(-1).to(h.dtype)/lengths.clamp_min(1)
+            meta=torch.stack((coverage,torch.full_like(coverage,tick/max(budget-1,1)),lengths.to(h.dtype).log1p()/8),-1)
+            raw=self.observation_action(torch.cat((self.observation_features(h),meta),-1))
+            mode,extent,precision,dwell=raw.split(3,-1)
+            # No coverage prerequisite for stopping. The policy may learn
+            # to stop from real prediction improvement and physical cost.
+            act,lp,ent=choose(mode);act=torch.where(alive,act,torch.full_like(act,2))
+            # Sequential next position is a neutral coordinate prior only;
+            # it is independent of whether an address was ever observed.
+            prior=pos.gather(1,cursor[:,None])
+            safe=valid.clone();safe[:,0]|=~valid.any(-1)
+            score,_,_=self.gaze_distribution(h,pos,safe,prior)
+            # Every valid physical location, including previously observed
+            # locations, remains legal. The decision depends on current state.
+            center,loclp,locent=choose(score)
+            width,wlp,we=choose(extent);prec,plp,pe=choose(precision);stay,dlp,de=choose(dwell)
+            radius=torch.where(width==0,0,torch.where(width==1,(lengths//4).clamp_min(1),lengths))
+            looking=(act==0)&alive
+            thinking=(act==1)&alive
+            angle=self.next_observation_phase(h)
+            region=torch.zeros_like(valid)
+            acquired_cost=h.new_zeros(B)
+            stepstate=h;gate=h.new_zeros((B,a))
+            for j in range(3):
+                participating=looking&(stay>=j)
+                if not bool(participating.any()):break
+                # Dwell is physical resampling. The evolving brain can change
+                # the angle between measurements of the same region.
+                angle=self.next_observation_phase(stepstate)
+                acquired=source.acquire(center,radius,prec,participating,angle)
+                region=region|acquired.region;acquired_cost=acquired_cost+acquired.sample_cost
+                observation=acquired.mean+self.observation_moment(acquired.ordered_moment)
+                observation=observation+self.position_effect(torch.cat((acquired.position,lengths.to(h.dtype).log1p()[:,None]),1))
+                updated,g=self.advance_with_gate(stepstate,observation)
+                updated=self.with_observation_phase(updated,angle+self.observation_phase_feedback(observation))
+                mask=participating.reshape(B,*([1]*(h.ndim-1)))
+                stepstate=torch.where(mask,updated,stepstate)
+                gate=torch.where(participating[:,None],g,gate)
+            if bool(thinking.any()):
+                internally=self.think(h)
+                stepstate=torch.where(thinking.reshape(B,*([1]*(h.ndim-1))),internally,stepstate)
+            h=stepstate
+            visits=visits+region.to(visits.dtype)
+            cursor=torch.where(looking,(center+1).remainder(lengths.clamp_min(1)),cursor)
+            physical=acquired_cost+thinking.to(h.dtype)*.5
+            cost=cost+physical
+            logps.append((lp+looking.to(lp.dtype)*(loclp+wlp+plp+dlp))*alive)
+            gates.append(gate);trace.append(h)
+            actions.append(dict(mode=act,position=center,radius=radius,precision=prec,dwell=stay+1,region=region,phase=angle,physical_cost=physical,look=looking,alive=alive,mode_logits=mode,entropy=(ent+looking*(locent+we+pe+de))*alive))
+            finished=finished|((act==2)&alive)
+        states=torch.stack(trace,1) if trace else h[:,None][:,:0]
+        return dict(state=h,trace=states,actions=actions,logp=logps,cost=cost,visits=visits,finished=finished,gates=gates)
+
+    def observe_packet(self,h,o,lengths,*,read=True):
+        result=self.adaptive_observe(h,o,lengths)
+        states=result['trace'];gates=result['gates']
+        gate=torch.stack(gates).mean() if gates else h.new_zeros(())
+        choices=[row['position'] for row in result['actions']]
+        return self.read(states) if read else None,result['state'],states,gate,choices
 
     def observe_single(self,h,o):
-        # A freshly emitted self-action is the only currently visible event;
-        # it still uses exactly the same selection/eye/brain path.
-        pos=o.new_zeros((o.shape[0],1))
-        return self.select_observation(h,o[:,None,:],pos)[0]
+        # Actual own expression becomes available to the same eye interface.
+        lens=torch.ones(o.shape[0],dtype=torch.long,device=o.device)
+        source=PhysicalObservationPacket(o[:,None,:],lens)
+        zero=torch.zeros_like(lens)
+        angle=self.next_observation_phase(h)
+        acquired=source.acquire(zero,zero,zero+2,lens.bool(),angle)
+        nxt,_=self.advance_with_gate(h,acquired.mean)
+        return self.with_observation_phase(nxt,angle+self.observation_phase_feedback(acquired.mean))
 
     def receive_eye(self,h,o):
-        """Input is first processed *within the eye*. No brain coordinate is changed.
-
-        The eye is represented in the interior of the native matrix ball.
-        E=eta V/sqrt(1+||V||_F^2), V=J o+F_e(Eold)+F_b(Bold).
-        This is the direct endpoint of the matrix Riccati action: translate
-        old E to zero and zero to target E with opposite/forward hyperbolic
-        boosts. The direct endpoint eliminates redundant exact transformations.
-        """
+        """Ordinary eye amplitude dynamics; no imposed global norm or bound."""
         eye,b,extra=self.split_field(h)
         brain=torch.cat((b,extra),-1)
         feedback=(self.feedback_eye(self.feedback_in(h)) if self.coupling_rank else
                   self.eye_recurrence(eye)+self.brain_eye(brain))
         v=o@self.eye_basis.T+feedback
-        eta=.5
-        target=eta*v/(1+v.square().sum(-1,keepdim=True)).sqrt()
+        target=.5*eye+v
         return torch.cat((target,b,extra),-1)
 
     def eye_result(self,h):
         eye,_,_=self.split_field(h)
-        # Invert the actual bounded coordinate, not the raw input buffer.
-        v=eye/(.25-eye.square().sum(-1,keepdim=True)).clamp_min(1e-10).sqrt()
-        return self.eye_output(v)
+        return self.eye_output(eye)
 
     def transmission(self,h):
         z=(self.feedback_gate(self.feedback_in(h)) if self.coupling_rank else self.transfer_control(h))
@@ -791,12 +939,12 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         if h.shape[1:]!=(480,2,2,2):raise ValueError('multimode candidate needs a 480-position tensor field')
         f=self.tensor_features(h)
         v=torch.einsum('bo,ioxyz->bixyz',o,self.tensor_eye_input)+torch.einsum('br,irxyz->bixyz',f,self.tensor_eye_feedback)
-        e=.5*v/(1+v.square().sum((1,2,3,4),keepdim=True)).sqrt()
-        return torch.cat((e,h[:,120:]),1)
+        e=.5*h[:,:120]+v
+        # Phase is a separate coordinate from the observed amplitudes.
+        return self.with_observation_phase(torch.cat((e,h[:,120:]),1),self.observation_phase(h))
 
     def eye_result(self,h):
-        E=h[:,:120];den=(.25-E.square().sum((1,2,3,4),keepdim=True)).clamp_min(1e-10).sqrt()
-        return torch.einsum('bixyz,oixyz->bo',E/den,self.tensor_eye_output)
+        return torch.einsum('bixyz,oixyz->bo',h[:,:120],self.tensor_eye_output)
 
     def transmission(self,h):
         # Smooth continuous directional selection is trainable away from hard
@@ -891,6 +1039,23 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
             o=self.direction(utterance_ids[:,j])+self.action_delta
             prospective=self.observe_single(prospective,o)
         return torch.einsum('bixyz,kixyz->bk',prospective[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
+
+    def choose_expression(self,h,legal,log_prob=None):
+        """Brain chooses meaning-bearing expression, including completion.
+        No shortlist or semantic operation belongs to the mouth interface.
+        The batch limit is a memory bound, not a restriction on candidates.
+        """
+        if not legal:raise ValueError('no physically legal expression')
+        if log_prob is None:log_prob=self.read(h)[0].log_softmax(-1)
+        ids=torch.tensor(legal,dtype=torch.long,device=h.device)
+        parts=[]
+        for block in ids.split(48):
+            state=h.expand(len(block),*h.shape[1:])
+            consequence=self.predict_expression_effect(state,block[:,None])
+            quality=torch.nn.functional.logsigmoid(consequence[:,0])
+            completion=torch.where(block==0,torch.nn.functional.logsigmoid(consequence[:,1]),torch.zeros_like(quality))
+            parts.append(log_prob[block]+quality+completion)
+        return int(ids[torch.cat(parts).argmax()].item())
 
     def read(self,h):
         # Brain chooses external symbols through the shared language action

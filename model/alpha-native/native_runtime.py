@@ -243,14 +243,12 @@ def respond(model, state, questions, limit=40):
                 if stopped[i]:events.append(0);continue
                 legal,complete=prefix_legal(model,prefix)
                 raw=z[i].log_softmax(-1)
-                top=[legal[j] for j in z[i,legal].topk(min(2,len(legal))).indices.tolist()]
-                if complete:top.append(0)
-                ids=torch.tensor(top,device=h.device,dtype=torch.long)
-                prospective=h[i:i+1].expand(len(top),*h.shape[1:])
-                effect=model.predict_expression_effect(prospective,ids[:,None])
-                score=raw[ids]+torch.nn.functional.logsigmoid(effect[:,0])
-                score=score+torch.where(ids==0,torch.nn.functional.logsigmoid(effect[:,1]),torch.zeros_like(score))
-                k=top[int(score.argmax())];events.append(k)
+                # All physically legal outgoing events compete. The codec
+                # only rejects invalid transport sequences; it supplies no
+                # semantic shortlist or hard-coded preferred character.
+                candidates=list(dict.fromkeys([int(k) for k in legal if k!=0]+([0] if complete else [])))
+                k=model.choose_expression(h[i:i+1],candidates,raw)
+                events.append(k)
                 if k==0:stopped[i]=True
                 else:prefix.append(k)
             if all(stopped):break
