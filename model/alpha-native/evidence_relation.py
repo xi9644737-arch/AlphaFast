@@ -9,7 +9,7 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         super().__init__(symbols)
         self.evidence_step=nn.Parameter(torch.zeros(()))
 
-    def advance(self,h,o,e=None):
+    def open_arguments(self,h,o):
         X=h.reshape(-1,self.n_relations,self.rel_m,self.k)
         z=self.rec(h*self.state_scale)+o
         z=z/(1+z.square().mean(-1,keepdim=True)).sqrt()
@@ -26,7 +26,11 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         b=unit(b+self.evidence_step.tanh()*v)
         residual=target-mv(X,b)
         rate=self.duration.tanh()*br.norm(dim=-1,keepdim=True)/math.sqrt(self.k)
-        return local_reorganize(open_residual_flow(X,residual,b,rate)).flatten(1)
+        return X,residual,b,rate
+
+    def advance(self,h,o,e=None):
+        X,r,b,rate=self.open_arguments(h,o)
+        return local_reorganize(open_residual_flow(X,r,b,rate)).flatten(1)
 
     def consequence(self,h,ids):
         """Joint log probability of a supplied actual outcome and its native continuation.
