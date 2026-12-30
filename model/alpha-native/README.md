@@ -1,4 +1,24 @@
-# Alpha native model — experimental research snapshot
+# Alpha native model
+
+## 本地入口
+
+正式源码在 `model/alpha-native`。本地运行需要工作区根目录的 `private`，权重、优化器、符号、起始状态和配置均不随源码分发。独立问题从同一份保存状态出发，不写回会话。以下命令在工作区根目录执行。
+
+```powershell
+python model/alpha-native/native_runtime.py "小林在左边，小雨在右边。小雨在哪？"
+python model/alpha-native/native_runtime.py --reference 40 "小林在左边，小雨在右边。小雨在哪？"
+python model/alpha-native/native_runtime.py --root private/conditional_01 "小林在左边，小雨在右边。小雨在哪？"
+python model/alpha-native/check_condition.py
+```
+
+第一条按现役清单加载，第二条复现原训练脚本的归一化，第三条加载冻结的条件作用候选。清单的参考行数为 20，训练程序按两场的总行数 40 归一化，两者可能产生不同回答。只在复现时显式覆盖。普通加载校验清单提供的摘要和张量结构。回答含原始事件 ID、文本与停止标志，达到 40 次决策上限仍未停止计失败。
+
+- `evidence_relation.py` 承担单一原生递推。旧模型的 `condition_rank=0`，无需附加参数。条件模型在同一开放作用前以输入调节矩阵，详见 [推导与边界](CONDITIONAL_ACTION.md)。
+- `fit_condition.py` 用本地 CUDA 和现役模型训练。指定 `--out private/新目录名`，已有目录拒绝覆盖。模型权重从父模型迁移，新参数和重参数化坐标使用独立 Adam 状态。新优化器与现役的 EffectiveRelationOptimizer 不可互换。
+- `evaluate_condition.py --root private/新目录名 --ledger "研究台账的绝对路径"` 生成新评测目录。`transfer_set.py --root private/新目录名` 作冻结后的迁移诊断。`verify_condition.py --ledger "研究台账的绝对路径"` 复核默认候选的已存结果，另存 audit.json。省略评测的台账参数时不做历史题面排查。
+- `causal_action.py` 是第二十稿有限子族的数学实验，普通加载和作答没有调用它。旧推导及历史结果按当时实现解读。
+
+## Original research snapshot
 
 This is a standalone, untrained Python/PyTorch implementation of the current experimental Alpha model body. It is distinct from the Rust Alpha Fast compiler and its established operator ABI. The single continuing model state holds homogeneous interacting relations, not separately assigned skill modules. Two shared-endpoint 20×8 relations (320 scalars) are a temporary architectural choice, not a required or optimal size.
 
@@ -36,3 +56,11 @@ The optimizer's first moments are lifted as block covectors. Scalar historical s
 ## Causal action discovery candidate (derivation 20)
 
 `causal_action.py` implements the residual coordinate solution for a complete real observation block (equation 23), a bounded low-description affine recurrence search from verified binary decisions (equation 26), and the native invariant-subfamily action construction (equations 33–37). The persistent state is the original pair of relation fields; the causal coordinates are read from the field only for the current native finite action. A learned shared recurrence is not an answer lookup. The restricted candidate search retains the equally short feasible alternatives; it does not solve arbitrary variable binding, unrestricted history reconstruction, or migrate arbitrary parent fields. `check_causal_action.py` checks the residual minimization identity, native composition and linear readout. No private teacher records or weights are included.
+
+## Native eye–brain field and tensor-lift research candidate
+
+The latest candidate uses a single ongoing field with 480 physical state positions: a 120-scalar eye (15×8), a 360-scalar brain (20×8, 20×8, 5×8), and a stateless language readout from the brain. `CoupledEyeBrainAlpha` receives and computes an observation in the eye, then selectively transmits the actual eye result to the brain. Its learned brain-to-eye feedback and 16-mode joint low-rank coupling can also guide the next relative physical observation position. Transfer is distinct from observing or updating parameters. The existing scalar native alpha law is retained.
+
+The tensor lift changes each of the 480 positions to a 2×2×2 order-three tensor. Call `model.tensorize(state, shape=(2,2,2))` after `migrate_coupled_eye_brain`, then use the same `advance`, `think`, and `read` interfaces. The activity is shaped `(batch, 480, 2, 2, 2)` (3840 scalars per state). The eight fibers run the original shared alpha law; no interaction between tensor axes and no independent model parameters are added. The symmetric lift reproduces scalar outputs to floating-point precision. The language readout averages fiber readouts. This is an intentional controlled representation change, not a claim that the tensor shape alone creates new relational capacity.
+
+`eye_brain_trial.py`, `coupling_small_sample.py`, `eye_gaze_trial.py`, and `tensor_lift_trial.py` are reproducible research drivers. Teacher files and model checkpoints must be supplied locally; they are not included in the public repository. The latest tensor lift preserved the scalar candidate's answers in the actual comparison but did not improve generalization. This candidate has **not** replaced the saved official checkpoint.
