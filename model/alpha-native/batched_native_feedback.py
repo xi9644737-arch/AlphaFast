@@ -35,7 +35,7 @@ def batch_objective(model,examples,observation_weight=0.):
   result=result+observation_weight*(obs*mask).sum()/mask.sum().clamp_min(1)
  return result
 
-def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=(),groups=(),checkpoint_groups=(),reference_nll=None,conditional_weight=0.,first_failure=None,first_failure_weight=0.):
+def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=(),groups=(),checkpoint_groups=(),reference_nll=None,conditional_weight=0.,first_failure=None,first_failure_weight=0.,paired_outcomes=(),paired_weight=0.):
     """A single shared native trajectory objective preserving the hard decisions.
     Evidence is a verified question/answer, not an assigned latent feature.
     Each real answer contributes its worst unresolved legal decision plus
@@ -64,6 +64,18 @@ def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=
             raise ValueError('conditional evidence needs one fixed reference per answer')
         risks=risks+conditional_weight*F.relu(.1+complete-reference_nll.detach().to(complete))
     result=torch.stack([risks[list(group)].mean() for group in checkpoint_groups]).mean() if checkpoint_groups else risks.mean()
+    if paired_weight and paired_outcomes:
+        # The caller has checked that these are mutually distinguishable real
+        # outcomes of the SAME request under two different observations.
+        # Compare each reported outcome under both contexts; source-independent
+        # output preferences cancel within each comparison.
+        pairs=sorted(set(tuple(sorted(x)) for x in paired_outcomes))
+        pairs=[(a,b) for a,b in pairs if a!=b and targets[a]!=targets[b]]
+        if pairs:
+            own,other=zip(*[(i,j) for a,b in pairs for i,j in ((a,b),(b,a))])
+            own=torch.tensor(own,device=device);other=torch.tensor(other,device=device)
+            wrong=outcome_nll_from_state(model,h[other],t[own],tl[own])
+            result=result+paired_weight*F.relu(.15+complete[own]-wrong).mean()
     # Equal raw action in verified different histories supplies a shared
     # learning target. The most unresolved context must also improve,
     # without requiring the hidden states or even the answers to coincide.
@@ -122,7 +134,7 @@ def effective_feedback_step(model,optimizer,loss,protect_visual=True):
     return float(norm)
 
 
-def trajectory_consequence_objective(model,trajectories,share_outcomes=False,event_information_weight=0.):
+def trajectory_consequence_objective(model,trajectories,share_outcomes=False,event_information_weight=0.,compare_repeated_queries=True,paired_outcomes=(),paired_weight=0.,first_failure=None,first_failure_weight=0.):
     """One native continuous trace per real observation stream.
     A teacher may explicitly ask at several checkpoints. The query is a
     temporary continuation from that real prefix; the observed stream
@@ -154,7 +166,7 @@ def trajectory_consequence_objective(model,trajectories,share_outcomes=False,eve
     contrasts=[]
     # Contrast each checkpoint against each distinct verified alternative,
     # not the number of times a competing answer happened to be observed.
-    for alternatives in by_question.values():
+    for alternatives in by_question.values() if compare_repeated_queries else ():
         items=list(alternatives.values())
         for i,indices in enumerate(items):
             for other in items[i+1:]:
@@ -163,7 +175,7 @@ def trajectory_consequence_objective(model,trajectories,share_outcomes=False,eve
     groups=[]
     if share_outcomes:
         groups=[tuple(g) for g in list(by_action.values())+list(by_verified.values())+checkpoints if len(g)>1]
-    result=reusable_feedback_objective(model,examples,observation_weight=0.,contrasts=contrasts,groups=groups,checkpoint_groups=checkpoints)
+    result=reusable_feedback_objective(model,examples,observation_weight=0.,contrasts=contrasts,groups=groups,checkpoint_groups=checkpoints,paired_outcomes=paired_outcomes,paired_weight=paired_weight,first_failure=first_failure,first_failure_weight=first_failure_weight)
     if event_information_weight:
         # All observed symbol transitions within a real event provide additional
         # causal evidence from the SAME trace, not guessed future commands.
@@ -291,4 +303,14 @@ def answer_context_reference(model,examples):
         z=torch.cat((model.read(h)[:,None,:],g),1)
     else:z=model.read(h)[:,None,:]
     mask=torch.arange(t.shape[1],device=device)[None,:]<tl[:,None]
+    return (F.cross_entropy(z.transpose(1,2),t,reduction='none')*mask).sum(-1)/tl
+
+
+def outcome_nll_from_state(model,h,t,tl):
+    """Exact native conditional answer risk, reusing already observed states."""
+    if t.shape[1]>1:
+        g,_,_=model.advance_batch(t[:,:-1],tl-1,h,generated=True)
+        z=torch.cat((model.read(h)[:,None,:],g),1)
+    else:z=model.read(h)[:,None,:]
+    mask=torch.arange(t.shape[1],device=h.device)[None,:]<tl[:,None]
     return (F.cross_entropy(z.transpose(1,2),t,reduction='none')*mask).sum(-1)/tl
