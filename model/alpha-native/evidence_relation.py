@@ -2,7 +2,7 @@
 import math,torch
 import torch.nn as nn
 from shared_relation import SharedRelationAlpha
-from alpha import unit,mv,open_residual_flow,local_reorganize,innovation_residual,endpoint_open_generator
+from alpha import unit,mv,open_residual_flow,local_reorganize,innovation_residual,endpoint_open_generator,curvature_tangent_step,endpoint_boost_coordinate,generator_boost_coordinate,rational_open_flow
 
 class EvidenceRelationAlpha(SharedRelationAlpha):
     def __init__(self,symbols=()):
@@ -12,8 +12,9 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         # No new learned parameter and no separate inference path.
         self.residual_transport_strength=0.
         self.endpoint_transport_mix=0.
+        self.curvature_transport_mix=0.
 
-    def open_arguments(self,h,o):
+    def open_arguments(self,h,o,direct_endpoint=False):
         X=h.reshape(-1,self.n_relations,self.rel_m,self.k)
         z=self.rec(h*self.state_scale)+o
         z=z/(1+z.square().mean(-1,keepdim=True)).sqrt()
@@ -27,7 +28,11 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         g=grad-(b*grad).sum(-1,keepdim=True)*b
         S=X.transpose(-1,-2)@X
         v=g-mv(S,g);v=v-(b*v).sum(-1,keepdim=True)*b
-        b=unit(b+self.evidence_step.tanh()*v)
+        legacy=unit(b+self.evidence_step.tanh()*v)
+        if self.curvature_transport_mix:
+            safe=curvature_tangent_step(X,b,target,self.evidence_step.tanh())
+            b=unit(legacy+self.curvature_transport_mix*(safe-legacy))
+        else:b=legacy
         q=mv(X,b)
         residual=target-q
         if self.residual_transport_strength:
@@ -38,17 +43,20 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
             # Current duration magnitude supplies a smooth bounded fraction away from zero.
             fraction=-torch.expm1(-rate.abs())
             endpoint=q+fraction*(target-q)
-            gen=endpoint_open_generator(q,endpoint)
             valid=(q.square().sum(-1,keepdim=True)<1-1e-5)&(endpoint.square().sum(-1,keepdim=True)<1-1e-5)
             old=rate*residual
-            gen=torch.where(valid,gen,old)
+            if direct_endpoint and self.endpoint_transport_mix==1.:
+                return X,torch.where(valid,endpoint_boost_coordinate(q,endpoint),generator_boost_coordinate(old)),b,torch.ones_like(rate)
+            gen=torch.where(valid,endpoint_open_generator(q,endpoint),old)
             residual=old+self.endpoint_transport_mix*(gen-old)
             rate=torch.ones_like(rate)
         return X,residual,b,rate
 
     def advance(self,h,o,e=None):
-        X,r,b,rate=self.open_arguments(h,o)
-        return local_reorganize(open_residual_flow(X,r,b,rate)).flatten(1)
+        direct=self.endpoint_transport_mix==1.
+        X,r,b,rate=self.open_arguments(h,o,direct_endpoint=direct)
+        y=rational_open_flow(X,r,b) if direct else open_residual_flow(X,r,b,rate)
+        return local_reorganize(y).flatten(1)
 
     def consequence(self,h,ids):
         """Joint log probability of a supplied actual outcome and its native continuation.

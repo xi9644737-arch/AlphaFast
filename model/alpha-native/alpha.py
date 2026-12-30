@@ -162,10 +162,57 @@ def endpoint_open_generator(q,target):
     Smooth at coincident endpoints; callers keep unit-ball margin.
     """
     eps=1e-6
-    g0=(1-q.square().sum(-1,keepdim=True)).clamp_min(eps).rsqrt()
-    g1=(1-target.square().sum(-1,keepdim=True)).clamp_min(eps).rsqrt()
-    d=(g1*target-g0*q)/(g1+g0)
+    d=endpoint_boost_coordinate(q,target)
     a2=d.square().sum(-1,keepdim=True)
     a=a2.clamp_min(1e-12).sqrt().clamp_max(1-eps)
     atanhc=torch.where(a2<1e-6,1+a2/3+a2.square()/5,torch.atanh(a)/a)
     return 2*d*atanhc
+
+def curvature_tangent_step(X,b,target,rate):
+    """A finite residual-decreasing spherical correction for unit b.
+
+    S=X.T X, C=I-S+||S||_F I has minimum eigenvalue >=1.
+    Its projected direction is tangent and descending for the local fit.
+    Along the unit-speed great circle the second derivative of the fit
+    is bounded above by ||X||_2²+||target||||X||_2; use the Gram
+    Frobenius upper bound to choose a finite safe angle.
+    """
+    S=X.transpose(-1,-2)@X
+    s=S.square().sum((-1,-2),keepdim=False).clamp_min(1e-30).sqrt().unsqueeze(-1)
+    g=mv(X.transpose(-1,-2),target-mv(X,b))
+    gp=g-(g*b).sum(-1,keepdim=True)*b
+    d=(1+s)*gp-mv(S,gp)
+    d=d-(d*b).sum(-1,keepdim=True)*b
+    n=d.square().sum(-1,keepdim=True).clamp_min(1e-30).sqrt()
+    u=d/n
+    slope=(gp*u).sum(-1,keepdim=True).clamp_min(0)
+    curvature=s+target.square().sum(-1,keepdim=True).clamp_min(1e-30).sqrt()*s.sqrt()
+    budget=torch.atan(rate.abs()*n)
+    angle=torch.minimum(budget,slope/curvature.clamp_min(1e-12))
+    return b*torch.cos(angle)+u*torch.sin(angle)
+
+
+def endpoint_boost_coordinate(q,target):
+    """Half-rapidity vector directly from two hyperboloid endpoints."""
+    eps=1e-6
+    g0=(1-q.square().sum(-1,keepdim=True)).clamp_min(eps).rsqrt()
+    g1=(1-target.square().sum(-1,keepdim=True)).clamp_min(eps).rsqrt()
+    return (g1*target-g0*q)/(g1+g0)
+
+def generator_boost_coordinate(g):
+    """Integrated generator -> half-rapidity, with a smooth zero limit."""
+    n2=g.square().sum(-1,keepdim=True);n=n2.clamp_min(1e-12).sqrt()
+    factor=torch.where(n2<1e-6,.5-n2/24+n2.square()/240,torch.tanh(n/2)/n)
+    return g*factor
+
+def rational_open_flow(X,d,b):
+    """The original open flow in half-rapidity coordinates.
+    sinh(t)*a=2d/(1-d²) and (cosh(t)-1)*aa.T=2dd.T/(1-d²).
+    Eliminate the inverse hyperbolic map and its forward evaluation.
+    """
+    d2=d.square().sum(-1,keepdim=True)
+    v=mv(X.transpose(-1,-2),d)
+    c=2/(1-d2).clamp_min(1e-6)
+    Y=X+outer(c*d,b+v)
+    w=c*(v+d2*b)
+    return Y-outer(mv(Y,b),w)/(1+(w*b).sum(-1,keepdim=True)).unsqueeze(-1)

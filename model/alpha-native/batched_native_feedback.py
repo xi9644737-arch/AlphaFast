@@ -70,22 +70,25 @@ def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=
     # without requiring the hidden states or even the answers to coincide.
     if groups:
         result=result+.5*torch.stack([risks[list(group)].max() for group in groups]).mean()
-    # A verified different answer in a matched situation supplies a genuine
-    # negative consequence; same-answer cases never become artificial negatives.
+    # Real matched histories can disagree at the same next decision. Until
+    # the first differing answer token, both candidate continuations share
+    # the exact same prefix, so the log-softmax normalizer cancels.
+    # No need to execute an entire wrong continuation.
     if contrasts:
-        ix=[];alt=[]
-        for a,b in contrasts:
-            if targets[a] == targets[b]:continue
-            ix.extend((a,b));alt.extend((targets[b],targets[a]))
-        if ix:
-            at,al=pack(alt);hs=h[torch.tensor(ix,device=device)]
-            if at.shape[1]>1:
-                ag,_,_=model.advance_batch(at[:,:-1],al-1,hs,generated=True)
-                az=torch.cat((model.read(hs)[:,None,:],ag),1)
-            else: az=model.read(hs)[:,None,:]
-            mask=torch.arange(at.shape[1],device=device)[None,:]<al[:,None]
-            wrong=(F.cross_entropy(az.transpose(1,2),at,reduction="none")*mask).sum(-1)/al
-            result=result+F.softplus(.5+complete[torch.tensor(ix,device=device)]-wrong).mean()
+        differences=[]
+        for a,b in set(tuple(sorted(pair)) for pair in contrasts):
+            if targets[a]==targets[b]:continue
+            j=next(k for k,(x,y) in enumerate(zip(targets[a],targets[b])) if x!=y)
+            xa,xb=targets[a][j],targets[b][j]
+            # EOS is decided by the native independent stop probability.
+            if xa==0 or xb==0:
+                for i,tok in ((a,xa),(b,xb)):
+                    z=logits[i,j];stop=z[0]-torch.logsumexp(z[1:],0)
+                    differences.append(stop if tok==0 else -stop)
+            else:
+                differences.extend((logits[a,j,xa]-logits[a,j,xb],
+                                    logits[b,j,xb]-logits[b,j,xa]))
+        if differences:result=result+F.softplus(.5-torch.stack(differences)).mean()
     if q.shape[1]>1 and observation_weight:
         mask=torch.arange(q.shape[1]-1,device=device)[None,:]<(ql-1)[:,None]
         pred=F.cross_entropy(obs[:,:-1].transpose(1,2),q[:,1:],reduction='none')
@@ -146,6 +149,13 @@ def trajectory_consequence_objective(model,trajectories,share_outcomes=False):
         for j in range(m):
             if trajectories[k][1][j][1]==trajectories[k+1][1][j][1]:
                 contrasts.append((indices[k,j],indices[k+1,j]))
+    # Same actual question asked at different points on one real stream:
+    # if the verified answer changes, the incoming event must matter.
+    for k,(_,events) in enumerate(trajectories):
+        for i,(_,q,a) in enumerate(events):
+            for j in range(i+1,len(events)):
+                _,qq,aa=events[j]
+                if q==qq and a!=aa:contrasts.append((indices[k,i],indices[k,j]))
     groups=[]
     if share_outcomes:
         by_action={};by_verified={}
