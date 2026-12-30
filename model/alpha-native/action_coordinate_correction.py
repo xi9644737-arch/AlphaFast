@@ -144,3 +144,103 @@ def readout_score_proposal(coordinates,features,raw_increments):
     code=delta[offset:offset+coordinates.model.code.numel()].view_as(coordinates.model.code)
     code[:,:coordinates.d]=D.T
     return delta,features@D-raw_increments,int(torch.linalg.matrix_rank(features))
+
+class ProtectedAction:
+    """Finite trajectory protection for text/generated-symbol action paths.
+    Only A and compensated effective inputs change; all other parameters stay fixed.
+    x are actual scaled pre-action states and ids are their actual symbol IDs.
+    The basis lives only in the teaching calculation, never in inference.
+    """
+    def __init__(self,model,x,ids,centered=False):
+        self.model=model
+        self.A=model.rec.weight.detach().clone()
+        self.code=model.code.detach().clone()
+        self.VR=model.visual_residual.detach().clone()
+        self.W,self.R=self.code.split((model.d,model.m+model.k),-1)
+        self.S=model.sensor.weight.detach()
+        xd=x.detach().double()
+        counts=torch.bincount(ids,minlength=model.vocab_size).clamp_min(1)
+        means=xd.new_zeros((model.vocab_size,model.d))
+        if centered:
+            means.index_add_(0,ids,xd);means=means/counts[:,None]
+        self.mean=means
+        H=xd-means[ids]
+        _,sv,Vh=torch.linalg.svd(H,full_matrices=False)
+        tol=max(H.shape)*torch.finfo(H.dtype).eps*sv.max().clamp_min(1e-30)
+        self.rank=int((sv>tol).sum())
+        self.Q=Vh[:self.rank].T.contiguous()
+        self.H=H
+
+    def project(self,g):
+        d=g.double()
+        return d-(d@self.Q)@self.Q.T
+
+    def gradient(self,value,retain_graph=False):
+        m=self.model
+        ga,gc,gv=torch.autograd.grad(value,(m.rec.weight,m.code,m.visual_residual),retain_graph=retain_graph,allow_unused=True)
+        if ga is None:ga=torch.zeros_like(self.A)
+        if gc is not None:
+            go=gc[:,m.d:].double()
+            ga=ga.double()-go.T@(self.W.double()+self.mean)
+        if gv is not None:ga=ga.double()-gv.double().T@self.S.T.double()
+        return ga.double()
+
+    @torch.no_grad()
+    def write(self,d,scale=1.):
+        m=self.model
+        if scale==0:
+            m.rec.weight.copy_(self.A);m.code.copy_(self.code);m.visual_residual.copy_(self.VR)
+            return
+        # Project before finite compensation; no mutation of W/S or normalization.
+        d=self.project(d)*scale
+        Anew=(self.A.double()+d).to(self.A.dtype)
+        actual=Anew.double()-self.A.double()
+        m.rec.weight.copy_(Anew)
+        m.code.copy_(torch.cat((self.W,(self.R.double()-(self.W.double()+self.mean)@actual.T).to(self.R.dtype)),-1))
+        m.visual_residual.copy_((self.VR.double()-self.S.T.double()@actual.T).to(self.VR.dtype))
+
+def common_two_direction(g1,g2):
+    """Closest point to zero on the segment of two first-order directions."""
+    d=g1-g2;den=d.square().sum()
+    if float(den)==0:return g1
+    w=(-(g2*d).sum()/den).clamp(0,1)
+    return w*g1+(1-w)*g2
+
+def normalized_readout_proposal(coordinates,features,target_logits,rtol=1e-9):
+    """Exact relative-logit realization at the current native normalization.
+    Only W changes (with O compensation); return no proposal if specified
+    relative scores are infeasible. Finite actual forwards remain necessary.
+    """
+    W=coordinates.W.double();F=features.double();Zstar=target_logits.double()
+    if F.ndim!=2 or F.shape[1]!=coordinates.d or Zstar.shape!=(len(F),len(W)):
+        raise ValueError('invalid feature/target shapes')
+    sigma=W[:256].norm()/16
+    if float(sigma)<=coordinates.d**.5*1e-6:
+        return None,dict(reason='readout scale floor')
+    U=W/sigma;Z=F@U.T
+    def center(q):return q-q[:,:256].mean(1,keepdim=True)
+    pinv=torch.linalg.pinv(F)
+    D0=(pinv@center(Z)).T;D=(pinv@center(Zstar)).T
+    error=float((F@D.T-center(Zstar)).abs().max())
+    norm2=float(D[:256].square().sum())
+    info=dict(rank=int(torch.linalg.matrix_rank(F)),relative_residual=error,required_byte_energy=norm2)
+    if error>rtol*max(1.,float(Zstar.abs().max())) or norm2>256+1e-8:
+        return None,info
+    N=U-D0;P=pinv@F
+    n2=float(N[:256].square().sum());rest=max(0.,256-norm2)
+    if n2>1e-20:
+        beta=(rest/n2)**.5
+        a=P@N[:256].mean(0)
+        V=D.clone()
+        V[:256]+=beta*N[:256]
+        V[256:]+=U[256:]@(torch.eye(F.shape[1],device=F.device,dtype=F.dtype)-P)+beta*a
+    else:
+        a=torch.zeros(F.shape[1],device=F.device,dtype=F.dtype);a[0]=(rest/256)**.5
+        V=D+a
+        beta=0.
+    dW=(sigma*V-W).to(coordinates.W.dtype)
+    delta=coordinates.W.new_zeros(sum(p.numel() for p in coordinates.params))
+    off=sum(p.numel() for p in coordinates.params[:coordinates.c])
+    delta[off:off+coordinates.model.code.numel()].view_as(coordinates.model.code)[:,:coordinates.d]=dW
+    info.update(beta=beta,norm=float(dW.norm()),normalization_error=abs(float(V[:256].norm())-16))
+    return delta,info
