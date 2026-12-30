@@ -20,3 +20,15 @@ def quotient_open(G,P,c,b,t,index):
 def quotient_closed(G,P,k):
  # Same local curvature core as model, no full X reconstruction.
  S=torch.stack((G[:,:k,:k],G[:,k:,k:]),1);Sj=S.flip(1);Q=torch.stack((G[:,k:,:k],G[:,:k,k:]),1);M=Q.transpose(-1,-2)@Q;K=S@M-M@S;K=.5*(K-K.transpose(-1,-2));W=S@Sj@S;W=.5*(W+W.transpose(-1,-2));fn=lambda A:A.square().sum((-1,-2),keepdim=True).clamp_min(1e-30).sqrt();beta=torch.maximum(fn(S)*fn(M),fn(W)).clamp_min(1e-12);R=polar_stable(torch.eye(k,dtype=G.dtype,device=G.device)+(K+W)/beta);L=torch.zeros_like(G);L[:,:k,:k]=R[:,0];L[:,k:,k:]=R[:,1];return L.transpose(-1,-2)@G@L,P@L
+def residual_gram(G,P):
+ R=G-P.transpose(-1,-2)@P;return .5*(R+R.transpose(-1,-2))
+def consequence_uncertainty(G,P,v,orthogonal_direction_norm):
+ R=residual_gram(G,P);return orthogonal_direction_norm*(v*mv(R,v)).sum(-1).clamp_min(0).sqrt()
+def refine_projection(G,P,measured_row):
+ # A genuinely measured unit-anchor projection row, not a guessed value from a discarded state.
+ Q=torch.cat((P,measured_row.unsqueeze(-2)),dim=-2);R=residual_gram(G,Q);eig=torch.linalg.eigvalsh(R).amin(-1)
+ if (eig < -1e-9).any():raise ValueError('new projection inconsistent with existing Gram evidence')
+ return Q,R
+def drop_projection(G,P,index):
+ # Intentionally discard only this observable row; possible future uncertainty is represented by residual Gram.
+ return torch.cat((P[:,:index],P[:,index+1:]),dim=1)
