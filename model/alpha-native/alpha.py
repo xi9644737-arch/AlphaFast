@@ -216,3 +216,23 @@ def rational_open_flow(X,d,b):
     Y=X+outer(c*d,b+v)
     w=c*(v+d2*b)
     return Y-outer(mv(Y,b),w)/(1+(w*b).sum(-1,keepdim=True)).unsqueeze(-1)
+
+
+def bounded_relation_endpoint(q, displacement, radius2=1.-2e-5):
+    """Keep a finite innovation step in the open relation ball.
+
+    On a ray q+s*d, solve a*s^2+2*b*s=c, where a=d.d,
+    b=q.d and c=radius2-q.q. Only shorten a step that crosses the
+    allowed radius; an exterior starting point is handled by the caller.
+    """
+    endpoint=q+displacement
+    q2=q.square().sum(-1,keepdim=True)
+    a=displacement.square().sum(-1,keepdim=True)
+    b=(q*displacement).sum(-1,keepdim=True)
+    c=(radius2-q2).clamp_min(0.)
+    h=(b.square()+a*c).clamp_min(1e-30).sqrt()
+    positive=c/(h+b).clamp_min(1e-30)
+    negative=(h-b)/a.clamp_min(1e-30)
+    scale=torch.where(b>=0,positive,negative).clamp(0.,1.)
+    crossing=(q2<radius2)&(endpoint.square().sum(-1,keepdim=True)>radius2)
+    return q+torch.where(crossing,scale,torch.ones_like(scale))*displacement

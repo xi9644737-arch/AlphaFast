@@ -2,7 +2,7 @@
 import math,torch
 import torch.nn as nn
 from shared_relation import SharedRelationAlpha
-from alpha import unit,mv,open_residual_flow,local_reorganize,innovation_residual,endpoint_open_generator,curvature_tangent_step,endpoint_boost_coordinate,generator_boost_coordinate,rational_open_flow
+from alpha import unit,mv,open_residual_flow,local_reorganize,innovation_residual,endpoint_open_generator,curvature_tangent_step,endpoint_boost_coordinate,generator_boost_coordinate,rational_open_flow,bounded_relation_endpoint
 
 class EvidenceRelationAlpha(SharedRelationAlpha):
     def __init__(self,symbols=()):
@@ -13,6 +13,7 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         self.residual_transport_strength=0.
         self.endpoint_transport_mix=0.
         self.curvature_transport_mix=0.
+        self.endpoint_innovation_mix=0.
 
     def open_arguments(self,h,o,direct_endpoint=False):
         X=h.reshape(-1,self.n_relations,self.rel_m,self.k)
@@ -42,7 +43,11 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
             # One scalar relation-change budget, not independent radial/tangent gains.
             # Current duration magnitude supplies a smooth bounded fraction away from zero.
             fraction=-torch.expm1(-rate.abs())
-            endpoint=q+fraction*(target-q)
+            # Keep the very same effective innovation in the finite endpoint
+            # path. The legacy endpoint used target-q even after transforming
+            # the residual, silently bypassing that transform at mix=1.
+            displacement=fraction*((target-q)+self.endpoint_innovation_mix*(residual-(target-q)))
+            endpoint=bounded_relation_endpoint(q,displacement) if self.endpoint_innovation_mix else q+displacement
             valid=(q.square().sum(-1,keepdim=True)<1-1e-5)&(endpoint.square().sum(-1,keepdim=True)<1-1e-5)
             old=rate*residual
             if direct_endpoint and self.endpoint_transport_mix==1.:
