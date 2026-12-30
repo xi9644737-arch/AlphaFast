@@ -14,6 +14,7 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         self.endpoint_transport_mix=0.
         self.curvature_transport_mix=0.
         self.endpoint_innovation_mix=0.
+        self.closed_exposure_mix=0.
 
     def open_arguments(self,h,o,direct_endpoint=False):
         X=h.reshape(-1,self.n_relations,self.rel_m,self.k)
@@ -61,6 +62,14 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         direct=self.endpoint_transport_mix==1.
         X,r,b,rate=self.open_arguments(h,o,direct_endpoint=direct)
         y=rational_open_flow(X,r,b) if direct else open_residual_flow(X,r,b,rate)
+        if self.closed_exposure_mix:
+            # Half-rapidity d supplies the actual finite action exposure:
+            # tanh(t)=2||d||/(1+||d||²). Couple closed reorganization to
+            # this event rather than an unconditional unit exposure.
+            d=r if direct else generator_boost_coordinate(rate*r)
+            mag=d.norm(dim=-1,keepdim=True)
+            exposure=1+self.closed_exposure_mix*(2*mag/(1+mag.square())-1)
+            return local_reorganize(y,exposure=exposure).flatten(1)
         return local_reorganize(y).flatten(1)
 
     def consequence(self,h,ids):
