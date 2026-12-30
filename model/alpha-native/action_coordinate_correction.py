@@ -244,3 +244,74 @@ def normalized_readout_proposal(coordinates,features,target_logits,rtol=1e-9):
     delta[off:off+coordinates.model.code.numel()].view_as(coordinates.model.code)[:,:coordinates.d]=dW
     info.update(beta=beta,norm=float(dW.norm()),normalization_error=abs(float(V[:256].norm())-16))
     return delta,info
+
+class EffectiveRelationOptimizer:
+    """Momentum lives in explicit physical relation coordinates, never raw R.
+
+    For each coordinate block, use a scalar second moment of the gradient
+    Frobenius norm per entry. This commutes with orthogonal basis changes
+    within that block, unlike coordinatewise second moments. It is not a
+    claim of invariance under arbitrary nonlinear reparameterizations.
+    Historical raw Adam moments lack the cross terms required to reconstruct
+    these moments and are intentionally not imported. Learned model weights
+    and the continuing state are left intact.
+    """
+    coordinate_system="effective_relation_block_v1"
+    def __init__(self,lr=.0015,beta1=.9,beta2=.98,trust=.6,protect_visual=True):
+        self.lr,self.beta1,self.beta2,self.trust=lr,beta1,beta2,trust
+        self.protect_visual=protect_visual;self.moments={};self.steps=0
+    def state_dict(self):
+        return dict(coordinate_system=self.coordinate_system,lr=self.lr,beta1=self.beta1,
+                    beta2=self.beta2,trust=self.trust,protect_visual=self.protect_visual,
+                    steps=self.steps,moments=copy.deepcopy(self.moments))
+    def load_state_dict(self,state):
+        if state['coordinate_system']!=self.coordinate_system:
+            raise ValueError('incompatible moment coordinates; do not silently reinterpret')
+        for k in ('lr','beta1','beta2','trust','protect_visual','steps','moments'):
+            setattr(self,k,copy.deepcopy(state[k]))
+    def step(self, model, objective):
+        c=ActionCoordinates(model)
+        loss=objective();old=float(loss.detach());g=c.row(loss,retain_graph=False).detach()
+        if not torch.isfinite(g).all() or not torch.isfinite(loss):
+            raise ValueError('nonfinite physical gradient')
+        pieces=[];offset=0
+        for p in c.params:
+            n=p.numel();pieces.append(g[offset:offset+n].view_as(p));offset+=n
+        if self.protect_visual:
+            pieces[c.s]=torch.zeros_like(pieces[c.s]);pieces[c.v]=torch.zeros_like(pieces[c.v])
+        names={id(p):n for n,p in model.named_parameters()}
+        directions=[];proposal={};instant=[];t=self.steps+1
+        def direction(name,grad):
+            prev=self.moments.get(name)
+            if prev is None: m0=torch.zeros_like(grad);v0=grad.new_zeros(())
+            else:
+                m0=prev['m'].to(grad);v0=prev['v'].to(grad)
+                if m0.shape!=grad.shape:raise ValueError('physical moment shape mismatch')
+            m=self.beta1*m0+(1-self.beta1)*grad
+            v=self.beta2*v0+(1-self.beta2)*grad.square().mean()
+            proposal[name]=dict(m=m,v=v)
+            scale=(v/(1-self.beta2**t)).sqrt().clamp_min(1e-8)
+            return -self.lr*(m/(1-self.beta1**t))/scale,-self.lr*grad/scale
+        for i,(p,gi) in enumerate(zip(c.params,pieces)):
+            name=names[id(p)]
+            if self.protect_visual and i in (c.s,c.v):
+                directions.append(torch.zeros_like(gi));instant.append(torch.zeros_like(gi));continue
+            if i==c.c:
+                dw,do=gi.split((c.d,model.m+model.k),-1)
+                w,w0=direction('readout_W',dw);o,o0=direction('input_O',do)
+                directions.append(torch.cat((w,o),-1));instant.append(torch.cat((w0,o0),-1))
+            else:
+                d,d0=direction(name,gi);directions.append(d);instant.append(d0)
+        d=torch.cat([x.flatten() for x in directions])
+        # Momentum may point uphill after novel feedback. Use the current
+        # physically preconditioned gradient in that case.
+        if float(g@d)>=0:d=torch.cat([x.flatten() for x in instant])
+        d=d*min(1.,self.trust/max(float(d.norm()),1e-12))
+        accepted=False;new=old
+        for scale in (1.,.5,.25):
+            c.write(d,scale)
+            with torch.no_grad():new=float(objective())
+            if new<=old+1e-7:
+                self.moments=proposal;self.steps=t;accepted=True;break
+        if not accepted:c.write(d,0.)
+        return dict(accepted=accepted,old=old,new=new if accepted else old,norm=float(d.norm())*scale if accepted else 0.)
