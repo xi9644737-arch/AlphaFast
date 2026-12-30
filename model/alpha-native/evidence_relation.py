@@ -55,3 +55,19 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         states=[self(q,h,True)[1] for q in observations]
         matrix=torch.stack([torch.stack([self.consequence(s,y)[0] for y in outcomes],-1) for s in states],-2)
         return matrix,states
+
+    def advance_batch(self,ids,lengths,h,generated=False):
+        """Padded execution of the SAME action law. Padding is not an event.
+        Each row retains its terminal state; valid positions have ordinary derivatives.
+        """
+        if ids.ndim!=2 or lengths.ndim!=1 or ids.shape[0]!=lengths.numel():raise ValueError("invalid ragged batch")
+        if bool((lengths<0).any()) or bool((lengths>ids.shape[1]).any()):raise ValueError("invalid lengths")
+        o=self.direction(ids)+(self.action_delta if generated else 0)
+        states=[]
+        for j in range(ids.shape[1]):
+            nxt=self.advance(h,o[:,j])
+            h=torch.where((lengths>j).unsqueeze(-1),nxt,h)
+            states.append(h)
+        if not states:return h.new_empty((h.shape[0],0,self.vocab_size)),h,h.new_empty((h.shape[0],0,self.d))
+        trace=torch.stack(states,1)
+        return self.read(trace),h,trace
