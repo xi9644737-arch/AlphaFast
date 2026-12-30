@@ -35,7 +35,7 @@ def batch_objective(model,examples,observation_weight=0.):
   result=result+observation_weight*(obs*mask).sum()/mask.sum().clamp_min(1)
  return result
 
-def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=(),groups=(),checkpoint_groups=()):
+def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=(),groups=(),checkpoint_groups=(),reference_nll=None,conditional_weight=0.):
     """A single shared native trajectory objective preserving the hard decisions.
     Evidence is a verified question/answer, not an assigned latent feature.
     Each real answer contributes its worst unresolved legal decision plus
@@ -58,12 +58,11 @@ def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=
     ce=F.cross_entropy(logits.transpose(1,2),t,reduction='none')
     complete=(ce*valid).sum(-1)/tl
     # Each verified utterance is a constraint, even if most positions are correct.
-    costs=[]
-    for i,target in enumerate(targets):
-        margin,_=actual_decision_margins(model,logits[i,:len(target)],t[i,:len(target)])
-        gap=F.softplus(.3-margin)
-        costs.append(.5*gap.mean()+.5*gap.max())
-    risks=complete+torch.stack(costs)
+    risks=complete+batched_decision_cost(model,logits,targets)
+    if conditional_weight:
+        if reference_nll is None or reference_nll.shape!=complete.shape:
+            raise ValueError('conditional evidence needs one fixed reference per answer')
+        risks=risks+conditional_weight*F.relu(.1+complete-reference_nll.detach().to(complete))
     result=torch.stack([risks[list(group)].mean() for group in checkpoint_groups]).mean() if checkpoint_groups else risks.mean()
     # Equal raw action in verified different histories supplies a shared
     # learning target. The most unresolved context must also improve,
@@ -203,3 +202,71 @@ def verified_behavior_margins(model,examples):
         l=torch.cat((model.read(h)[:,None,:],g),1)
     else:l=model.read(h)[:,None,:]
     return torch.stack([actual_decision_margins(model,l[i,:len(y)],t[i,:len(y)])[0].min() for i,y in enumerate(tt)])
+
+
+def batched_decision_cost(model, logits, targets):
+    """Exact mean/worst legal decision risk per verified answer, in a ragged batch.
+
+    The legal masks depend on the real answer prefixes, not on predicted
+    hidden states. Construct them on CPU; one device transfer and batched
+    reductions replace per-position GPU launches. No new model parameters.
+    """
+    from actual_decision import prefix_legal
+    n, width, v = logits.shape
+    if len(targets) != n or any(not t or len(t)>width for t in targets):
+        raise ValueError('invalid target lengths')
+    rivals = torch.zeros(n,width,v,dtype=torch.bool)
+    content = torch.zeros(n,width,dtype=torch.bool)
+    signed_stop = torch.zeros(n,width,dtype=torch.int8)
+    ids = torch.zeros(n,width,dtype=torch.long)
+    for i,target in enumerate(targets):
+        prefix=[]
+        for j,t in enumerate(target):
+            legal,complete=prefix_legal(model,prefix)
+            ids[i,j]=t
+            if t==0:
+                if not complete or j!=len(target)-1:raise ValueError('illegal terminal')
+                signed_stop[i,j]=1
+                continue
+            if t not in legal or j==len(target)-1:raise ValueError('illegal content target')
+            other=[k for k in legal if k!=t]
+            if other:
+                rivals[i,j,other]=True;content[i,j]=True
+            if complete:signed_stop[i,j]=-1
+            prefix.append(t)
+    device=logits.device
+    rivals,content,signed_stop,ids=(x.to(device) for x in (rivals,content,signed_stop,ids))
+    selected=logits.gather(-1,ids.unsqueeze(-1)).squeeze(-1)
+    # Non-content positions may have no rival. Set their margin to zero
+    # before softplus to avoid an all-negative-infinity reduction gradient.
+    other=logits.masked_fill(~rivals,torch.finfo(logits.dtype).min).amax(-1)
+    margin=torch.where(content,selected-other,torch.zeros_like(selected))
+    stop=logits[:,:,0]-torch.logsumexp(logits[:,:,1:],-1)
+    mask_stop=signed_stop!=0
+    gc=F.softplus(.3-margin)*content
+    gs=F.softplus(.3-stop*signed_stop)*mask_stop
+    count=content.sum(-1)+mask_stop.sum(-1)
+    return .5*(gc.sum(-1)+gs.sum(-1))/count+.5*torch.cat((gc,gs),-1).amax(-1)
+
+@torch.no_grad()
+def answer_context_reference(model,examples):
+    """Teacher-forced answer risk from a reference context without the observation.
+
+    Compute once at the parent parameters and keep fixed during finite
+    acceptance. An unresolved conditional improvement gets extra weight,
+    without optimizing away the reference or imposing a latent alignment.
+    The caller supplies the actual neutral context (never the true answer).
+    This heuristic is not a mutual information estimator or a proof of reuse.
+    """
+    device=examples[0][0].device
+    def pack(seqs):
+        t=[torch.tensor(x,device=device,dtype=torch.long) for x in seqs]
+        return torch.nn.utils.rnn.pad_sequence(t,batch_first=True),torch.tensor([len(x) for x in t],device=device)
+    q,ql=pack([model.encode(e[1]) for e in examples]);t,tl=pack([model.encode(e[2])+[0] for e in examples])
+    _,h,_=model.advance_batch(q,ql,torch.cat([e[0] for e in examples]))
+    if t.shape[1]>1:
+        g,_,_=model.advance_batch(t[:,:-1],tl-1,h,generated=True)
+        z=torch.cat((model.read(h)[:,None,:],g),1)
+    else:z=model.read(h)[:,None,:]
+    mask=torch.arange(t.shape[1],device=device)[None,:]<tl[:,None]
+    return (F.cross_entropy(z.transpose(1,2),t,reduction='none')*mask).sum(-1)/tl
