@@ -152,3 +152,20 @@ def innovation_residual(q,r,strength=1.):
     """
     den=q.square().sum(-1,keepdim=True)+r.square().sum(-1,keepdim=True)
     return r-strength*q*(q*r).sum(-1,keepdim=True)/den.clamp_min(1e-30)
+
+def endpoint_open_generator(q,target):
+    """Integrated rank-one Riccati generator for q -> target in the open ball.
+
+    With unit b and q=Xb, qdot=g-q(g^Tq). In hyperboloid coordinates
+    gamma=(1-||q||²)^(-1/2), u=gamma*q, the boost direction is u1-u0
+    and tanh of half its rapidity is ||u1-u0||/(gamma0+gamma1).
+    Smooth at coincident endpoints; callers keep unit-ball margin.
+    """
+    eps=1e-6
+    g0=(1-q.square().sum(-1,keepdim=True)).clamp_min(eps).rsqrt()
+    g1=(1-target.square().sum(-1,keepdim=True)).clamp_min(eps).rsqrt()
+    d=(g1*target-g0*q)/(g1+g0)
+    a2=d.square().sum(-1,keepdim=True)
+    a=a2.clamp_min(1e-12).sqrt().clamp_max(1-eps)
+    atanhc=torch.where(a2<1e-6,1+a2/3+a2.square()/5,torch.atanh(a)/a)
+    return 2*d*atanhc

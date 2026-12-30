@@ -2,7 +2,7 @@
 import math,torch
 import torch.nn as nn
 from shared_relation import SharedRelationAlpha
-from alpha import unit,mv,open_residual_flow,local_reorganize,innovation_residual
+from alpha import unit,mv,open_residual_flow,local_reorganize,innovation_residual,endpoint_open_generator
 
 class EvidenceRelationAlpha(SharedRelationAlpha):
     def __init__(self,symbols=()):
@@ -11,6 +11,7 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         # Research homotopy from the deployed field to innovation-preserving flow.
         # No new learned parameter and no separate inference path.
         self.residual_transport_strength=0.
+        self.endpoint_transport_mix=0.
 
     def open_arguments(self,h,o):
         X=h.reshape(-1,self.n_relations,self.rel_m,self.k)
@@ -32,6 +33,17 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         if self.residual_transport_strength:
             residual=innovation_residual(q,residual,self.residual_transport_strength)
         rate=self.duration.tanh()*br.norm(dim=-1,keepdim=True)/math.sqrt(self.k)
+        if self.endpoint_transport_mix:
+            # One scalar relation-change budget, not independent radial/tangent gains.
+            # Current duration magnitude supplies a smooth bounded fraction away from zero.
+            fraction=-torch.expm1(-rate.abs())
+            endpoint=q+fraction*(target-q)
+            gen=endpoint_open_generator(q,endpoint)
+            valid=(q.square().sum(-1,keepdim=True)<1-1e-5)&(endpoint.square().sum(-1,keepdim=True)<1-1e-5)
+            old=rate*residual
+            gen=torch.where(valid,gen,old)
+            residual=old+self.endpoint_transport_mix*(gen-old)
+            rate=torch.ones_like(rate)
         return X,residual,b,rate
 
     def advance(self,h,o,e=None):

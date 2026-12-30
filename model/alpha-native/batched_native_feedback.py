@@ -122,17 +122,23 @@ def trajectory_consequence_objective(model,trajectories):
     are differentiated back through the same native action sequence.
     """
     examples=[];indices={}
-    for k,(start,events) in enumerate(trajectories):
-        steps=[model.encode(event) for event,_,_ in events]
-        ids=torch.tensor([sum(steps,[])],device=start.device)
-        _,_,trace=model(ids,start,True)
+    starts=torch.cat([start for start,_ in trajectories])
+    steps_all=[[model.encode(event) for event,_,_ in events] for _,events in trajectories]
+    sequences=[torch.tensor(sum(steps,[]),device=starts.device) for steps in steps_all]
+    lengths=torch.tensor([len(seq) for seq in sequences],device=starts.device)
+    ids=torch.nn.utils.rnn.pad_sequence(sequences,batch_first=True)
+    _,_,trace=model.advance_directions(model.direction(ids),lengths,starts,read=False)
+    for k,(_,events) in enumerate(trajectories):
         offset=0
         for j,(event,question,truth) in enumerate(events):
-            offset+=len(steps[j])
+            offset+=len(steps_all[k][j])
             indices[k,j]=len(examples)
-            examples.append((trace[:,offset-1,:],question,truth))
+            examples.append((trace[k:k+1,offset-1,:],question,truth))
     contrasts=[]
     for k in range(len(trajectories)-1):
         m=min(len(trajectories[k][1]),len(trajectories[k+1][1]))
-        for j in range(m):contrasts.append((indices[k,j],indices[k+1,j]))
+        for j in range(m):
+            if trajectories[k][1][j][1]==trajectories[k+1][1][j][1]:
+                contrasts.append((indices[k,j],indices[k+1,j]))
     return reusable_feedback_objective(model,examples,observation_weight=0.,contrasts=contrasts)
+
