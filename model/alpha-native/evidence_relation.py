@@ -63,11 +63,20 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         if ids.ndim!=2 or lengths.ndim!=1 or ids.shape[0]!=lengths.numel():raise ValueError("invalid ragged batch")
         if bool((lengths<0).any()) or bool((lengths>ids.shape[1]).any()):raise ValueError("invalid lengths")
         o=self.direction(ids)+(self.action_delta if generated else 0)
+        return self.advance_directions(o,lengths,h)
+
+    def advance_directions(self,o,lengths,h,read=True):
+        """One native recurrence for any effective observation direction.
+        Ragged masks never introduce padding events. Skip unused readouts.
+        """
+        if o.ndim!=3 or o.shape[-1]!=self.m+self.k or lengths.ndim!=1 or lengths.numel()!=o.shape[0]:
+            raise ValueError("invalid direction batch")
+        if bool((lengths<0).any()) or bool((lengths>o.shape[1]).any()):raise ValueError("invalid lengths")
         states=[]
-        for j in range(ids.shape[1]):
+        for j in range(o.shape[1]):
             nxt=self.advance(h,o[:,j])
             h=torch.where((lengths>j).unsqueeze(-1),nxt,h)
             states.append(h)
-        if not states:return h.new_empty((h.shape[0],0,self.vocab_size)),h,h.new_empty((h.shape[0],0,self.d))
-        trace=torch.stack(states,1)
-        return self.read(trace),h,trace
+        trace=torch.stack(states,1) if states else h.new_empty((h.shape[0],0,self.d))
+        logits=self.read(trace) if read else None
+        return logits,h,trace
