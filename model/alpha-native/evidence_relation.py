@@ -2,7 +2,7 @@
 import math,torch
 import torch.nn as nn
 from shared_relation import SharedRelationAlpha
-from alpha import unit,mv,open_flow,local_reorganize
+from alpha import unit,mv,open_residual_flow,local_reorganize
 
 class EvidenceRelationAlpha(SharedRelationAlpha):
     def __init__(self,symbols=()):
@@ -24,9 +24,9 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         S=X.transpose(-1,-2)@X
         v=g-mv(S,g);v=v-(b*v).sum(-1,keepdim=True)*b
         b=unit(b+self.evidence_step.tanh()*v)
-        residual=target-mv(X,b);a=unit(residual)
-        t=self.duration.tanh()*residual.norm(dim=-1,keepdim=True)*br.norm(dim=-1,keepdim=True)/math.sqrt(self.k)
-        return local_reorganize(open_flow(X,a,b,t)).flatten(1)
+        residual=target-mv(X,b)
+        rate=self.duration.tanh()*br.norm(dim=-1,keepdim=True)/math.sqrt(self.k)
+        return local_reorganize(open_residual_flow(X,residual,b,rate)).flatten(1)
 
     def consequence(self,h,ids):
         """Joint log probability of a supplied actual outcome and its native continuation.

@@ -13,6 +13,17 @@ def self_flow(X,b,t):
  q=mv(X,b);s=q.square().sum(-1,keepdim=True);ex=torch.expm1(2*t);D=(1+ex*s).sqrt();A=torch.exp(t)/D;r=mv(X.transpose(-1,-2),q);v=(A-1)*b-ex/(D*(D+1))*(r-s*b);return X+outer(q,v)
 def open_flow(X,a,b,t):
  sh=torch.sinh(t);cm=2*torch.sinh(t/2).square();r=mv(X.transpose(-1,-2),a);w=sh*r+cm*b;Y=X+outer(a,cm*r+sh*b);return Y-outer(mv(Y,b),w)/(1+(w*b).sum(-1,keepdim=True)).unsqueeze(-1)
+def open_residual_flow(X,r,b,rate):
+    """Exact rank-one open action with residual magnitude absorbed in its generator."""
+    x=rate.square()*r.square().sum(-1,keepdim=True)
+    u=x.clamp_min(1e-6).sqrt()
+    S=torch.where(x<1e-6,1+x/6+x.square()/120,torch.sinh(u)/u)
+    C=torch.where(x<1e-6,.5+x/24+x.square()/720,2*(torch.sinh(u/2)/u).square())
+    p=mv(X.transpose(-1,-2),r)
+    d=rate*S*b+rate.square()*C*p
+    w=rate*S*p+x*C*b
+    Y=X+outer(r,d)
+    return Y-outer(mv(Y,b),w)/(1+(w*b).sum(-1,keepdim=True)).unsqueeze(-1)
 # Exact flow for nonunit direction: duration rescales by its squared norm; zero direction is identity.
 def self_nonunit(X,z,t):return self_flow(X,unit(z),t*z.square().sum(-1,keepdim=True))
 class NativeRelationAlpha(nn.Module):
