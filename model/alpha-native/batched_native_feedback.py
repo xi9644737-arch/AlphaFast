@@ -35,7 +35,7 @@ def batch_objective(model,examples,observation_weight=0.):
   result=result+observation_weight*(obs*mask).sum()/mask.sum().clamp_min(1)
  return result
 
-def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=(),groups=()):
+def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=(),groups=(),checkpoint_groups=()):
     """A single shared native trajectory objective preserving the hard decisions.
     Evidence is a verified question/answer, not an assigned latent feature.
     Each real answer contributes its worst unresolved legal decision plus
@@ -64,7 +64,7 @@ def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=
         gap=F.softplus(.3-margin)
         costs.append(.5*gap.mean()+.5*gap.max())
     risks=complete+torch.stack(costs)
-    result=risks.mean()
+    result=torch.stack([risks[list(group)].mean() for group in checkpoint_groups]).mean() if checkpoint_groups else risks.mean()
     # Equal raw action in verified different histories supplies a shared
     # learning target. The most unresolved context must also improve,
     # without requiring the hidden states or even the answers to coincide.
@@ -130,42 +130,41 @@ def trajectory_consequence_objective(model,trajectories,share_outcomes=False,eve
     itself is not replaced by an answer or a hidden target. All decisions
     are differentiated back through the same native action sequence.
     """
-    examples=[];indices={}
+    examples=[];checkpoints=[];by_question={};by_action={};by_verified={}
+    # Legacy (event, question, answer) or (event, [(question,answer),...]).
+    # A checkpoint's separate verified consequences share its actual trace.
     starts=torch.cat([start for start,_ in trajectories])
-    steps_all=[[model.encode(event) for event,_,_ in events] for _,events in trajectories]
+    steps_all=[[model.encode(item[0]) for item in events] for _,events in trajectories]
     sequences=[torch.tensor(sum(steps,[]),device=starts.device) for steps in steps_all]
     lengths=torch.tensor([len(seq) for seq in sequences],device=starts.device)
     ids=torch.nn.utils.rnn.pad_sequence(sequences,batch_first=True)
     _,_,trace=model.advance_directions(model.direction(ids),lengths,starts,read=False)
     for k,(_,events) in enumerate(trajectories):
         offset=0
-        for j,(event,question,truth) in enumerate(events):
-            offset+=len(steps_all[k][j])
-            indices[k,j]=len(examples)
-            examples.append((trace[k:k+1,offset-1,:],question,truth))
-    contrasts=[]
-    for k in range(len(trajectories)-1):
-        m=min(len(trajectories[k][1]),len(trajectories[k+1][1]))
-        for j in range(m):
-            if trajectories[k][1][j][1]==trajectories[k+1][1][j][1]:
-                contrasts.append((indices[k,j],indices[k+1,j]))
-    # Same actual question asked at different points on one real stream:
-    # if the verified answer changes, the incoming event must matter.
-    for k,(_,events) in enumerate(trajectories):
-        for i,(_,q,a) in enumerate(events):
-            for j in range(i+1,len(events)):
-                _,qq,aa=events[j]
-                if q==qq and a!=aa:contrasts.append((indices[k,i],indices[k,j]))
-    groups=[]
-    if share_outcomes:
-        by_action={};by_verified={}
-        for k,(_,events) in enumerate(trajectories):
-            for j,(event,question,truth) in enumerate(events):
-                i=indices[k,j]
+        for j,item in enumerate(events):
+            event=item[0]; checks=[(item[1],item[2])] if len(item)==3 else item[1]
+            offset+=len(steps_all[k][j]); group=[]
+            # Repeated identical checks do not increase independent evidence.
+            for question,truth in dict.fromkeys(tuple(c) for c in checks):
+                i=len(examples);group.append(i)
+                examples.append((trace[k:k+1,offset-1,:],question,truth))
+                by_question.setdefault(question,{}).setdefault(truth,[]).append(i)
                 by_action.setdefault((event,question),[]).append(i)
                 by_verified.setdefault((question,truth),[]).append(i)
-        groups=[tuple(g) for g in list(by_action.values())+list(by_verified.values()) if len(g)>1]
-    result=reusable_feedback_objective(model,examples,observation_weight=0.,contrasts=contrasts,groups=groups)
+            if group:checkpoints.append(tuple(group))
+    contrasts=[]
+    # Contrast each checkpoint against each distinct verified alternative,
+    # not the number of times a competing answer happened to be observed.
+    for alternatives in by_question.values():
+        items=list(alternatives.values())
+        for i,indices in enumerate(items):
+            for other in items[i+1:]:
+                contrasts.extend((a,other[0]) for a in indices)
+                contrasts.extend((indices[0],b) for b in other)
+    groups=[]
+    if share_outcomes:
+        groups=[tuple(g) for g in list(by_action.values())+list(by_verified.values())+checkpoints if len(g)>1]
+    result=reusable_feedback_objective(model,examples,observation_weight=0.,contrasts=contrasts,groups=groups,checkpoint_groups=checkpoints)
     if event_information_weight:
         # All observed symbol transitions within a real event provide additional
         # causal evidence from the SAME trace, not guessed future commands.
