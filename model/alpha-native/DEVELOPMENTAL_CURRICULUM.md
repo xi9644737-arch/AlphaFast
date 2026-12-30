@@ -121,3 +121,24 @@ closed loop actually moving novel situations toward inferred goals,
 including the correct choice of no intervention. Language, mathematics
 and programming can subsequently learn from actual interaction, calculation
 and code-execution outcomes.
+
+## Continuous physical action, participant intention, and own intention
+
+There is no fixed deduction for speaking, acting, or path length. Compare
+the predicted world outcome to the brain's own desired outcome; real
+intervention costs can be learned from actual effects in later lessons.
+Non-language actuator paths are contemplated by the same native operator.
+The selected action is committed; the resulting measured response enters
+that same attained brain state before the next autonomous decision.
+The complete-path preference uses external outcome comparisons, not a
+next-character teaching target.
+
+The same mixed brain readout distinguishes natural world development,
+the brain's own intended future, intervention-induced actual outcome,
+and another participant's inferred intention. External prediction roles
+are not fixed internal semantic regions. The participant's intention
+never automatically becomes Alpha's own intention. A continuing intent
+comes from the brain's own earlier choice in the same event, rather than
+a teacher target substituted after feedback. The apple/box/request lesson
+has its own explicitly stated virtual objective, and is not a universal
+policy for assisting other people.

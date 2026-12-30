@@ -920,8 +920,8 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # External physical coordinates, not a semantic subdivision of the
         # brain. Roles: future world observation, desired outcome, and
         # predicted actual outcome of a complete contemplated action.
-        self.tensor_world_intent=tparam(3,2,360,2,2,2)
-        self.world_intent_bias=nn.Parameter(torch.zeros(3,2))
+        self.tensor_world_intent=tparam(4,2,360,2,2,2)
+        self.world_intent_bias=nn.Parameter(torch.zeros(4,2))
 
         self.tensor_exposure=nn.Linear(r,1)
         self.register_buffer('tensor_unit',torch.zeros(2,2,2))
@@ -1117,6 +1117,12 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         values=torch.einsum('bixyz,rkixyz->brk',h[:,120:],self.tensor_world_intent)+self.world_intent_bias
         return values[:,0],values[:,1].tanh()
 
+    def predict_participant_intention(self,h):
+        # Another actor's intended real effect is a condition of the world.
+        # It is separately predicted by the same distributed brain, never
+        # copied into the brain's own desired outcome.
+        return (torch.einsum('bixyz,kixyz->bk',h[:,120:],self.tensor_world_intent[3])+self.world_intent_bias[3]).tanh()
+
     def predict_actual_action_outcome(self,prospective,baseline):
         # Predict external displacement attributable to this action path.
         # Independent internal thought is included in the counterfactual
@@ -1133,15 +1139,15 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # action effect. The causal intervention adds its predicted change.
         final=natural+effect
         mismatch=(final-goal).square().sum(-1)
-        # A planned utterance carries an actual intervention cost; reward
-        # meaningful reception separately from goal satisfaction. The old
-        # symbol-affinity remains only an inexpensive proposal preference.
+        # Compare actual expected goal attainment without penalizing
+        # intervention, speech, or the length of an action. Symbol affinity
+        # can propose candidates but does not decide between futures.
         # Expected result of intervention includes the listener failing to
         # understand: in that branch the world follows its natural future.
         # Both branches are compared to the SAME desired external state.
         natural_error=(natural-goal).square().sum(-1)
         expected=understood*mismatch+(1-understood)*natural_error
-        score=-expected-.02-.04*(1-completion)+.025*affinity.clamp(-20,0)
+        score=-expected
         return score,effect,completion
 
     def plan_expression(self,h,legal_fn,*,max_actions,beam_width=5,proposal_width=16,thought_budget=1):
@@ -1200,6 +1206,62 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         score,ids,thoughts,complete,effect,affinity=terminal[0]
         forecast=(world[0]+world.new_tensor(effect)).tolist()
         return dict(ids=ids,stopped=True,intervened=bool(ids),goal=goal[0].tolist(),world=world[0].tolist(),forecast=forecast,effect=effect,thoughts=thoughts,considered=considered,plans=len(terminal),completion=complete if ids else None,score=score,alternatives=[dict(ids=x[1],forecast=(world[0]+world.new_tensor(x[4])).tolist(),effect=x[4],score=x[0],thoughts=x[2],stopped=True,intervened=bool(x[1])) for x in terminal[:4]])
+
+    def plan_physical_actions(self,h,available,*,horizon=2,thought_budget=1,continuing_intent=None):
+        """Goal-directed nonverbal action through physical affordances.
+        Available directions are actual actuator interface inputs, not
+        known effects or target labels. The same brain previews native
+        action dynamics and compares complete external future outcomes.
+        No characters or language readout participate.
+        """
+        import itertools
+        if available.ndim!=2 or available.shape[1]!=(self.m+self.k) or horizon<1:
+            raise ValueError('invalid physical action interface')
+        world,goal=self.world_intent_prediction(h)
+        inferred_other=self.predict_participant_intention(h)
+        # A continuing intention is the brain's own previously formed goal
+        # for this same episode, not a teacher-supplied target. A new
+        # episode may independently form an intention.
+        if continuing_intent is not None:goal=continuing_intent
+        B=len(h);natural_score=-(world-goal).square().sum(-1)
+        best_score=natural_score.clone()
+        best_effect=torch.zeros_like(world);best_future=world.clone()
+        chosen=[[] for _ in range(B)];chosen_thought=[0]*B;count=1
+        inner=h
+        for tick in range(thought_budget+1):
+            if tick:inner=self.think(inner)
+            for length in range(1,horizon+1):
+                paths=list(itertools.product(range(len(available)),repeat=length))
+                ids=torch.tensor(paths,device=h.device,dtype=torch.long)
+                root=inner[:,None].expand(B,len(paths),*inner.shape[1:]).reshape(B*len(paths),*inner.shape[1:])
+                actions=available[ids][None].expand(B,-1,-1,-1).reshape(B*len(paths),length,available.shape[1])
+                after=self.prospective_action_state(root,actions)
+                base=world[:,None].expand(B,len(paths),-1).reshape(B*len(paths),-1)
+                target=goal[:,None].expand(B,len(paths),-1).reshape(B*len(paths),-1)
+                score,effect,_=self.plan_score(after,root,base,target,h.new_zeros(B*len(paths)))
+                score=score.reshape(B,len(paths))
+                effect=effect.reshape(B,len(paths),-1)
+                index=score.argmax(-1)
+                picked=score.gather(1,index[:,None])[:,0]
+                for j in range(B):
+                    if float(picked[j])>float(best_score[j]):
+                        best_score[j]=picked[j];best_effect[j]=effect[j,index[j]]
+                        best_future[j]=world[j]+best_effect[j]
+                        chosen[j]=list(paths[int(index[j])]);chosen_thought[j]=tick
+                count+=len(paths)
+        records=[dict(actions=chosen[i],thoughts=chosen_thought[i],world=world[i].tolist(),
+                      goal=goal[i].tolist(),other_intent=inferred_other[i].tolist(),effect=best_effect[i].tolist(),forecast=best_future[i].tolist(),
+                      intervened=bool(chosen[i]),score=float(best_score[i]),plans=count)
+                 for i in range(B)]
+        return records
+
+    def execute_physical_plan(self,h,available,plan):
+        actual=h
+        for _ in range(int(plan.get('thoughts',0))):actual=self.think(actual)
+        if plan['actions']:
+            ids=torch.tensor(plan['actions'],device=h.device)
+            actual=self.prospective_action_state(actual,available[ids][None])
+        return actual
 
     def execute_plan_state(self,h,plan):
         """Commit only the chosen native actions, then receive real external

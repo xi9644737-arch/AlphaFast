@@ -119,12 +119,19 @@ def restore_course(a):
         pass
     elif previous['stage']=='02a imitate one sign' and not previous['passed']:
         pass
-    elif previous['stage'].startswith(('03a contextual expression','03b contextual direction','04a composite direction','04b partial consequence','04c modest sample growth','05a world goals and whole actions','05b causal action difference','05c counterfactual concept and frame','06a natural and intervened future','06b continuous outcome choice')):
+    elif previous['stage'].startswith(('03a contextual expression','03b contextual direction','04a composite direction','04b partial consequence','04c modest sample growth','05a world goals and whole actions','05b causal action difference','05c counterfactual concept and frame','06a natural and intervened future','06b continuous outcome choice','06c nonverbal graduation trial','06d goal maintenance after feedback','07a participant intention and own goal')):
         pass
     else:raise ValueError('course transition is not appropriate')
     device='cuda' if torch.cuda.is_available() else 'cpu'
     parent,s=load(a.parent,device=device);m,h=migrate_multimode(parent,s)
     state=torch.load(a.resume/'curriculum_state.pt',map_location=device,weights_only=True)
+    # Extend the existing mixed external prediction with an independently
+    # supervised participant-intention role; preserve all learned roles.
+    expanded=False
+    for key in ('tensor_world_intent','world_intent_bias'):
+        if key in state and state[key].shape[0]==3:
+            fresh=m.state_dict()[key].clone()
+            fresh[:3].copy_(state[key]);state[key]=fresh;expanded=True
     incompat=m.load_state_dict(state,strict=False)
     if set(incompat.missing_keys)-{'tensor_world_intent','world_intent_bias'} or incompat.unexpected_keys:
         raise ValueError(f'unexpected migration mismatch: {incompat}')
@@ -132,6 +139,8 @@ def restore_course(a):
     d=torch.load(a.resume/'curriculum_optimizer.pt',map_location=device,weights_only=True)
     opt=MultimodeGradientOptimizer(d['lr'],d['beta1'],d['beta2'])
     opt.steps=d['steps'];opt.moments=d['moments']
+    if expanded:
+        for k in ('tensor_world_intent','world_intent_bias'):opt.moments.pop(k,None)
     # A finite readout correction changed these coordinates outside the old
     # gradient moment. Discard stale moments of only those changed blocks.
     for key in list(opt.moments):
