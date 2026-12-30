@@ -176,7 +176,7 @@ struct Binding {value:Value, mutable:bool}
 #[derive(Clone)]
 struct Function {params:Vec<String>,body:Expr}
 struct Vm {vars:HashMap<String,Binding>,fns:HashMap<String,Function>,steps:usize,output:Vec<String>,emit:bool}
-fn is_builtin(n:&str)->bool{matches!(n,"alpha"|"gate"|"tanh"|"abs"|"scan"|"len"|"at")}
+fn is_builtin(n:&str)->bool{matches!(n,"alpha"|"gate"|"tanh"|"abs"|"scan"|"len"|"at"|"coupled")}
 impl Vm{
     fn tick(&mut self)->Result<(),Error>{self.steps+=1;if self.steps>MAX_STEPS{Err(Error::new("evaluation step budget exceeded"))}else{Ok(())}}
     fn eval(&mut self,e:&Expr,local:Option<&HashMap<String,Value>>,d:usize)->Result<Value,Error>{
@@ -192,10 +192,10 @@ impl Vm{
             Expr::Call(n,args)=>{
                 let mut a=vec![];for x in args{a.push(self.eval(x,local,d+1)?);}
                 if is_builtin(n){
-                    let need=match n.as_str(){"alpha"|"gate"|"scan"=>3,"at"=>2,_=>1};if a.len()!=need{return Err(Error::new(format!("{n} expects {need} arguments")));}
+                    let need=match n.as_str(){"alpha"|"gate"|"scan"|"coupled"=>3,"at"=>2,_=>1};if a.len()!=need{return Err(Error::new(format!("{n} expects {need} arguments")));}
                     match n.as_str(){
                         "alpha"=>alpha(&a[0],&a[1],&a[2])?,
-                        "gate"=>gate(&a[0],&a[1],&a[2])?,"scan"=>scan(&a[0],&a[1],&a[2])?,
+                        "gate"=>gate(&a[0],&a[1],&a[2])?,"scan"=>scan(&a[0],&a[1],&a[2])?,"coupled"=>{let (out,work)=native_relation::eval(&a,MAX_STEPS.saturating_sub(self.steps))?;self.steps=self.steps.saturating_add(work);if self.steps>MAX_STEPS{return Err(Error::new("evaluation step budget exceeded"));}out},
                         "tanh"=>mapped(&a,|v|Ok(v[0].tanh()))?,"abs"=>mapped(&a,|v|Ok(v[0].abs()))?,
                         "len"=>Value::Scalar(a[0].shape_len().ok_or_else(||Error::new("len requires vector"))? as f64),
                         "at"=>{let v=match &a[0]{Value::Vector(v)=>v,_=>return Err(Error::new("at requires vector"))};let i=a[1].scalar()?;
@@ -240,4 +240,5 @@ pub fn execute(src:&str,emit:bool)->Result<Vec<String>,Error>{
 }
 
 
+mod native_relation; pub use native_relation::coupled_relations;
 mod cuda; mod vjp; pub use cuda::{compile_c16,compile_c16_recompute_b,compile_pair,compile_butterfly,compile_butterfly_warp}; pub use vjp::compile_pair_auto;

@@ -13,6 +13,8 @@ This is not the earlier experimental α-SZ formula. The project contains **no mo
 
 The current experimental homogeneous relation model is available as independent source in [model/alpha-native](model/alpha-native/README.md). This is not the compiler's established Rust/CUDA ABI or a trained language-model release. [Research progress and limits](model/alpha-native/RESEARCH_PROGRESS.md).
 
+The Rust CPU reference now supports `coupled(x, rows, cols)` for the current native relation reorganization. [Numerical contract and limits](docs/native_relation_reference.md).
+
 ## Run / 运行
 
 Requires Rust and Cargo; no dependency packages. On Windows, add your Rust toolchain bin path if Cargo is not already on PATH.
