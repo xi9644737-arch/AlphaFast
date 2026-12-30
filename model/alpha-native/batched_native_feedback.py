@@ -75,7 +75,7 @@ def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=
     # the exact same prefix, so the log-softmax normalizer cancels.
     # No need to execute an entire wrong continuation.
     if contrasts:
-        differences=[]
+        differences={}
         for a,b in set(tuple(sorted(pair)) for pair in contrasts):
             if targets[a]==targets[b]:continue
             j=next(k for k,(x,y) in enumerate(zip(targets[a],targets[b])) if x!=y)
@@ -84,11 +84,11 @@ def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=
             if xa==0 or xb==0:
                 for i,tok in ((a,xa),(b,xb)):
                     z=logits[i,j];stop=z[0]-torch.logsumexp(z[1:],0)
-                    differences.append(stop if tok==0 else -stop)
+                    differences[i,j,0 if tok!=0 else -1]=stop if tok==0 else -stop
             else:
-                differences.extend((logits[a,j,xa]-logits[a,j,xb],
-                                    logits[b,j,xb]-logits[b,j,xa]))
-        if differences:result=result+F.softplus(.5-torch.stack(differences)).mean()
+                differences[a,j,xb]=logits[a,j,xa]-logits[a,j,xb]
+                differences[b,j,xa]=logits[b,j,xb]-logits[b,j,xa]
+        if differences:result=result+F.relu(.5-torch.stack(list(differences.values()))).mean()
     if q.shape[1]>1 and observation_weight:
         mask=torch.arange(q.shape[1]-1,device=device)[None,:]<(ql-1)[:,None]
         pred=F.cross_entropy(obs[:,:-1].transpose(1,2),q[:,1:],reduction='none')
@@ -123,7 +123,7 @@ def effective_feedback_step(model,optimizer,loss,protect_visual=True):
     return float(norm)
 
 
-def trajectory_consequence_objective(model,trajectories,share_outcomes=False):
+def trajectory_consequence_objective(model,trajectories,share_outcomes=False,event_information_weight=0.):
     """One native continuous trace per real observation stream.
     A teacher may explicitly ask at several checkpoints. The query is a
     temporary continuation from that real prefix; the observed stream
@@ -165,7 +165,25 @@ def trajectory_consequence_objective(model,trajectories,share_outcomes=False):
                 by_action.setdefault((event,question),[]).append(i)
                 by_verified.setdefault((question,truth),[]).append(i)
         groups=[tuple(g) for g in list(by_action.values())+list(by_verified.values()) if len(g)>1]
-    return reusable_feedback_objective(model,examples,observation_weight=0.,contrasts=contrasts,groups=groups)
+    result=reusable_feedback_objective(model,examples,observation_weight=0.,contrasts=contrasts,groups=groups)
+    if event_information_weight:
+        # All observed symbol transitions within a real event provide additional
+        # causal evidence from the SAME trace, not guessed future commands.
+        # Only unresolved transitions contribute margin deficiency; each actual
+        # event contributes at most one mean, regardless of its encoded length.
+        event_risks=[]; event_logits=model.read(trace)
+        for k,steps in enumerate(steps_all):
+            offset=0
+            for ids in steps:
+                if len(ids)>1:
+                    z=event_logits[k,offset:offset+len(ids)-1]
+                    y=torch.tensor(ids[1:],device=starts.device)
+                    correct=z.gather(-1,y[:,None]).squeeze(-1)
+                    wrong=z.masked_fill(F.one_hot(y,model.vocab_size).bool(),float('-inf')).amax(-1)
+                    event_risks.append(F.relu(.3+wrong-correct).mean())
+                offset+=len(ids)
+        if event_risks:result=result+event_information_weight*torch.stack(event_risks).mean()
+    return result
 
 
 def verified_behavior_margins(model,examples):
