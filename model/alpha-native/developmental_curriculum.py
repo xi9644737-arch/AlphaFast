@@ -119,6 +119,8 @@ def restore_course(a):
         pass
     elif previous['stage']=='02a imitate one sign' and not previous['passed']:
         pass
+    elif previous['stage'].startswith('03a contextual expression'):
+        pass
     else:raise ValueError('course transition is not appropriate')
     device='cuda' if torch.cuda.is_available() else 'cpu'
     parent,s=load(a.parent,device=device);m,h=migrate_multimode(parent,s)
@@ -159,6 +161,11 @@ def imitate_assess(m,states,words):
 def expressive_readout_correction(m,states,words):
     ep=acquire_word(m,states,words,teacher=True)
     initial=ep['state'];ids=torch.tensor([m.encode(w)[0] for w in words],device=states.device)
+    expressive_state_decision_correction(m,initial,ids)
+
+@torch.no_grad()
+def expressive_state_decision_correction(m,initial,ids):
+    """Finite brain action correction on actual attained independently labelled states."""
     later=m.observe_single(initial,m.direction(ids)+m.action_delta)
     hidden=torch.cat((initial,later),0)
     targets=torch.cat((ids,torch.zeros_like(ids)),0)

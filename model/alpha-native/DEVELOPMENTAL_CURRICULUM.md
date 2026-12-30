@@ -44,3 +44,17 @@ This does NOT establish selective acquisition for unknown diverse scenes.
 The first imitation lesson uses one directly supported external sign,
 initially six familiar signs, with different actual prior experiences.
 Unseen signs are examined separately from reproduction of demonstrated signs.
+
+## Grounding begins alongside imitation
+
+At the user's correction, expressive semantics need not wait until every
+isolated sign imitation has passed. The first concurrent grounding lesson
+models a physical object's x/y position. The learner observes the coordinates,
+chooses its own complete expression, and a separate external virtual listener
+moves left or right according to the actual expression. The teacher reveals the
+verified movement outcome afterward. The listener accepts equivalent utterances;
+the model and the mouth never receive the intended word during autonomous action.
+This is a deliberately narrow environment for the first communicative intent.
+Physical observation and earlier imitated signs are reviewed concurrently on
+new contexts. A learner may continue to later concrete meaning lessons even
+while single-sign reproduction remains imperfect; retain actual prior abilities.

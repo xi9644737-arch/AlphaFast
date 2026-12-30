@@ -215,6 +215,33 @@ def evolve_observation(model, state, packet, decisions):
 
 
 @torch.inference_mode()
+def express_from_state(model,h,ready,*,limit=40):
+    """Actual brain expression from attained state; no semantic input to mouth."""
+    # Resource exhaustion is not a brain decision to start speaking.
+    # Only a brain-selected transition out of observation offers speech.
+    outputs=[[] for _ in range(h.shape[0])];stopped=[False]*h.shape[0]
+    for _ in range(limit):
+        z=model.read(h)
+        events=[]
+        for i,prefix in enumerate(outputs):
+            if stopped[i] or not ready[i]:events.append(0);continue
+            legal,complete=prefix_legal(model,prefix)
+            raw=z[i].log_softmax(-1)
+            # All physically legal outgoing events compete. The codec
+            # only rejects invalid transport sequences; it supplies no
+            # semantic shortlist or hard-coded preferred character.
+            candidates=list(dict.fromkeys([int(k) for k in legal if k!=0]+([0] if complete else [])))
+            k=model.choose_expression(h[i:i+1],candidates,raw)
+            events.append(k)
+            if k==0:stopped[i]=True
+            else:prefix.append(k)
+        if all(done or not avail for done,avail in zip(stopped,ready)):break
+        t=torch.tensor(events,device=h.device);nxt=model.observe_single(h,model.direction(t)+model.action_delta)
+        h=torch.where((t!=0).reshape(h.shape[0], *([1]*(h.ndim-1))),nxt,h)
+    return [dict(answer=model.decode_bytes(x).decode('utf8','replace'),stopped=done,ids=x,acquisition_finished=avail) for x,done,avail in zip(outputs,stopped,ready)]
+
+
+@torch.inference_mode()
 def respond(model, state, questions, limit=40):
     if not questions or limit < 1:
         raise ValueError("need questions and positive generation limit")
@@ -234,28 +261,7 @@ def respond(model, state, questions, limit=40):
     if hasattr(model,'predict_expression_effect'):
         acquisition=model.adaptive_observe(h,model.direction(ids),lengths)
         h=acquisition['state'];ready=acquisition['finished'].tolist()
-        # Resource exhaustion is not a brain decision to start speaking.
-        # Only a brain-selected transition out of observation offers speech.
-        outputs=[[] for _ in seq];stopped=[False]*len(seq)
-        for _ in range(limit):
-            z=model.read(h)
-            events=[]
-            for i,prefix in enumerate(outputs):
-                if stopped[i] or not ready[i]:events.append(0);continue
-                legal,complete=prefix_legal(model,prefix)
-                raw=z[i].log_softmax(-1)
-                # All physically legal outgoing events compete. The codec
-                # only rejects invalid transport sequences; it supplies no
-                # semantic shortlist or hard-coded preferred character.
-                candidates=list(dict.fromkeys([int(k) for k in legal if k!=0]+([0] if complete else [])))
-                k=model.choose_expression(h[i:i+1],candidates,raw)
-                events.append(k)
-                if k==0:stopped[i]=True
-                else:prefix.append(k)
-            if all(done or not avail for done,avail in zip(stopped,ready)):break
-            t=torch.tensor(events,device=h.device);nxt=model.observe_single(h,model.direction(t)+model.action_delta)
-            h=torch.where((t!=0).reshape(h.shape[0], *([1]*(h.ndim-1))),nxt,h)
-        return [dict(answer=model.decode_bytes(x).decode('utf8','replace'),stopped=done,ids=x,acquisition_finished=avail) for x,done,avail in zip(outputs,stopped,ready)]
+        return express_from_state(model,h,ready,limit=limit)
     _,h,_=model.advance_directions(model.direction(ids),lengths,h,read=False)
     outputs = [[] for _ in seq]
     stopped = [False] * len(seq)
