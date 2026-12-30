@@ -5,8 +5,18 @@ from shared_relation import SharedRelationAlpha
 from alpha import unit,mv,open_residual_flow,local_reorganize,innovation_residual,endpoint_open_generator,curvature_tangent_step,endpoint_boost_coordinate,generator_boost_coordinate,rational_open_flow,bounded_relation_endpoint
 
 class EvidenceRelationAlpha(SharedRelationAlpha):
-    def __init__(self,symbols=()):
+    def __init__(self,symbols=(),rel_m=20,normalization_reference_m=40):
         super().__init__(symbols)
+        if rel_m<1 or normalization_reference_m<=0:raise ValueError('invalid relation dimensions')
+        self.normalization_reference_m=normalization_reference_m
+        if rel_m!=self.rel_m:
+            self.rel_m=rel_m;self.m=self.n_relations*rel_m;self.d=self.m*self.k
+            self.state_scale.fill_(math.sqrt(self.d))
+            self.sensor=nn.Linear(8*24,self.d,bias=False)
+            self.read_norm=nn.LayerNorm(self.d);self.rec=nn.Linear(self.d,self.m+self.k)
+            self.code=nn.Parameter(torch.zeros(self.vocab_size,self.d+self.m+self.k))
+            self.visual_residual=nn.Parameter(torch.zeros(self.sensor.in_features,self.m+self.k))
+            self.action_delta=nn.Parameter(torch.zeros(self.m+self.k))
         self.evidence_step=nn.Parameter(torch.zeros(()))
         # Research homotopy from the deployed field to innovation-preserving flow.
         # No new learned parameter and no separate inference path.
@@ -19,7 +29,14 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
     def open_arguments(self,h,o,direct_endpoint=False):
         X=h.reshape(-1,self.n_relations,self.rel_m,self.k)
         z=self.rec(h*self.state_scale)+o
-        z=z/(1+z.square().mean(-1,keepdim=True)).sqrt()
+        # Preserve the radial normalization when an isometric row refinement
+        # replicates the row coordinates but not the column direction.
+        if self.m==self.normalization_reference_m:
+            power=z.square().mean(-1,keepdim=True)
+        else:
+            ar0,br0=z.split((self.m,self.k),-1)
+            power=(ar0.square().sum(-1,keepdim=True)*(self.normalization_reference_m/self.m)+br0.square().sum(-1,keepdim=True))/(self.normalization_reference_m+self.k)
+        z=z/(1+power).sqrt()
         ar,br=torch.tanh(z).split((self.m,self.k),-1)
         ar=ar.reshape(-1,2,self.rel_m);br=br[:,None,:].expand(-1,2,-1)
         b=unit(br);target=ar/math.sqrt(self.rel_m)
