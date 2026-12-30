@@ -1,0 +1,2 @@
+
+- Joint learning candidate: use verified contrasting consequences, full legal decision margins, exact effective-coordinate retraction of shared input/output maps, no new inference parameters. Previous Adam moments are carried as transitional preconditioning, not exact coordinate transformation. Two successive updates (24 + 32) completed with finite gradients; some already-revealed cases improved and others regressed; new compositional question still failed. Candidate not promoted; no broad capability or acceleration claim.

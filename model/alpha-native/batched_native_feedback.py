@@ -34,3 +34,82 @@ def batch_objective(model,examples,observation_weight=0.):
   obs=F.cross_entropy(observed_logits[:,:-1].transpose(1,2),q[:,1:],reduction='none')
   result=result+observation_weight*(obs*mask).sum()/mask.sum().clamp_min(1)
  return result
+
+def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=()):
+    """A single shared native trajectory objective preserving the hard decisions.
+    Evidence is a verified question/answer, not an assigned latent feature.
+    Each real answer contributes its worst unresolved legal decision plus
+    full sequence likelihood and observed-event prediction.
+    """
+    from actual_decision import actual_decision_margins
+    device=examples[0][0].device
+    def pack(seqs):
+        size=torch.tensor([len(v) for v in seqs],device=device)
+        return torch.nn.utils.rnn.pad_sequence([torch.tensor(v,device=device,dtype=torch.long) for v in seqs],batch_first=True),size
+    q,ql=pack([model.encode(x[1]) for x in examples])
+    targets=[model.encode(x[2])+[0] for x in examples]
+    t,tl=pack(targets)
+    obs,h,_=model.advance_batch(q,ql,torch.cat([x[0] for x in examples]))
+    if t.shape[1]>1:
+        g,_,_=model.advance_batch(t[:,:-1],tl-1,h,generated=True)
+        logits=torch.cat((model.read(h)[:,None,:],g),1)
+    else: logits=model.read(h)[:,None,:]
+    valid=torch.arange(t.shape[1],device=device)[None,:]<tl[:,None]
+    ce=F.cross_entropy(logits.transpose(1,2),t,reduction='none')
+    complete=(ce*valid).sum(-1)/tl
+    # Each verified utterance is a constraint, even if most positions are correct.
+    costs=[]
+    for i,target in enumerate(targets):
+        margin,_=actual_decision_margins(model,logits[i,:len(target)],t[i,:len(target)])
+        gap=F.softplus(.3-margin)
+        costs.append(.5*gap.mean()+.5*gap.max())
+    result=(complete+torch.stack(costs)).mean()
+    # A verified different answer in a matched situation supplies a genuine
+    # negative consequence; same-answer cases never become artificial negatives.
+    if contrasts:
+        ix=[];alt=[]
+        for a,b in contrasts:
+            if targets[a] == targets[b]:continue
+            ix.extend((a,b));alt.extend((targets[b],targets[a]))
+        if ix:
+            at,al=pack(alt);hs=h[torch.tensor(ix,device=device)]
+            if at.shape[1]>1:
+                ag,_,_=model.advance_batch(at[:,:-1],al-1,hs,generated=True)
+                az=torch.cat((model.read(hs)[:,None,:],ag),1)
+            else: az=model.read(hs)[:,None,:]
+            mask=torch.arange(at.shape[1],device=device)[None,:]<al[:,None]
+            wrong=(F.cross_entropy(az.transpose(1,2),at,reduction="none")*mask).sum(-1)/al
+            result=result+F.softplus(.5+complete[torch.tensor(ix,device=device)]-wrong).mean()
+    if q.shape[1]>1 and observation_weight:
+        mask=torch.arange(q.shape[1]-1,device=device)[None,:]<(ql-1)[:,None]
+        pred=F.cross_entropy(obs[:,:-1].transpose(1,2),q[:,1:],reduction='none')
+        result=result+observation_weight*(pred*mask).sum()/mask.sum().clamp_min(1)
+    return result
+
+def effective_feedback_step(model,optimizer,loss,protect_visual=True):
+    """Update W, effective O, and recursive A jointly with exact reconstruction.
+    Existing Adam state is carried forward; its previous raw-coordinate
+    moments are an initialization, not an exact coordinate transformation.
+    No additional persistent model parameters or inference branch.
+    """
+    from action_coordinate_correction import ActionCoordinates
+    c=ActionCoordinates(model)
+    optimizer.zero_grad(set_to_none=True)
+    g=c.row(loss,retain_graph=False)
+    off=0
+    for p in c.params:
+        n=p.numel();p.grad=g[off:off+n].view_as(p).clone();off+=n
+    if protect_visual:
+        c.params[c.s].grad.zero_();c.params[c.v].grad.zero_()
+    norm=torch.nn.utils.clip_grad_norm_(c.params,5.)
+    if not torch.isfinite(norm):raise ValueError('nonfinite effective feedback')
+    optimizer.step()
+    with torch.no_grad():
+        # The optimizer's increments are interpreted in effective coordinates.
+        # Old raw moments are retained as transitional preconditioning.
+        parts=[p.detach()-b for p,b in zip(c.params,c.base)]
+        if protect_visual:
+            parts[c.s].zero_();parts[c.v].zero_()
+        c.write(torch.cat([v.flatten() for v in parts]))
+    return float(norm)
+
