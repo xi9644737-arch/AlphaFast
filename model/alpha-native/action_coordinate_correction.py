@@ -314,8 +314,9 @@ class EffectiveRelationOptimizer:
         for k in ('lr','beta1','beta2','trust','protect_visual','steps','moments'):
             setattr(self,k,copy.deepcopy(state[k]))
         self.relation_geometry=state.get('relation_geometry',False)
-    def step(self, model, objective):
+    def step(self, model, objective, behavior_guard=None):
         c=ActionCoordinates(model)
+        with torch.no_grad():initial_behavior=behavior_guard() if behavior_guard is not None else None
         if self.relation_geometry:
             with RealRecurrenceMetric(model) as metric:
                 loss=objective();old=float(loss.detach());g=c.row(loss,retain_graph=False).detach()
@@ -369,7 +370,12 @@ class EffectiveRelationOptimizer:
         for scale in (1.,.5,.25):
             c.write(d,scale)
             with torch.no_grad():new=float(objective())
-            if new<=old+1e-7:
+            safe=True
+            if behavior_guard is not None and new<=old+1e-7:
+                with torch.no_grad():now=behavior_guard()
+                protected=initial_behavior>0
+                safe=bool((now[protected]>0).all())
+            if new<=old+1e-7 and safe:
                 self.moments=proposal;self.steps=t;accepted=True;break
         if not accepted:c.write(d,0.)
         return dict(accepted=accepted,old=old,new=new if accepted else old,norm=float(d.norm())*scale if accepted else 0.)

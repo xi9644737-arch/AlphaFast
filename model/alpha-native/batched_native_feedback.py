@@ -35,7 +35,7 @@ def batch_objective(model,examples,observation_weight=0.):
   result=result+observation_weight*(obs*mask).sum()/mask.sum().clamp_min(1)
  return result
 
-def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=()):
+def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=(),groups=()):
     """A single shared native trajectory objective preserving the hard decisions.
     Evidence is a verified question/answer, not an assigned latent feature.
     Each real answer contributes its worst unresolved legal decision plus
@@ -63,7 +63,13 @@ def reusable_feedback_objective(model,examples,observation_weight=.15,contrasts=
         margin,_=actual_decision_margins(model,logits[i,:len(target)],t[i,:len(target)])
         gap=F.softplus(.3-margin)
         costs.append(.5*gap.mean()+.5*gap.max())
-    result=(complete+torch.stack(costs)).mean()
+    risks=complete+torch.stack(costs)
+    result=risks.mean()
+    # Equal raw action in verified different histories supplies a shared
+    # learning target. The most unresolved context must also improve,
+    # without requiring the hidden states or even the answers to coincide.
+    if groups:
+        result=result+.5*torch.stack([risks[list(group)].max() for group in groups]).mean()
     # A verified different answer in a matched situation supplies a genuine
     # negative consequence; same-answer cases never become artificial negatives.
     if contrasts:
@@ -114,7 +120,7 @@ def effective_feedback_step(model,optimizer,loss,protect_visual=True):
     return float(norm)
 
 
-def trajectory_consequence_objective(model,trajectories):
+def trajectory_consequence_objective(model,trajectories,share_outcomes=False):
     """One native continuous trace per real observation stream.
     A teacher may explicitly ask at several checkpoints. The query is a
     temporary continuation from that real prefix; the observed stream
@@ -140,5 +146,33 @@ def trajectory_consequence_objective(model,trajectories):
         for j in range(m):
             if trajectories[k][1][j][1]==trajectories[k+1][1][j][1]:
                 contrasts.append((indices[k,j],indices[k+1,j]))
-    return reusable_feedback_objective(model,examples,observation_weight=0.,contrasts=contrasts)
+    groups=[]
+    if share_outcomes:
+        by_action={};by_verified={}
+        for k,(_,events) in enumerate(trajectories):
+            for j,(event,question,truth) in enumerate(events):
+                i=indices[k,j]
+                by_action.setdefault((event,question),[]).append(i)
+                by_verified.setdefault((question,truth),[]).append(i)
+        groups=[tuple(g) for g in list(by_action.values())+list(by_verified.values()) if len(g)>1]
+    return reusable_feedback_objective(model,examples,observation_weight=0.,contrasts=contrasts,groups=groups)
 
+
+def verified_behavior_margins(model,examples):
+    """Lowest actual legal decision margin for each previously verified reply.
+    Positive margins at every true prefix imply that native greedy decoding
+    on that same path chooses the verified answer and terminates.
+    """
+    from actual_decision import actual_decision_margins
+    device=examples[0][0].device
+    def pack(seqs):
+        lengths=torch.tensor([len(x) for x in seqs],device=device)
+        return torch.nn.utils.rnn.pad_sequence([torch.tensor(x,device=device,dtype=torch.long) for x in seqs],batch_first=True),lengths
+    q,ql=pack([model.encode(x[1]) for x in examples])
+    tt=[model.encode(x[2])+[0] for x in examples];t,tl=pack(tt)
+    _,h,_=model.advance_directions(model.direction(q),ql,torch.cat([x[0] for x in examples]),read=False)
+    if t.shape[1]>1:
+        g,_,_=model.advance_batch(t[:,:-1],tl-1,h,generated=True)
+        l=torch.cat((model.read(h)[:,None,:],g),1)
+    else:l=model.read(h)[:,None,:]
+    return torch.stack([actual_decision_margins(model,l[i,:len(y)],t[i,:len(y)])[0].min() for i,y in enumerate(tt)])
