@@ -22,3 +22,20 @@ assert torch.allclose(a,b,atol=1e-7)
 ga=torch.autograd.grad(a,m.rec.weight)[0];gb=torch.autograd.grad(b,m.rec.weight)[0]
 assert torch.allclose(ga,gb,atol=1e-7)
 print("Masked batched teacher feedback agrees with individual loss and gradients.")
+
+# Optional causal observation prediction reuses the native prefix forward already computed.
+# Compare the new term and its gradient against independent per-sequence computation.
+base=batch_objective(m,examples)
+weighted=batch_objective(m,examples,observation_weight=.25)
+parts=[]
+for s,q,a in examples:
+    ids=torch.tensor([m.encode(q)])
+    if ids.shape[1]>1:
+        z,_,_=m(ids,s,True)
+        parts.append(F.cross_entropy(z[0,:-1],ids[0,1:],reduction='sum'))
+expected=.25*sum(parts)/sum(max(0,len(m.encode(q))-1) for s,q,a in examples)
+assert torch.allclose(weighted-base,expected,atol=1e-7)
+g=torch.autograd.grad(weighted-base,m.rec.weight)[0]
+eg=torch.autograd.grad(expected,m.rec.weight)[0]
+assert torch.allclose(g,eg,atol=1e-7)
+print("Observed-prefix causal likelihood and gradients agree, padding excluded.")
