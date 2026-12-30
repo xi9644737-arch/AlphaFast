@@ -73,28 +73,28 @@ class PhysicalObservationPacket:
 
     def acquire(self,center,radius,precision,active,phase=None):
         region=((self.index-center[:,None]).abs()<=radius[:,None])&self.valid&active[:,None]
-        means=[];moments=[]
-        for i in range(len(center)):
-            selected=self._values[i,region[i]]
-            if not len(selected):
-                means.append(self._values.new_zeros(self._values.shape[-1]))
-                moments.append(means[-1]);continue
-            # Directional observation, not amplitude normalization: each
-            # pair of physical axes is viewed along a periodic angle. The
-            # perpendicular component is not delivered to the eye.
-            if phase is not None:
-                axis=torch.stack((phase[i].cos(),phase[i].sin()),-1)
-                pairs=selected.reshape(len(selected),-1,2)
-                selected=((pairs*axis).sum(-1,keepdim=True)*axis).flatten(1)
-            step=self.precision_steps[int(precision[i])]
-            measured=selected if not step else (selected/step).round()*step
-            # Exact acquired value in forward; identity surrogate for the
-            # derivative of quantization, not an extra physical observation.
-            if step:measured=measured+(selected-selected.detach())
-            relative=(self.positions[i,region[i]]-self.positions[i,center[i]])[:,None]
-            means.append(measured.mean(0));moments.append((measured*relative).mean(0))
-        cost=region.sum(-1).to(self._values.dtype)*self._values.new_tensor(self.precision_costs)[precision]
-        return PhysicalObservation(torch.stack(means),torch.stack(moments),self.positions.gather(1,center[:,None]),region,cost,phase)
+        # Gather only chosen physical samples, then reduce by independent
+        # packet. This is the same ordered moment, without per-sample CPU
+        # synchronization. No unselected value is retrieved.
+        row,col=region.nonzero(as_tuple=True)
+        selected=self._values[row,col]
+        if phase is not None:
+            angles=phase.index_select(0,row)
+            axis=torch.stack((angles.cos(),angles.sin()),-1)
+            pairs=selected.reshape(len(selected),self._values.shape[-1]//2,2)
+            selected=((pairs*axis).sum(-1,keepdim=True)*axis).flatten(1)
+        step=self._values.new_tensor(self.precision_steps)[precision.index_select(0,row)][:,None]
+        rounded=(selected/step.clamp_min(1e-12)).round()*step
+        measured=torch.where(step>0,rounded+(selected-selected.detach()),selected)
+        pos=self.positions.gather(1,center[:,None])
+        relative=(self.positions[row,col]-pos[row,0])[:,None]
+        denominator=region.sum(-1).to(self._values.dtype)
+        zeros=self._values.new_zeros((len(center),self._values.shape[-1]))
+        mean=zeros.index_add(0,row,measured)/denominator.clamp_min(1)[:,None]
+        moment=zeros.index_add(0,row,measured*relative)/denominator.clamp_min(1)[:,None]
+        cost=denominator*self._values.new_tensor(self.precision_costs)[precision]
+        return PhysicalObservation(mean,moment,pos,region,cost,phase)
+
 
 
 def action_exposure(amplitude, reference):

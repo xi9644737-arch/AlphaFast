@@ -69,3 +69,17 @@ the conditional relationship. Previous horizontal-only scenes and numerical
 observation/imitated signs are concurrently reviewed. Candidate expression
 previews are batched across independent brain states; the complete set of
 transport-legal actions and the original consequence score remain unchanged.
+
+## Compositional expression and prospective effect lessons
+
+A crossing guide permits both axes. Complete communication must yield the
+two actual observed movement components; one emitted sign followed by
+termination yields only a partial physical action. A correct composition is
+held out of positive teaching demonstrations. The brain's common action
+coordinates learn the full attained prefix trajectories, including ending.
+Correct, incorrect, partial and prematurely terminated candidate utterances
+are previewed before their separate external listener outcomes are revealed.
+They test the effect forecasts directly, beyond the output choice itself.
+Selected packet acquisition uses indexed gather and reduction only over
+actually selected samples; forward and gradient equivalence are checked.
+

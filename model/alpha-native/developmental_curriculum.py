@@ -166,9 +166,25 @@ def expressive_readout_correction(m,states,words):
 @torch.no_grad()
 def expressive_state_decision_correction(m,initial,ids):
     """Finite brain action correction on actual attained independently labelled states."""
-    later=m.observe_single(initial,m.direction(ids)+m.action_delta)
-    hidden=torch.cat((initial,later),0)
-    targets=torch.cat((ids,torch.zeros_like(ids)),0)
+    return expressive_sequence_decision_correction(m,initial,[[int(i)] for i in ids])
+
+@torch.no_grad()
+def expressive_sequence_decision_correction(m,initial,utterances):
+    """Actual attained brain states along teacher-demonstrated full paths.
+    All tokens including deliberate end are learned on common coordinates;
+    omit no continuation or completion decision. No raw output shortcut.
+    """
+    current=initial;states=[];decisions=[]
+    for step in range(max(map(len,utterances))+1):
+        active=torch.tensor([step<=len(seq) for seq in utterances],device=initial.device)
+        target=torch.tensor([seq[step] if step<len(seq) else 0 for seq in utterances],device=initial.device)
+        states.append(current[active]);decisions.append(target[active])
+        # A completed sequence has no further physical self-action.
+        follow=active&(target!=0)
+        if bool(follow.any()):
+            nxt=m.observe_single(current,m.direction(target)+m.action_delta)
+            current=torch.where(follow.reshape(-1,*([1]*(current.ndim-1))),nxt,current)
+    hidden=torch.cat(states,0);targets=torch.cat(decisions,0)
     projection=m.brain_projection(hidden);base=projection[:,120:440];extra=projection[:,440:]
     W=m.code[:,:m.d].clone();R=m.code[:,m.d:].clone()
     old_input=W@m.rec.weight.T+R
