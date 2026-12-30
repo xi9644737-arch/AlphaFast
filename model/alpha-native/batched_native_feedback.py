@@ -113,3 +113,26 @@ def effective_feedback_step(model,optimizer,loss,protect_visual=True):
         c.write(torch.cat([v.flatten() for v in parts]))
     return float(norm)
 
+
+def trajectory_consequence_objective(model,trajectories):
+    """One native continuous trace per real observation stream.
+    A teacher may explicitly ask at several checkpoints. The query is a
+    temporary continuation from that real prefix; the observed stream
+    itself is not replaced by an answer or a hidden target. All decisions
+    are differentiated back through the same native action sequence.
+    """
+    examples=[];indices={}
+    for k,(start,events) in enumerate(trajectories):
+        steps=[model.encode(event) for event,_,_ in events]
+        ids=torch.tensor([sum(steps,[])],device=start.device)
+        _,_,trace=model(ids,start,True)
+        offset=0
+        for j,(event,question,truth) in enumerate(events):
+            offset+=len(steps[j])
+            indices[k,j]=len(examples)
+            examples.append((trace[:,offset-1,:],question,truth))
+    contrasts=[]
+    for k in range(len(trajectories)-1):
+        m=min(len(trajectories[k][1]),len(trajectories[k+1][1]))
+        for j in range(m):contrasts.append((indices[k,j],indices[k+1,j]))
+    return reusable_feedback_objective(model,examples,observation_weight=0.,contrasts=contrasts)

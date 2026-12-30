@@ -2,12 +2,15 @@
 import math,torch
 import torch.nn as nn
 from shared_relation import SharedRelationAlpha
-from alpha import unit,mv,open_residual_flow,local_reorganize
+from alpha import unit,mv,open_residual_flow,local_reorganize,innovation_residual
 
 class EvidenceRelationAlpha(SharedRelationAlpha):
     def __init__(self,symbols=()):
         super().__init__(symbols)
         self.evidence_step=nn.Parameter(torch.zeros(()))
+        # Research homotopy from the deployed field to innovation-preserving flow.
+        # No new learned parameter and no separate inference path.
+        self.residual_transport_strength=0.
 
     def open_arguments(self,h,o):
         X=h.reshape(-1,self.n_relations,self.rel_m,self.k)
@@ -24,7 +27,10 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         S=X.transpose(-1,-2)@X
         v=g-mv(S,g);v=v-(b*v).sum(-1,keepdim=True)*b
         b=unit(b+self.evidence_step.tanh()*v)
-        residual=target-mv(X,b)
+        q=mv(X,b)
+        residual=target-q
+        if self.residual_transport_strength:
+            residual=innovation_residual(q,residual,self.residual_transport_strength)
         rate=self.duration.tanh()*br.norm(dim=-1,keepdim=True)/math.sqrt(self.k)
         return X,residual,b,rate
 
@@ -84,3 +90,4 @@ class EvidenceRelationAlpha(SharedRelationAlpha):
         trace=torch.stack(states,1) if states else h.new_empty((h.shape[0],0,self.d))
         logits=self.read(trace) if read else None
         return logits,h,trace
+

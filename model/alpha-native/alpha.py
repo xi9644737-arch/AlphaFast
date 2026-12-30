@@ -141,3 +141,14 @@ def complete_teacher_loss(model,h,target):
     wrong=l.masked_fill(F.one_hot(target[0],num_classes=l.shape[-1]).bool(),float('-inf')).amax(1)
     choice=F.softplus(.25+wrong-correct).mean()
     return joint+contrast+choice
+
+def innovation_residual(q,r,strength=1.):
+    """Existing relation and new discrepancy determine the open generator.
+    P=I-strength*q*q.T/(||q||²+||r||²), 0<=strength<=1.
+    P is PSD and non-expansive. Zero innovation remains zero; a strong
+    innovation has access to the established parallel direction. This
+    controls writing, not a semantic projection or a learned state region.
+    The original finite Riccati flow still performs the actual update.
+    """
+    den=q.square().sum(-1,keepdim=True)+r.square().sum(-1,keepdim=True)
+    return r-strength*q*(q*r).sum(-1,keepdim=True)/den.clamp_min(1e-30)
