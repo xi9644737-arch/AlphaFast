@@ -9,6 +9,10 @@ gate(q, k, s) = alpha(tanh(q), k, s)
 ```
 This is not the earlier experimental α-SZ formula. The project contains **no model checkpoints, private experiment logs, training data, or credentials**.
 
+## Alpha 本体 / native model research
+
+The current experimental homogeneous relation model is available as independent source in [model/alpha-native](model/alpha-native/README.md). This is not the compiler's established Rust/CUDA ABI or a trained language-model release. [Research progress and limits](model/alpha-native/RESEARCH_PROGRESS.md).
+
 ## Run / 运行
 
 Requires Rust and Cargo; no dependency packages. On Windows, add your Rust toolchain bin path if Cargo is not already on PATH.

@@ -1,0 +1,18 @@
+# Alpha native model — experimental research snapshot
+
+This is a standalone, untrained Python/PyTorch implementation of the current experimental Alpha model body. It is distinct from the Rust Alpha Fast compiler and its established operator ABI. The single continuing model state holds homogeneous interacting relations, not separately assigned skill modules. Two shared-endpoint 20×8 relations (320 scalars) are a temporary architectural choice, not a required or optimal size.
+
+## Core update
+
+For each relation, the incoming observation acts by the exact rank-one Möbius flow. The next internal step is computed from the newly formed relations themselves. For two relations, form Sᵢ = XᵢᵀXᵢ, Mᵢ = (XⱼᵀXᵢ)ᵀ(XⱼᵀXᵢ), Kᵢ = SᵢMᵢ−MᵢSᵢ and Wᵢ = SᵢSⱼSᵢ. The internal right rotation is the orthogonal polar factor of Aᵢ = βᵢI+Wᵢ+Kᵢ. Here βᵢ = max(‖Sᵢ‖F‖Mᵢ‖F, ‖Wᵢ‖F, numerical floor). The local quadratic-bound coefficient is a conservative choice derived from current relation magnitudes: centering S and M by half their respective norm upper bounds gives the bound G(R) ≥ ⟨K,R−I⟩ − β‖R−I‖²F/2. A bounded small-matrix Newton–Schulz iteration approximates the polar factor; finite precision is tested, not assumed exact. This structural objective is not a proof of intelligence.
+
+Visual input is a high-density representation (temporary 8×24 grayscale raster); output is only normal text. Known Unicode scalars may share one reversible I/O event, with unseen characters falling back to UTF-8 bytes. The interface is an encoding, not a source of semantic knowledge. Actual emitted text is fed into the same state transition. Correct, complete and concise answers are learned; there is no forced minimum length, semantic answer mask, or independent text-generating model.
+
+## Mathematical / interface checks (not a model benchmark)
+
+```sh
+python -m pip install -r model/alpha-native/requirements.txt
+python model/alpha-native/check_math.py
+```
+
+No pretrained weights, private corpus, personal conversation, or third-party working paper is bundled. Source is a research candidate, not a production or competent language model. It still had weak semantic transfer in actual sequential teaching. See the adjacent research notes for evidence and limitations.
