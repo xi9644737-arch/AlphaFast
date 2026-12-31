@@ -119,7 +119,7 @@ def restore_course(a):
         pass
     elif previous['stage']=='02a imitate one sign' and not previous['passed']:
         pass
-    elif previous['stage'].startswith(('03a contextual expression','03b contextual direction','04a composite direction','04b partial consequence','04c modest sample growth','05a world goals and whole actions','05b causal action difference','05c counterfactual concept and frame','06a natural and intervened future','06b continuous outcome choice','06c nonverbal graduation trial','06d goal maintenance after feedback','07a participant intention and own goal','07b multiscale feedback and actual intervention gain','07c contingent long horizon','07d autonomous contingent returns','07e structured causal return','07f matched causal evolution','07g native internal time and compression','07h cross-context intention dialogue')):
+    elif previous['stage'].startswith(('03a contextual expression','03b contextual direction','04a composite direction','04b partial consequence','04c modest sample growth','05a world goals and whole actions','05b causal action difference','05c counterfactual concept and frame','06a natural and intervened future','06b continuous outcome choice','06c nonverbal graduation trial','06d goal maintenance after feedback','07a participant intention and own goal','07b multiscale feedback and actual intervention gain','07c contingent long horizon','07d autonomous contingent returns','07e structured causal return','07f matched causal evolution','07g native internal time and compression','07h cross-context intention dialogue','07i diverse intent and information feedback')):
         pass
     else:raise ValueError('course transition is not appropriate')
     device='cuda' if torch.cuda.is_available() else 'cpu'

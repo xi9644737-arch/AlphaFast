@@ -211,3 +211,10 @@ judgments, but the held-out set includes repeated utterances/contexts
 and the original observation ability regressed. The post-run indexed
 observation readout assignment bug is fixed in source, not credited
 as a successful rerun. Graduation remains unpassed.
+
+The following course uses distinct utterances throughout teaching and
+examination, with held-out operational choices (open/close, come/go,
+up/down) rather than the object-offer family. Numerical observation
+rehearsal writes the corrected coordinates with index_copy_. It restores
+the simple independent observation task, but the new intention/control
+task still fails; this is not graduation.

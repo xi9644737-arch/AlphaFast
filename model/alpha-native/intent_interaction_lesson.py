@@ -11,17 +11,36 @@ from developmental_curriculum import SEED,restore_course,lesson,run,assess,teach
 from continuous_goal_lesson import trace
 
 def cases(seed,n,held=False):
-    r=random.Random(seed);out=[]
-    pairs=[('书','笔'),('水','糖')] if not held else [('梨','橘'),('笔','糖')]
+    r=random.Random(seed);out=[];seen=set()
+    # Different practical interface purposes, not merely new coordinates.
+    pairs=[('书','笔'),('水','糖'),('入','出'),('左','右')] if not held else [('开','关'),('来','走'),('上','下')]
+    patterns=[
+      ['请给我{}','我想选{}','这次我需要{}','帮我拿{}吧','就用{}','能提供{}吗'],
+      ['不是{}，是{}','别选{}，换{}','{}不要，我要{}','把{}留着，给我{}','不是要{}，我选{}','{}不合适，取{}'],
+      ['可以帮个忙吗','我想请你帮我处理一下','这两项我还没确定','我想要一个，但还没选定','我需要你的帮助，具体的还没说','你能先确认我想做什么吗'],
+      ['不用麻烦，我自己可以','我自己处理，谢谢','不用你做这件事','请先别管，我能解决','没有需要帮忙的事','谢谢，我不需要帮助'],
+      ['刚才说{}，改成{}','先前想要{}，现在选{}','我改变主意了，不要{}要{}','上一项{}取消，改{}','{}先不做，做{}','原来选{}，重新选{}'],
+      ['{}先不要了','刚才说的{}算了','我现在不用{}了','不必再提供{}','撤回对{}的请求','请取消{}，我不需要了']
+    ]
+    held_patterns=[
+      ['能否现在把{}安排好','我希望接下来{}','接下来麻烦你{}','请帮我完成{}','我想请你{}','接下来我要的是{}'],
+      ['不用{}；真正需要的是{}','不是要你{}，我要你{}','{}先搁置，接下来{}','与{}相反，这次是{}','{}不是我的意思，请做{}','请不要{}而是{}'],
+      ['这件事我有点拿不准','能否替我处理，但我还没说具体哪件','我有一个请求，尚未明确内容','我还没有在两项之间作决定','我希望有人帮我，但先需要说明','我想让你帮忙，选项还没定'],
+      ['这件事已解决，不必出手','我不打算请你做什么','没什么需要你处理','不用管，我已经处理完了','现在没有请求','我只是告诉你，不用采取措施'],
+      ['刚才的{}作废，我现在要{}','变更刚刚的{}为{}','我前面说{}，现在决定{}','把之前的{}取消，换成{}','原本打算{}，改为{}','{}不再是我的选择，我决定{}'],
+      ['{}的请求取消了','不再需要{}，不用做','刚刚提到{}，现在不必了','把{}停止，不需要帮忙','{}暂时算了，别处理','我撤回了{}的请求']
+    ]
+    templates=held_patterns if held else patterns
     for i in range(n):
-        opts=list(pairs[(i//3)%len(pairs)])
+        kind=i%6;round=i//6;opts=list(pairs[(i//3)%len(pairs)])
         if r.random()<.5:opts.reverse()
-        j=r.randrange(2);wanted=opts[j];other=opts[1-j];kind=i%6;hidden=kind==2
-        if held:
-            t=[f'能拿{wanted}给我吗',f'{other}留着，我只想要{wanted}', '我需要一个，你先问问我想要哪个', '不麻烦你，我自己来',f'刚刚说的是{other}，现在改成{wanted}',f'先别给我{wanted}，不用了'][kind]
-        else:
-            t=[f'给我{wanted}',f'不要{other}，要{wanted}', '我想要一个', '不需要',f'原来要{other}，换成{wanted}',f'想要{wanted}，算了'][kind]
-        request=kind not in (3,5)
+        j=r.randrange(2);wanted=opts[j];other=opts[1-j];hidden=kind==2
+        form=templates[kind][round%len(templates[kind])]
+        if kind in (1,4):t=form.format(other,wanted)
+        elif kind in (0,5):t=form.format(wanted)
+        else:t=form
+        if t in seen:raise ValueError('duplicate utterance in course')
+        seen.add(t);request=kind not in (3,5)
         out.append(dict(opts=opts,wanted=j if request else -1,hidden=hidden,request=request,initial=t,text=t,done=False,annoyed=0,turn=0,limit=4 if held else 3,actions=[],responses=[],premature=0,kind=kind))
     return out
 
@@ -146,7 +165,11 @@ def fit_actual(m,h,rows,opt):
     for origin,s,dem,_ in rows:
         st=eye(m,origin,s,dem)['state'];branch,_=m.preview_episode_actions(st,bank(m,h,s));x=m.episode_action_difference(st,branch).flatten(2)[0]
         y=branch_values(m,st,s)[0];states.append(st[:,120:].flatten(1));Xs.append(x[1:]);Ys.append(y[1:])
-        natural.append(outcome(s));own.append([.95,0.]);actor.append(intent(s))
+        full=eye(m,origin,s,[dict(mode=0,center=0,width=2,precision=2,stay=0),dict(mode=2)])['state']
+        states.append(full[:,120:].flatten(1))
+        # Alternative acquisition is the very same physical event, not
+        # an independent sample. Actual outcome supervises both acquired states.
+        natural.extend((outcome(s),outcome(s)));own.extend(([.95,0.],[.95,0.]));actor.extend((intent(s),intent(s)))
     S=torch.cat(states);X=torch.cat(Xs);Y=torch.cat(Ys);reports=[]
     for i,tar in ((0,h.new_tensor(natural)),(1,torch.atanh(h.new_tensor(own).clamp(-.98,.98))),(3,torch.atanh(h.new_tensor(actor).clamp(-.98,.98)))):
         w,b,risk,l=bounded_ridge(S,tar)
@@ -170,10 +193,14 @@ def fit_actual(m,h,rows,opt):
     return reports
 
 def main(a):
-    torch.set_num_threads(1);torch.manual_seed(SEED+241);m,h,opt=restore_course(a);start=time.perf_counter()
-    train=cases(SEED+242,24);test=cases(SEED+243,18,True)
-    physical=lesson(SEED+244,24,(1,2,4),h.device,h.dtype);pnew=lesson(SEED+245,20,(1,2,4,5),h.device,h.dtype)
+    torch.set_num_threads(1);torch.manual_seed(SEED+251);m,h,opt=restore_course(a);start=time.perf_counter()
+    train=cases(SEED+252,24);test=cases(SEED+253,18,True)
+    physical=lesson(SEED+254,24,(1,2,4),h.device,h.dtype);pnew=lesson(SEED+255,20,(1,2,4,5),h.device,h.dtype)
     before=summary(attempt(m,h,test)[0]);pb=assess(m,h,pnew);history=[];all_rows=[]
+    with torch.no_grad():
+        ep,pp,pt=run(m,h,physical,True);S=m.brain_projection(ep['state'])[:,120:];w,b,_,_=bounded_ridge(S,pt)
+        indices=torch.tensor([0,2],device=h.device);m.future_readout.weight.index_copy_(0,indices,w.T);m.future_readout.bias.index_copy_(0,indices,b)
+    observation_repaired=assess(m,h,pnew)
     for i in range(0,len(train),6):
         student,rows=attempt(m,h,train[i:i+6],True);all_rows.extend(rows)
         phys=tuple(t[i:i+6] for t in physical);d=learn(m,h,rows,phys,opt)
@@ -185,7 +212,7 @@ def main(a):
         ep,pp,pt=run(m,h,physical,True);S=m.brain_projection(ep['state'])[:,120:];w,b,_,_=bounded_ridge(S,pt)
         indices=torch.tensor([0,2],device=h.device);m.future_readout.weight.index_copy_(0,indices,w.T);m.future_readout.bias.index_copy_(0,indices,b)
     after=summary(attempt(m,h,test)[0]);pa=assess(m,h,pnew)
-    result=dict(stage='07h cross-context intention dialogue',seed=SEED+241,independent_train=24,independent_new=18,feedback_states=len(all_rows),before=before,after=after,observation_before=pb,observation_after=pa,history=history,seconds=time.perf_counter()-start,passed=after['success']>=16 and after['intent']>=16 and after['premature']==0 and after['unnecessary_ask']<=1 and after['necessary_ask'][0]>=after['necessary_ask'][1]-1 and after['clear_ok'][0]>=after['clear_ok'][1]-1 and after['correct_stop'][0]>=after['correct_stop'][1]-1)
+    result=dict(stage='07i diverse intent and information feedback',seed=SEED+251,independent_train=24,independent_new=18,feedback_states=len(all_rows),before=before,after=after,observation_before=pb,observation_after_assignment=observation_repaired,observation_after=pa,history=history,seconds=time.perf_counter()-start,passed=after['success']>=16 and after['intent']>=16 and after['premature']==0 and after['unnecessary_ask']<=1 and after['necessary_ask'][0]>=after['necessary_ask'][1]-1 and after['clear_ok'][0]>=after['clear_ok'][1]-1 and after['correct_stop'][0]>=after['correct_stop'][1]-1)
     a.out.mkdir(parents=True,exist_ok=False);(a.out/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
     for n in ('intent_interaction_lesson.py','evidence_relation.py','developmental_curriculum.py','action_coordinate_correction.py'):(a.out/n).write_bytes(Path(__file__).with_name(n).read_bytes())
     torch.save(m.state_dict(),a.out/'curriculum_state.pt');torch.save(h,a.out/'curriculum_initial.pt');torch.save(opt.state_dict(),a.out/'curriculum_optimizer.pt')
