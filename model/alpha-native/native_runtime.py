@@ -97,6 +97,17 @@ def autonomous_episode(model, state, packet, *, sample=False, offer_text=False, 
     The safety_limit is a hardware bound, not an answer length or a prescribed
     compute depth. The controller cannot access the external future result.
     """
+    if hasattr(model,'form_expression_intent'):
+        if isinstance(packet,str):
+            evidence=model.observe_text(state,[packet],sample=sample,budget=safety_limit)
+        else:
+            lengths=torch.full((len(packet),),packet.shape[1],device=state.device,dtype=torch.long)
+            evidence=model.adaptive_observe(state,packet,lengths,sample=sample,budget=safety_limit)
+        if not bool(evidence['finished'][0]):
+            return dict(answer='',finished=False,ids=[],trace=evidence['actions'],state=evidence['state'],interrupted=True)
+        plan=model.plan_expression(evidence['state'],max_actions=safety_limit,compute_limit=safety_limit,sample=sample) if offer_text else None
+        return dict(answer=plan['text'] if plan else '',finished=plan['stopped'] if plan else True,ids=plan['ids'] if plan else [],
+                    trace=evidence['actions'],state=plan['_state'] if plan else evidence['state'],interrupted=plan['interrupted'] if plan else False)
     if packet.shape[0]!=1 or state.shape[0]!=1 or packet.ndim!=3:
         raise ValueError('one independently observed environment per episode')
     n=packet.shape[1];eyes={};committed={};pending=set();observed=set();eye=None
@@ -269,14 +280,14 @@ def respond(model, state, questions, limit=40):
             result.append(dict(answer=episode['answer'],stopped=episode['finished'],ids=episode['ids'],actions=len(episode['trace'])))
         return result
 
+    if hasattr(model,'form_expression_intent'):
+        h=state.expand(len(questions),*state.shape[1:])
+        acquisition=model.observe_text(h,questions)
+        return express_from_state(model,acquisition['state'],acquisition['finished'].tolist(),limit=limit)
     seq = [torch.tensor(model.encode(q), dtype=torch.long) for q in questions]
     lengths = torch.tensor(list(map(len, seq)), device=state.device)
     ids = pad_sequence(seq, batch_first=True).to(state.device)
     h = state.expand(len(seq), *state.shape[1:])
-    if hasattr(model,'form_expression_intent'):
-        acquisition=model.observe_text(h,questions)
-        h=acquisition['state'];ready=acquisition['finished'].tolist()
-        return express_from_state(model,h,ready,limit=limit)
     _,h,_=model.advance_directions(model.direction(ids),lengths,h,read=False)
     outputs = [[] for _ in seq]
     stopped = [False] * len(seq)

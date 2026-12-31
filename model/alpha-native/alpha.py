@@ -243,3 +243,30 @@ def bounded_relation_endpoint(q, displacement, radius2=1.-2e-5):
     negden=torch.where(neg,ac,one)
     scale=torch.where(pos,cc/posden,torch.where(neg,(root-bc)/negden,one))
     return q+scale.clamp(0.,1.)*displacement
+
+
+def matrix_ball_margin(X):
+    """Full matrix domain, never a single selected projection."""
+    return 1-torch.linalg.matrix_norm(X,ord=2).square()
+
+def j_matrix_flow(X,G,t):
+    """Reference J-orthogonal exponential action for independent verification."""
+    m,n=X.shape[-2:];z1=X.new_zeros((*X.shape[:-2],m,m));z2=X.new_zeros((*X.shape[:-2],n,n))
+    L=torch.cat((torch.cat((z1,G),-1),torch.cat((G.transpose(-1,-2),z2),-1)),-2)
+    B=torch.matrix_exp(L*torch.as_tensor(t,device=X.device,dtype=X.dtype)[...,None,None])
+    a,b=B[...,:m,:m],B[...,:m,m:];c,d=B[...,m:,:m],B[...,m:,m:]
+    top=a@X+b;bottom=c@X+d
+    return torch.linalg.solve(bottom.transpose(-1,-2),top.transpose(-1,-2)).transpose(-1,-2)
+
+def rank_one_j_flow(X,g,b):
+    """Stable finite J action with one fixed local generator.
+
+    Numerical subdivision changes neither the chosen observation nor the
+    brain's decision depth. All substeps use the same exact generator.
+    """
+    maximum=float(g.detach().norm(dim=-1).max())
+    n=max(1,math.ceil(maximum))
+    if n>128:raise FloatingPointError('native generator exceeds finite numeric work budget')
+    d=generator_boost_coordinate(g/n)
+    for _ in range(n):X=rational_open_flow(X,d,b)
+    return X

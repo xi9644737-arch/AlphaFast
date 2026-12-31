@@ -547,7 +547,7 @@ class MultimodeGradientOptimizer:
     def __init__(self,lr=.0003,beta1=.9,beta2=.98):
         self.lr=lr;self.beta1=beta1;self.beta2=beta2;self.steps=0;self.moments={}
 
-    def state_dict(self):return dict(coordinate_system='multimode_effective_gradient_v1',native_geometry_version=2,lr=self.lr,beta1=self.beta1,beta2=self.beta2,steps=self.steps,moments=copy.deepcopy(self.moments))
+    def state_dict(self):return dict(coordinate_system='multimode_effective_gradient_v1',native_geometry_version=4,lr=self.lr,beta1=self.beta1,beta2=self.beta2,steps=self.steps,moments=copy.deepcopy(self.moments))
 
     @torch.no_grad()
     def _direction(self,name,g,axes):
@@ -581,6 +581,25 @@ class MultimodeGradientOptimizer:
         return -direction
 
     @staticmethod
+    @torch.no_grad()
+    def _finite_verified_write(coordinates,change,verify):
+        # A fixed, real acquired-evidence replay. Callback may not generate
+        # new random observations or use any held-out exam answer.
+        if verify is None:
+            coordinates.write(change)
+            return dict(accepted=True,actual_scale=1.)
+        base=verify();base=torch.as_tensor(base).detach().flatten()
+        if not base.numel() or not bool(base.isfinite().all()):
+            coordinates.write(change,0.);return dict(accepted=False,actual_scale=0.,reason='no valid actual replay')
+        for f in (1.,.5,.25,.125,.0625,.03125,.015625):
+            coordinates.write(change,f)
+            y=torch.as_tensor(verify()).detach().flatten()
+            if y.shape==base.shape and bool(y.isfinite().all()) and bool((y<=base+1e-8).all()) and bool((y<base-1e-8).any()):
+                return dict(accepted=True,actual_scale=f,verified_before=base.tolist(),verified_after=y.tolist())
+        coordinates.write(change,0.)
+        return dict(accepted=False,actual_scale=0.,reason='finite actual replay did not improve',verified_before=base.tolist())
+
+    @staticmethod
     def common_direction(rows):
         """Min-norm convex combination of unit objective covectors.
         Scale-invariant across independently verified outcome channels.
@@ -610,7 +629,7 @@ class MultimodeGradientOptimizer:
         if not bool((U@out>=-1e-7).all()):return None,norms
         return -out,norms
 
-    def step(self,model,objective):
+    def step(self,model,objective,*,verify=None):
         c=ActionCoordinates(model);loss=objective();groups=None
         if isinstance(loss,dict):
             if not loss or any(v.ndim!=0 for v in loss.values()):raise ValueError('named scalar verified outcome losses')
@@ -627,6 +646,7 @@ class MultimodeGradientOptimizer:
         else:
             raw=c.row(loss,retain_graph=False)
             if not torch.isfinite(raw).all():raise FloatingPointError('nonfinite tensor gradient')
+        backup=copy.deepcopy(self.moments)
         names={id(p):n for n,p in model.named_parameters()};pieces=[];off=0
         for i,p in enumerate(c.params):
             g=raw[off:off+p.numel()].view_as(p);off+=p.numel();name=names[id(p)]
@@ -647,13 +667,26 @@ class MultimodeGradientOptimizer:
                 change=direction/direction.norm()*change.norm()
                 slopes=rows@change
             if bool((slopes[active]>1e-10).any()):
+                self.moments=backup
                 return dict(loss=sum(reported.values()),groups=reported,gradient_norms=norms.tolist(),norm=0.,
                             accepted=False,reason='numeric conflict in common descent',slopes=slopes.tolist())
-            c.write(change);self.steps+=1
+            try:check=self._finite_verified_write(c,change,verify)
+            except Exception:
+                c.write(change,0.);self.moments=backup;raise
+            if not check['accepted']:
+                if backup is not None:self.moments=backup
+                return dict(loss=sum(reported.values()),groups=reported,gradient_norms=norms.tolist(),norm=0.,slopes=slopes.tolist(),**check)
+            change=change*check['actual_scale'];slopes=rows@change;self.steps+=1
             return dict(loss=sum(reported.values()),groups=reported,gradient_norms=norms.tolist(),
-                        norm=float(change.norm()),accepted=True,slopes=slopes.tolist(),tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))
-        c.write(change);self.steps+=1
-        return dict(loss=float(loss.detach()),norm=float(change.norm()),directional_derivative=float(raw@change),tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))
+                        norm=float(change.norm()),**check,slopes=slopes.tolist(),tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))
+        try:check=self._finite_verified_write(c,change,verify)
+        except Exception:
+            c.write(change,0.);self.moments=backup;raise
+        if not check['accepted']:
+            if backup is not None:self.moments=backup
+            return dict(loss=float(loss.detach()),norm=0.,**check)
+        change=change*check['actual_scale'];self.steps+=1
+        return dict(loss=float(loss.detach()),norm=float(change.norm()),directional_derivative=float(raw@change),**check,tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))
 
 def cross_experience_loss(model,teach_loss,attempt_without_answer,score_after_attempt,virtual_update):
     """Teaching-only Eq.35d. One set of weights; no deployed auxiliary model.
