@@ -134,7 +134,13 @@ pub(crate) struct PortGeometryFacts{pub bad:usize,pub max_normalized_distance:f6
 pub(crate) struct DecodedAck{pub raw:Result<RawSource,String>,pub geometry:Option<PortGeometry>,pub facts:Option<PortGeometryFacts>}
 impl DecodedAck{fn error(reason:impl Into<String>)->Self{Self{raw:Err(reason.into()),geometry:None,facts:None}}}
 
+/// Storage movement only: never casts dtype, evaluates a physical operator,
+/// or keeps an autograd graph attached to an immutable actual fact.
+fn fact_tensor(t:&Tensor,device:Device)->Tensor{t.detach().to_device(device)}
 impl PortGeometry{
+    pub(crate) fn to_fact_device(&self,device:Device)->Self{
+        Self{angles:fact_tensor(&self.angles,device),amplitude:fact_tensor(&self.amplitude,device),grouping:self.grouping,actual_norm:fact_tensor(&self.actual_norm,device)}
+    }
     pub fn limit(&self)->f64{1./((1usize<<self.grouping)-1) as f64}
     pub fn actual_invalid(&self)->Tensor{self.actual_norm.ge(self.limit())}
     pub(crate) fn normalized(&self,carrier:&Tensor)->Tensor{
@@ -167,6 +173,10 @@ pub struct PhysicalCodec {
 }
 fn finite(t:&Tensor)->bool{t.isfinite().all().int64_value(&[])!=0}
 impl PhysicalCodec{
+    /// For frozen actual codec facts only; not for the model's live parameters.
+    pub(crate) fn to_fact_device(&self,device:Device)->Self{
+        Self{m:self.m,n:self.n,version:self.version,eta_d:fact_tensor(&self.eta_d,device),eta_cross:fact_tensor(&self.eta_cross,device),eta_c:fact_tensor(&self.eta_c,device),eta_amplitude:fact_tensor(&self.eta_amplitude,device)}
+    }
     pub fn new(m:usize,n:usize,version:u64,eta_d:Tensor,eta_cross:Tensor,eta_c:Tensor,eta_amplitude:Tensor)->Result<Self,String>{
         if !(1..=4).contains(&m)||!(2..=65536).contains(&n){return Err("invalid physical grouping".into());}
         if eta_d.size()!=[2,6]||eta_cross.size()!=[2,4]||eta_c.size()!=[4]||eta_amplitude.numel()!=1{
@@ -511,6 +521,9 @@ pub struct PhysicalBlock{
     pub version:u64,
 }
 impl PhysicalBlock{
+    pub(crate) fn to_fact_device(&self,device:Device)->Self{
+        Self{carrier:fact_tensor(&self.carrier,device),format:self.format.clone(),nbits:self.nbits,pair_offset:self.pair_offset,version:self.version}
+    }
     pub fn new(carrier:Tensor,format:SourceFormat,nbits:usize,pair_offset:u64,version:u64)->Result<Self,String>{
         let block=Self{carrier,format,nbits,pair_offset,version};
         block.validate()?;Ok(block)
@@ -584,6 +597,9 @@ pub struct PairMeasurements{
     pub precision:f64,
 }
 impl PairMeasurements{
+    pub(crate) fn to_fact_device(&self,device:Device)->Self{
+        Self{global_pairs:self.global_pairs.clone(),local_pairs:self.local_pairs.clone(),frames:self.frames.clone(),lanes:self.lanes.clone(),versions:self.versions.clone(),values:fact_tensor(&self.values,device),phase:self.phase.as_ref().map(|p|fact_tensor(p,device)),valid:fact_tensor(&self.valid,device),precision:self.precision}
+    }
     pub fn snapshot(&self)->Self{
         Self{global_pairs:self.global_pairs.clone(),local_pairs:self.local_pairs.clone(),frames:self.frames.clone(),lanes:self.lanes.clone(),versions:self.versions.clone(),values:self.values.detach().copy(),phase:self.phase.as_ref().map(|p|p.detach().copy()),valid:self.valid.detach().copy(),precision:self.precision}
     }
@@ -624,6 +640,11 @@ pub struct Measurement{
     pub quantization_bound:f64,
     pub phase:Option<Tensor>,
 }
+impl Measurement{
+    pub(crate) fn to_fact_device(&self,device:Device)->Self{
+        Self{pairs:self.pairs.to_fact_device(device),mean:fact_tensor(&self.mean,device),ordered_moment:fact_tensor(&self.ordered_moment,device),position:fact_tensor(&self.position,device),region:self.region.clone(),channel_valid:fact_tensor(&self.channel_valid,device),samples:self.samples,precision:self.precision,sample_cost:self.sample_cost,duration:self.duration,terminal_boundary:self.terminal_boundary,quantization_bound:self.quantization_bound,phase:self.phase.as_ref().map(|p|fact_tensor(p,device))}
+    }
+}
 /// Source handle owned by the real environment/runtime. Data stays private;
 /// callers may read public extent and acquire physically selected regions.
 pub struct PhysicalPacket{
@@ -634,6 +655,13 @@ pub struct PhysicalPacket{
     terminal:Option<PhysicalBoundary>,
 }
 impl PhysicalPacket{
+    pub(crate) fn map_fact_tensors<F:FnMut(&Tensor)->Tensor>(&self,mut f:F)->Self{Self{carrier:f(&self.carrier),pair_offset:self.pair_offset,blocks:self.blocks.clone(),received_bits:self.received_bits,terminal:self.terminal}}
+    pub(crate) fn move_facts_to_device(&mut self,device:Device){
+        self.carrier=fact_tensor(&self.carrier,device);
+    }
+    pub(crate) fn to_fact_device(&self,device:Device)->Self{
+        Self{carrier:fact_tensor(&self.carrier,device),pair_offset:self.pair_offset,blocks:self.blocks.clone(),received_bits:self.received_bits,terminal:self.terminal}
+    }
     pub fn new(block:PhysicalBlock)->Result<Self,String>{
         block.validate()?;
         let count=block.pair_count();
@@ -833,6 +861,7 @@ pub struct Utf8Port{
     failed:bool,
 }
 impl Utf8Port{
+    pub(crate) fn snapshot(&self)->Self{Self{tail:self.tail.clone(),next_pair:self.next_pair,failed:self.failed}}
     pub fn new()->Self{Self::default()}
     pub fn accept(&mut self,codec:&PhysicalCodec,block:&PhysicalBlock)->Result<String,String>{
         if self.failed{return Err("physical output stream previously failed; explicit reset required".into());}

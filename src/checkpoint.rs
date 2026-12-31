@@ -98,6 +98,11 @@ pub struct AcceptedCovectorTrust {
     #[serde(default,skip_serializing_if="is_false")]
     pub bounded_score_reference: bool,
 }
+/// A finite change in the original effective rank-one relation coordinates.
+/// The raw parameter chord need not be a descent tangent; it is not line curvature.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedEffectiveRankTrust {pub step:u64,pub before:f64,pub after:f64,pub raw_slope:f64,pub effective_work:f64,pub combined_work:f64,pub delta_norm:f64,pub changed_rows:usize,pub hard_actual_guards_verified:bool,pub bounded_score_reference:bool}
 /// Actual finite comparison of a candidate line, including rejected
 /// finite trials. This is process evidence, not an optimizer moment or
 /// the receipt for an accepted parameter update.
@@ -134,6 +139,8 @@ pub struct OptimizerRecord {
     pub moments: BTreeMap<String, MomentRecord>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub trust: Option<AcceptedCovectorTrust>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub effective_rank_trust: Option<AcceptedEffectiveRankTrust>,
     #[serde(default,skip_serializing_if="all_line_hints_absent")]
     pub line_trust: [Option<FiniteDirectionHint>;5],
     #[serde(default,skip_serializing_if="is_zero_u64")]
@@ -258,6 +265,7 @@ pub struct OptimizerState {
     pub steps: u64,
     pub moments: BTreeMap<String, Moment>,
     pub trust: Option<AcceptedCovectorTrust>,
+    pub effective_rank_trust: Option<AcceptedEffectiveRankTrust>,
     pub line_trust: [Option<FiniteDirectionHint>;5],
     pub moment_risk_revision:u64,
 }
@@ -578,14 +586,15 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
             return fail("invalid accepted covector trust receipt");
         }
     }
-    if opt.moment_risk_revision>12||(opt.moment_risk_revision>=12&&manifest.native_geometry_version!=20)||(opt.moment_risk_revision>=6&&!matches!(manifest.native_geometry_version,19|20))||(opt.moment_risk_revision>=2&&!matches!(manifest.native_geometry_version,18|19|20))||(opt.moment_risk_revision!=0
+    if let Some(t)=opt.effective_rank_trust{if opt.trust.is_some()||manifest.native_geometry_version!=20||opt.coordinate_system!="native_relation_event_covector_v3"||opt.moment_risk_revision!=13||t.step!=opt.steps||t.changed_rows==0||t.changed_rows>1312||!t.hard_actual_guards_verified||!t.bounded_score_reference||[t.before,t.after,t.raw_slope,t.effective_work,t.combined_work,t.delta_norm].iter().any(|v|!v.is_finite())||t.after>=t.before||t.effective_work>=0.||t.combined_work>=0.||t.delta_norm<=0.{return fail("invalid accepted effective rank trust receipt");}}
+    if opt.moment_risk_revision>13||(opt.moment_risk_revision>=12&&manifest.native_geometry_version!=20)||(opt.moment_risk_revision>=6&&!matches!(manifest.native_geometry_version,19|20))||(opt.moment_risk_revision>=2&&!matches!(manifest.native_geometry_version,18|19|20))||(opt.moment_risk_revision!=0
         &&(!matches!(manifest.native_geometry_version,17|18|19|20)||opt.coordinate_system!="native_relation_event_covector_v3")){
         return fail("invalid optimizer moment risk revision");
     }
     for (family,hint) in opt.line_trust.iter().enumerate(){
         if let Some(h)=hint{
             if h.family as usize!=family||h.step>opt.steps||h.support==0
-                ||h.risk_revision>12||(h.risk_revision>=12&&manifest.native_geometry_version!=20)||(h.risk_revision>=6&&!matches!(manifest.native_geometry_version,19|20))||(h.risk_revision>=2&&(!matches!(manifest.native_geometry_version,18|19|20)||opt.coordinate_system!="native_relation_event_covector_v3"))
+                ||h.risk_revision>13||(h.risk_revision>=12&&manifest.native_geometry_version!=20)||(h.risk_revision>=6&&!matches!(manifest.native_geometry_version,19|20))||(h.risk_revision>=2&&(!matches!(manifest.native_geometry_version,18|19|20)||opt.coordinate_system!="native_relation_event_covector_v3"))
                 ||(h.risk_revision!=0&&!matches!(manifest.native_geometry_version,17|18|19|20))
                 ||h.metric_revision>4||(h.metric_revision>=4&&(manifest.native_geometry_version!=20||opt.coordinate_system!="native_relation_event_covector_v3"))||(h.metric_revision!=0&&!matches!(manifest.native_geometry_version,18|19|20))
                 ||!h.positive_work.is_finite()||h.positive_work<=0.
@@ -818,8 +827,8 @@ fn validate_continuation(parent:&Manifest,child:&Manifest)->Result<()> {
     // the same accepted step; unlike accepted trust, they do not assert a
     // parameter or optimizer-moment update.
     if child.optimizer.steps==parent.optimizer.steps {
-        if child.optimizer.trust!=parent.optimizer.trust{return fail("accepted covector trust changed without an accepted learning step");}
-    }else if c_chart==COVECTOR&&child.optimizer.trust.is_none(){
+        if child.optimizer.trust!=parent.optimizer.trust||child.optimizer.effective_rank_trust!=parent.optimizer.effective_rank_trust{return fail("accepted covector trust changed without an accepted learning step");}
+    }else if c_chart==COVECTOR&&child.optimizer.trust.is_none()&&child.optimizer.effective_rank_trust.is_none(){
         return fail("accepted covector learning continuation requires its actual trust receipt");
     }
     if child.source_originals.len()!=parent.source_originals.len()
@@ -1187,11 +1196,15 @@ fn decode_runtime(r:&RuntimeRecord,payload:&[u8],device:Device,archive:&mut impl
             history_sha256:r.history_sha256.clone(),device_service_sha:r.device_service_sha.clone(),sent_base,retired_ack_sha256,sent,closed_actual_ids:r.closed_actual_ids.clone(),actual_loss_sum:r.actual_loss_sum,actual_loss_count:r.actual_loss_count,
             actual_physical_policy_loss_sum:r.actual_physical_policy_loss_sum,actual_physical_policy_loss_count:r.actual_physical_policy_loss_count})
 }
-pub fn load_checkpoint(path:&Path,device:Device)->Result<Checkpoint>{load_checkpoint_impl(path,device,false)}
+pub fn load_checkpoint(path:&Path,device:Device)->Result<Checkpoint>{load_checkpoint_impl(path,device,false,false)}
 // The continuous runner starts from a true saved quiescent state. Old
 // archives stay on disk; no previous physical waveform enters the learner.
-pub(crate) fn load_checkpoint_closed_stream(path:&Path,device:Device)->Result<Checkpoint>{load_checkpoint_impl(path,device,true)}
-fn load_checkpoint_impl(path:&Path,device:Device,retire_closed:bool)->Result<Checkpoint>{
+pub(crate) fn load_checkpoint_closed_stream(path:&Path,device:Device)->Result<Checkpoint>{load_checkpoint_impl(path,device,true,false)}
+/// Host storage for independently owned closed contexts only. Live model
+/// parameters, optimizer moments and initial state still load on `device`.
+/// No hardware-dependent schema, changed bytes, or active model CPU fallback.
+pub(crate) fn load_checkpoint_closed_stream_host(path:&Path,device:Device,host:bool)->Result<Checkpoint>{load_checkpoint_impl(path,device,true,host)}
+fn load_checkpoint_impl(path:&Path,device:Device,retire_closed:bool,host_contexts:bool)->Result<Checkpoint>{
     let(manifest,payload,loaded_manifest_sha256)=read_manifest_payload(path)?;
     let mut parameters=BTreeMap::new();
     for (name,rec) in &manifest.parameters{parameters.insert(name.clone(),decode_tensor(rec,&payload,device)?);}
@@ -1204,11 +1217,12 @@ fn load_checkpoint_impl(path:&Path,device:Device,retire_closed:bool)->Result<Che
             covariance:m.covariance.iter().map(|c|decode_tensor(c,&payload,device)).collect::<Result<_>>()?,t:m.t});
     }
     let optimizer=OptimizerState{coordinate_system:o.coordinate_system.clone(),native_geometry_version:o.native_geometry_version,
-        lr:o.lr,beta1:o.beta1,beta2:o.beta2,steps:o.steps,moments,trust:o.trust,line_trust:o.line_trust,moment_risk_revision:o.moment_risk_revision};
+        lr:o.lr,beta1:o.beta1,beta2:o.beta2,steps:o.steps,moments,trust:o.trust,effective_rank_trust:o.effective_rank_trust,line_trust:o.line_trust,moment_risk_revision:o.moment_risk_revision};
     let archive_start=std::time::Instant::now();let (bank,retired)=if retire_closed{(Vec::new(),verify_closed_archive_cpu(&manifest,&payload)?)}else{(decode_sent_bank(&manifest,&payload,device)?,0)};
     let archive_count=bank.len();let mut archive=bank.into_iter();let archive_seconds=archive_start.elapsed().as_secs_f64();
-    let runtime=manifest.runtime.as_ref().map(|r|decode_runtime(r,&payload,device,&mut archive,retire_closed)).transpose()?;
-    let contexts=manifest.contexts.iter().map(|(id,r)|Ok((id.clone(),decode_runtime(r,&payload,device,&mut archive,retire_closed)?))).collect::<Result<BTreeMap<_,_>>>()?;
+    let state_device=if host_contexts{Device::Cpu}else{device};
+    let runtime=manifest.runtime.as_ref().map(|r|decode_runtime(r,&payload,state_device,&mut archive,retire_closed)).transpose()?;
+    let contexts=manifest.contexts.iter().map(|(id,r)|Ok((id.clone(),decode_runtime(r,&payload,state_device,&mut archive,retire_closed)?))).collect::<Result<BTreeMap<_,_>>>()?;
     if archive.next().is_some(){return fail("unused immutable sent record");}
     if archive_count>0||retired>0{println!("immutable archive load: {archive_count} GPU records; {retired} validated old records remain only in their original checkpoint; seconds={archive_seconds:.6}");}
     let source_v17_noise_bits=if manifest.native_geometry_version==17{
@@ -1294,7 +1308,7 @@ pub fn save_checkpoint(checkpoint:&Checkpoint,destination:&Path)->Result<Manifes
         payload_sha256:sha(&payload),payload_nbytes:payload.len() as u64,parameters,initial,
         runtime,contexts,
         optimizer:OptimizerRecord{coordinate_system:o.coordinate_system.clone(),native_geometry_version:o.native_geometry_version,
-            lr:o.lr,beta1:o.beta1,beta2:o.beta2,steps:o.steps,moments,trust:o.trust,line_trust:o.line_trust,moment_risk_revision:o.moment_risk_revision},
+            lr:o.lr,beta1:o.beta1,beta2:o.beta2,steps:o.steps,moments,trust:o.trust,effective_rank_trust:o.effective_rank_trust,line_trust:o.line_trust,moment_risk_revision:o.moment_risk_revision},
     };
     validate(&manifest,&payload)?;
     validate_continuation(&checkpoint.manifest,&manifest)?;

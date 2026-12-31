@@ -543,18 +543,51 @@ fn requested_logical_width(task_count:usize,gpu:bool)->Result<usize,String>{
         Err(_)=>Err("invalid logical batch environment".into()),
     }
 }
+fn use_host_facts(device:tch::Device,logical:usize,planned:usize)->Result<bool,String>{
+    if !device.is_cuda(){return Ok(false)}
+    match std::env::var("UNDEFINED_HOST_FACTS").unwrap_or_else(|_|"auto".into()).as_str(){
+        "1"=>Ok(true),"0"=>Ok(false),
+        // Known ordinary resident windows retain their single shared GPU
+        // graph. Full logical batches use host factual storage by default.
+        "auto"=>Ok(logical>1024||planned>2048),
+        _=>Err("UNDEFINED_HOST_FACTS must be auto/1/0".into())
+    }
+}
+fn storage_for_parent(path:&Path,device:tch::Device,logical:usize)->Result<bool,String>{
+    let m:serde_json::Value=serde_json::from_slice(&fs::read(path.join("manifest.json")).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    let count=m["contexts"].as_object().map_or(1,|v|v.len()+1);
+    use_host_facts(device,logical,count.max(logical))
+}
 fn event_tile_width(logical:usize,rows:usize)->usize{
     std::env::var("UNDEFINED_EVENT_TILE").or_else(|_|std::env::var("UNDEFINED_GPU_TILE")).ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(logical.min(512)).clamp(1,rows.min(1024))
 }
-/// Conservative engineering planning envelope, not a physical or guaranteed
-/// memory bound. Actual tapes remain device-resident; monitor actual memory.
-fn admit_logical_window(device:tch::Device,rows:usize,logical:usize,dispatch:usize)->Result<serde_json::Value,String>{
+/// Host staging is storage only. Read actual Windows physical/commit
+/// availability; no automatic swap-based claim of usable working memory.
+#[cfg(windows)]
+fn host_memory_available()->Option<(u64,u64,u64)>{
+    #[repr(C)] struct MemoryStatus{length:u32,load:u32,total_phys:u64,avail_phys:u64,total_page:u64,avail_page:u64,total_virtual:u64,avail_virtual:u64,avail_extended_virtual:u64}
+    #[link(name="kernel32")] unsafe extern "system"{fn GlobalMemoryStatusEx(status:*mut MemoryStatus)->i32;}
+    let mut m=MemoryStatus{length:std::mem::size_of::<MemoryStatus>() as u32,load:0,total_phys:0,avail_phys:0,total_page:0,avail_page:0,total_virtual:0,avail_virtual:0,avail_extended_virtual:0};
+    if unsafe{GlobalMemoryStatusEx(&mut m)}==0{return None}
+    Some((m.total_phys,m.avail_phys,m.avail_page))
+}
+#[cfg(not(windows))]
+fn host_memory_available()->Option<(u64,u64,u64)>{None}
+fn check_host_facts_memory(stage:&str)->Result<(),String>{
+    let Some((total,physical,commit))=host_memory_available() else{return Ok(())};
+    let reserve=(total/16).max(1024*1024*1024);
+    if physical.min(commit)<reserve{return Err(format!("actual host factual tape guard at {stage}: available physical {physical}, available commit {commit}, reserve {reserve}; no partial optimizer commit"))}
+    Ok(())
+}
+/// Engineering planning envelope, not a guaranteed memory bound.
+/// Device temporary work and archival host facts budgeted separately.
+fn admit_logical_window(device:tch::Device,rows:usize,logical:usize,dispatch:usize,host_staged:bool)->Result<serde_json::Value,String>{
     let event=event_tile_width(logical,rows);
     let grad=std::env::var("UNDEFINED_GRAD_TILE").or_else(|_|std::env::var("UNDEFINED_GPU_TILE")).ok().and_then(|x|x.parse::<usize>().ok()).unwrap_or(64).clamp(1,1024).min(logical);
     let replay=std::env::var("UNDEFINED_REPLAY_TILE").ok().and_then(|x|x.parse::<usize>().ok()).unwrap_or(256).clamp(1,1024).min(logical);
     if !device.is_cuda(){return Ok(json!({"status":"CPU explicit device; no GPU admission","logical_width":logical,"resident_contexts":rows,"event_tile":event,"gradient_tile":grad,"replay_tile":replay}))}
     let Some(m)=crate::device::cuda_allocator_memory(device,0) else{
-        if logical>512{return Err("large logical window requires live CUDA allocator telemetry; no task exposed or hidden subdivision".into())}
+        if logical>512||rows>512{return Err("large logical window requires live CUDA allocator telemetry; no task exposed or hidden subdivision".into())}
         return Ok(json!({"status":"allocator telemetry unavailable (ordinary width only)","logical_width":logical,"resident_contexts":rows,"event_tile":event,"gradient_tile":grad,"replay_tile":replay}));
     };
     let mib=1024u64*1024;let headroom=m.free.saturating_add(m.reserved.saturating_sub(m.allocated));
@@ -562,18 +595,27 @@ fn admit_logical_window(device:tch::Device,rows:usize,logical:usize,dispatch:usi
     // longer declared work. Cycle17's actual 512-row whole graph peaked
     // ~5.5 GB; plan another 12 MiB per temporary compute tile row.
     let tape_per_row=4*mib*((dispatch.max(32) as u64).saturating_add(31)/32);
-    let tape=tape_per_row.saturating_mul(rows as u64);
+    let tape=tape_per_row.saturating_mul(if host_staged{event.max(grad).max(replay) as u64}else{rows as u64});
     let transient=(12*mib).saturating_mul(event.max(grad).max(replay) as u64);
     let reserve=(m.total/8).max(1024*mib);
     let required=tape.saturating_add(transient).saturating_add(reserve);
-    if required>headroom&&logical>512{
-        return Err(format!("logical window memory admission denied before task exposure: {logical} tasks, {rows} resident contexts, planned {required} bytes versus actual reusable+free {headroom}. Lower physical/replay tiles or choose smaller explicit logical width; no hidden parameter updates or host staging. Admission is an estimate, not a memory guarantee."));
+    // This provisional host envelope is ~1 MiB per row at current 32
+    // dispatches, independent of GPU tape/graph overhead. Check actual
+    // remaining host memory on every factual tile; no claim of hard bound.
+    let host_tape=(mib.saturating_mul((dispatch.max(32) as u64).saturating_add(31)/32)).saturating_mul(logical as u64).saturating_add((mib/8).saturating_mul(rows as u64));
+    let host=if host_staged{host_memory_available()}else{None};
+    if let Some((host_total,host_physical,host_commit))=host{
+        let host_reserve=(host_total/16).max(1024*mib);
+        if host_tape.saturating_add(host_reserve)>host_physical.min(host_commit){return Err(format!("host factual storage planning admission denied before task exposure: estimated {host_tape} bytes plus {host_reserve} reserve; actual available physical {host_physical}, commit {host_commit}"))}
+    }else if host_staged&&logical>1024{return Err("large host staged logical window requires actual host memory telemetry".into())}
+    if required>headroom&&(logical>512||rows>512){
+        return Err(format!("logical window memory admission denied before task exposure: {logical} tasks, {rows} resident contexts, planned {required} bytes versus actual reusable+free {headroom}. Lower physical/replay tiles or choose smaller explicit logical width; host staging={host_staged}, no hidden parameter updates. Admission is an estimate, not a memory guarantee."));
     }
-    Ok(json!({"status":if required<=headroom{"planning_envelope_admitted"}else{"ordinary_preexisting_width_legacy_budget; monitor actual memory"},"logical_width":logical,"resident_contexts":rows,"event_tile":event,"gradient_tile":grad,"replay_tile":replay,"gpu_allocated_bytes":m.allocated,"gpu_reserved_bytes":m.reserved,"gpu_free_bytes":m.free,"gpu_total_bytes":m.total,"gpu_reusable_plus_free_bytes":headroom,"estimated_retained_tape_bytes":tape,"estimated_temporary_tile_bytes":transient,"reserve_bytes":reserve,"planning_required_bytes":required,"host_staging":false,"guaranteed_upper_bound":false}))
+    Ok(json!({"status":if required<=headroom{"planning_envelope_admitted"}else{"ordinary_preexisting_width_legacy_budget; monitor actual memory"},"logical_width":logical,"resident_contexts":rows,"event_tile":event,"gradient_tile":grad,"replay_tile":replay,"gpu_allocated_bytes":m.allocated,"gpu_reserved_bytes":m.reserved,"gpu_free_bytes":m.free,"gpu_total_bytes":m.total,"gpu_reusable_plus_free_bytes":headroom,"estimated_retained_tape_bytes":tape,"estimated_temporary_tile_bytes":transient,"reserve_bytes":reserve,"planning_required_bytes":required,"host_staging":host_staged,"host_estimated_factual_bytes":if host_staged{Some(host_tape)}else{None},"host_actual_memory":host.map(|(total,physical,commit)|json!({"total":total,"available_physical":physical,"available_commit":commit})),"guaranteed_upper_bound":false}))
 }
 fn check_actual_large_window_memory(rows:&[Session],logical:usize,stage:&str)->Result<(),String>{
     if logical<=512{return Ok(())}
-    let device=rows[0].working().device();if !device.is_cuda(){return Ok(())}
+    let device=rows[0].model.parameters.values().next().ok_or("missing shared model parameters")?.device();if !device.is_cuda(){return Ok(())}
     let m=crate::device::cuda_allocator_memory(device,0).ok_or("large logical window lost CUDA allocator telemetry")?;
     let headroom=m.free.saturating_add(m.reserved.saturating_sub(m.allocated));
     let floor=(m.total/16).max(512*1024*1024);
@@ -588,80 +630,15 @@ fn actual_tick_tiles(rows:&mut [Session],times:&mut [f64],active:&[bool],tile:us
     }
     Ok((thought,intent,deliveries))
 }
-fn learning_geometry(parent:u64)->Result<u64,String>{
-    if matches!(parent,19|20){Ok(20)}else{Err("live V20 weak-message receipt learning requires actual closed V19/V20 generation".into())}
-}
-fn operator_semantics(geometry:u64)->&'static str{
-    match geometry{20=>"free_relation_full_native_weak_message_receipt_v20",19=>"free_relation_full_native_self_eye_command_v19",18=>"free_relation_full_native_physical_receipt_logscale_v18",17=>"free_relation_full_native_physical_receipt_v17",16=>"free_relation_full_native_state_read_receipt_v16",_=>"free_relation_local_transport_continuous_v14"}
-}
-pub fn execute_continuous_tasks(cp:Checkpoint,tasks:Vec<RealTask>,workspace:&Path,record_path:&Path,dispatch:usize)->Result<Checkpoint,String>{
-    let target=learning_geometry(cp.optimizer.native_geometry_version)?;
-    execute_continuous_tasks_at(cp,tasks,workspace,record_path,dispatch,0,false,target,false)
-}
-fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&Path,record_path:&Path,dispatch:usize,task_base:usize,revisit:bool,target:u64,owned_verified_history:bool)->Result<Checkpoint,String>{
-    let restore_start=std::time::Instant::now();
-    if tasks.is_empty(){return Err("no new actual tasks".into())}
-    // New binary opts into v14 only at a persisted closed task boundary.
-    // No values are transformed: the dynamics are different, not conjugate.
-    let from_geometry=cp.manifest.native_geometry_version;
-    let transition=from_geometry!=target;
-    let audit=match target{
-        14=>crate::learn::migrate_native_v14(&mut cp.parameters,&mut cp.optimizer)?,
-        16=>crate::learn::migrate_native_v16(&mut cp.parameters,&mut cp.optimizer)?,17=>crate::learn::migrate_native_v17(&mut cp.parameters,&mut cp.optimizer)?,18=>crate::learn::migrate_native_v18(&mut cp.parameters,&mut cp.optimizer)?,19=>crate::learn::migrate_native_v19(&mut cp.parameters,&mut cp.optimizer)?,20=>crate::learn::migrate_native_v20(&mut cp.parameters,&mut cp.optimizer)?,
-        _=>return Err("unsupported requested geometry".into()),
-    };
-    if transition{println!("native operator transition v{from_geometry} -> v{target}: preserved inherited coordinates/state/moments and actual history; expanded read chart and new receipt dynamics; {audit:?}");}
-    let residual=cp.manifest.legacy_geometry.residual_transport_strength;
-    let params=std::mem::take(&mut cp.parameters);
-    let geometry=cp.optimizer.native_geometry_version;
-    let validated_model=Model::new_at(params,residual,geometry)?;
-    let codec_version=validated_model.codec()?.version;
-    let shared=||validated_model.fork_validated_shared();
-    let archive_count=cp.runtime.as_ref().map_or(0,|s|s.sent.len())+cp.contexts.values().map(|s|s.sent.len()).sum::<usize>();
-    let main=match cp.runtime.take(){Some(state)=>Session::restore_shared(shared(),state,Some(codec_version),owned_verified_history)?,None=>Session::new_independent_shared(shared(),cp.initial.shallow_clone(),None,0,Some(codec_version))?};
-    let base_h=main.working().detach().copy();let base_s=main.persistent().detach().copy();let epoch=main.epoch();
-    let gpu=matches!(base_h.device(),tch::Device::Cuda(_));
-    
-    let width=requested_logical_width(tasks.len(),gpu)?;
-    let planned_rows=(cp.contexts.len()+1).max(width);
-    let admission=admit_logical_window(base_h.device(),planned_rows,width,dispatch)?;
-    let mut rows=vec![main];let mut names=vec!["main".to_string()];
-    for (id,state) in std::mem::take(&mut cp.contexts){rows.push(Session::restore_shared(shared(),state,Some(codec_version),owned_verified_history)?);names.push(id);}
-    while rows.len()<width{
-        let id=format!("independent-{:04}",rows.len());if names.contains(&id){return Err("context id collision".into())}
-        rows.push(Session::new_independent_shared(shared(),base_h.copy(),Some(base_s.copy()),epoch,Some(codec_version))?);names.push(id);
-        if rows.len()%128==0{check_actual_large_window_memory(&rows,width,"allocating independent context states")?;}
-    }
-    drop(validated_model);
-    check_actual_large_window_memory(&rows,width,"independent context allocation")?;
-    for row in &mut rows{row.bind_event_frontier()?;}
-    let restore_seconds=restore_start.elapsed().as_secs_f64();
-    Session::enable_deferred_events(&mut rows);let raw_file=fs::OpenOptions::new().create_new(true).write(true).open(record_path).map_err(|e|e.to_string())?;let mut file=io::BufWriter::with_capacity(4*1024*1024,raw_file);
-    writeln!(file,"{}",json!({"event":"actual_causal_event_frontier","protocol":"actual_causal_event_frontier_v21","external_time":"actual environment supplied; constant for memory-only events","historic_external_anchor":"preserve numeric parent origin without attributing old units to new events","resource_unit":"actual_processed_pairs / physical_frame_width_24","forecast_elapsed":0.0,"independent_contexts":rows.len()})).map_err(|e|e.to_string())?;
-    writeln!(file,"{}",json!({"event":"actual_logical_memory_admission","plan":admission})).map_err(|e|e.to_string())?;
-    writeln!(file,"{}",json!({"event":"actual_shared_restore_profile","contexts":rows.len(),"immutable_old_ack_carriers":archive_count,"owned_verified_history":owned_verified_history,"shared_model_validations":1,"restore_seconds":restore_seconds})).map_err(|e|e.to_string())?;
-    if transition{
-        writeln!(file,"{}",json!({"event":"operator_transition","parent_manifest_sha256":cp.loaded_manifest_sha256,
-            "from_geometry":from_geometry,"to_geometry":geometry,"operator_semantics_id":operator_semantics(geometry),
-            "warm_start_retained_coordinates":true,"dynamics_equivalent":false,"optimizer_steps":cp.optimizer.steps})).map_err(|e|e.to_string())?;
-        file.flush().map_err(|e|e.to_string())?;
-    }
-    let mut at=0usize;let mut round=0usize;
-    while at<tasks.len(){
-        // Use real independent tasks; a causal multi-turn task remains in its
-        // own context. No duplicated question or averaged internal state.
-        let presentation_start=std::time::Instant::now();let k=width.min(tasks.len()-at);let total=rows.len();let tile=event_tile_width(width,total);
-        let logical_steps_before=cp.optimizer.steps;
-        writeln!(file,"{}",json!({"event":"actual_logical_window_open","task_start":task_base+at,"task_end":task_base+at+k,"logical_width":k,"resident_contexts":total,"physical_event_tile":tile,"optimizer_steps_before":logical_steps_before,"single_shared_parameter_epoch":true})).map_err(|e|e.to_string())?;
-        let mut assigned=vec![None;total];
-        for i in 0..k{assigned[(round*width+i)%total]=Some(at+i);}
-        // The denominator is the actual protocol's predetermined number
-        // of opportunities, not whether an action later happened to speak
-        // or require correction. Each declared echo has one optional
-        // correction opportunity. No outcome enters this calculation.
-        let cv_declared_echo=assigned.iter().map(|t|t.is_some_and(|t|tasks[t].exact_echo_stimulus(tasks[t].demonstrated_expression.as_deref()))).collect::<Vec<_>>();
-        let cv_fixed_opportunities=k.checked_add(cv_declared_echo.iter().filter(|&&v|v).count()).ok_or("CV opportunity count overflow")?;
-
+/// Execute only independent actual device contexts, with shared frozen
+/// parameters. For a host-staged logical epoch each tile finishes its own
+/// causal listener exchange before leaving CUDA. No other row's outcome,
+/// learned update or hidden value enters this tile's decisions.
+fn execute_factual_tile(mut rows:&mut [Session],names:&[String],assigned:&[Option<usize>],tasks:&[RealTask],workspace:&Path,mut file:&mut io::BufWriter<fs::File>,task_base:usize,revisit:bool,dispatch:usize,tile:usize,logical_width:usize,host_stage:bool,host_stage_start:usize)->Result<Vec<Vec<usize>>,String>{
+    if rows.is_empty()||rows.len()!=names.len()||rows.len()!=assigned.len(){return Err("factual tile row/assignment alignment".into())}
+    let presentation_start=std::time::Instant::now();let total=rows.len();let k=assigned.iter().filter(|t|t.is_some()).count();
+    let cv_declared_echo=assigned.iter().map(|t|t.is_some_and(|t|tasks[t].exact_echo_stimulus(tasks[t].demonstrated_expression.as_deref()))).collect::<Vec<_>>();
+    let cv_fixed_opportunities=k.checked_add(cv_declared_echo.iter().filter(|&&v|v).count()).ok_or("CV opportunity count overflow")?;
         let mut times=rows.iter().map(|r|r.clocks.external).collect::<Vec<_>>();
         let mut active=assigned.iter().map(Option::is_some).collect::<Vec<_>>();
         let mut attempts:Vec<Option<ActualAttempt>>=(0..total).map(|_|None).collect();
@@ -679,8 +656,8 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         let presentation_seconds=presentation_start.elapsed().as_secs_f64();let behavior_start=std::time::Instant::now();
         for _ in 0..dispatch{
             if !active.iter().any(|&v|v){break}
-            let (thought,intent,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut times,&active,tile,2,k))?;
-            writeln!(file,"{}",json!({"event":"actual_shared_ready_batch","active_contexts":active.iter().filter(|&&v|v).count(),"native_thought_width":thought,"native_intent_width":intent,"device":format!("{:?}",base_h.device()),"actual_deliveries":deliveries.len()})).map_err(|e|e.to_string())?;
+            let (thought,intent,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut times,&active,tile,2,logical_width))?;
+            writeln!(file,"{}",json!({"event":"actual_shared_ready_batch","active_contexts":active.iter().filter(|&&v|v).count(),"native_thought_width":thought,"native_intent_width":intent,"device":format!("{:?}",rows[0].working().device()),"actual_deliveries":deliveries.len()})).map_err(|e|e.to_string())?;
             // Real physical completions are returned from the same event
             // frontiers; no runner-side forced jump to the eye or ACK.
             for (i,r) in deliveries{let a=attempts[i].as_mut().ok_or("device receipt for unassigned task")?;a.action=Some(r.action);a.text.push_str(&r.text);
@@ -767,7 +744,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         for _ in 0..dispatch{
             if !correction_active.iter().any(|&v|v){break}
             for i in 0..total{if correction_active[i]{correction_dispatches[i]+=1;}}
-            let (thought,intent,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut feedback_times,&correction_active,tile,2,k))?;
+            let (thought,intent,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut feedback_times,&correction_active,tile,2,logical_width))?;
             writeln!(file,"{}",json!({"event":"actual_correction_ready_batch","active_contexts":correction_active.iter().filter(|&&v|v).count(),"native_thought_width":thought,"native_intent_width":intent,"actual_deliveries":deliveries.len()})).map_err(|e|e.to_string())?;
             for (i,r) in deliveries{let a=correction_attempts[i].as_mut().ok_or("device receipt for unassigned correction")?;a.action=Some(r.action);a.text.push_str(&r.text);
                 if r.valid==Some(false){a.valid=false}if r.state_fault.is_some(){a.interrupted=true;}}
@@ -834,7 +811,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         // forced yield or speculative observation.
         while remaining.iter().any(|&n|n>0){feedback_frontiers+=1;
             let active_feedback=remaining.iter().map(|&n|n>0).collect::<Vec<_>>();
-            let (_,_,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut feedback_times,&active_feedback,tile,0,k))?;
+            let (_,_,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut feedback_times,&active_feedback,tile,0,logical_width))?;
             if !deliveries.is_empty(){return Err("feedback-only service attempted an unaccounted physical delivery".into())}
             for i in 0..total{if !active_feedback[i]{continue}remaining[i]-=1;feedback_events+=1;
                 let s=&rows[i];let count=s.feedback_yield_count_since(observed_after[i]);feedback_yield_events+=count;if count>0&&!feedback_seen_yield[i]{feedback_seen_yield[i]=true;feedback_yielded+=1;}observed_after[i]=s.event_count();}
@@ -888,14 +865,127 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
             writeln!(file,"{}",json!({"event":"actual_feedback_coverage","context":names[i],"task":t+task_base,"sources":sources,"proposal_certificate_ownership":proposal_ownership.json(),"actual_outcome_receipts":first_receipts[i],"causal_credit_receipts":actual_credit,"actual_correction_outcome_receipts":correction_count[i],"actual_correction_credit_receipts":correction_credit,"independent_information_events":ev.iter().filter(|e|matches!(&e.kind,EventKind::IndependentInformationCredit{..})).count(),"expression_information_positive":ev.iter().filter(|e|matches!(&e.kind,EventKind::ObservationExpressionCredit{gain,..} if *gain>0.)).count(),"expression_information_negative":ev.iter().filter(|e|matches!(&e.kind,EventKind::ObservationExpressionCredit{gain,..} if *gain<0.)).count(),"expression_information_gain_sum":ev.iter().filter_map(|e|match &e.kind{EventKind::ObservationExpressionCredit{gain,..}=>Some(*gain),_=>None}).sum::<f64>(),"complete_certificate_before_action":ev.iter().filter(|e|matches!(&e.kind,EventKind::VerifiedExternalEcho{pre_action_evidence:true,..})).count(),"complete_certificate_after_action":ev.iter().filter(|e|matches!(&e.kind,EventKind::VerifiedExternalEcho{pre_action_evidence:false,..})).count()})).map_err(|e|e.to_string())?;
         }}
         file.flush().map_err(|e|e.to_string())?;
-        writeln!(file,"{}",json!({"event":"actual_system_stage","actual_contexts":k,"proposal_certificate_ownership":proposal_owner_window.json(),"actual_eye_work_completed_pairs":work_completed_pairs,"actual_eye_work_cancelled_or_failed_pairs":work_canceled_pairs,"actual_eye_work_completed_frame_cost":service_completed_frames,"actual_eye_work_cancelled_or_failed_frame_cost":service_canceled_frames,"actual_eye_work_completed_cost_receipts":service_cost_completed_count,"actual_eye_work_cancelled_or_failed_cost_receipts":service_cost_canceled_count,"actual_eye_work_information_credit_count":service_credit_count,"actual_eye_work_information_eta_mean":if service_credit_count>0{Some(service_eta_sum/service_credit_count as f64)}else{None},"cv_fixed_opportunities":cv_fixed_opportunities,"physical_event_tile":tile,"replay_tile":std::env::var("UNDEFINED_REPLAY_TILE").ok(),"gradient_tile":std::env::var("UNDEFINED_GRAD_TILE").ok(),"echo_feedback_mode":std::env::var("UNDEFINED_ECHO_FEEDBACK").unwrap_or_else(|_|"compact".into()),"presentation_seconds":presentation_seconds,"behavior_and_attempt_log_seconds":behavior_seconds,"actual_graded_feedback_publish_seconds":feedback_publish_seconds,"autonomous_feedback_dispatch_seconds":feedback_dispatch_seconds,"actual_expression_credit_seconds":expression_credit_seconds,"autonomous_feedback_yield_count":feedback_yielded,"actual_feedback_dispatch_count":feedback_events,"feedback_resource_boundary_remaining":feedback_resource_remaining,"accounting_seconds":accounting_start.elapsed().as_secs_f64(),"learning_mode":std::env::var("UNDEFINED_LEARNING_MODE").unwrap_or_else(|_|"joint".into())})).map_err(|e|e.to_string())?;file.flush().map_err(|e|e.to_string())?;let update_starts=rows.iter().map(|s|s.events().len()).collect::<Vec<_>>();let transaction_start=std::time::Instant::now();
+        writeln!(file,"{}",json!({"event":"actual_system_stage","actual_contexts":k,"logical_width":logical_width,"host_stage":host_stage,"host_stage_start_row":host_stage_start,"proposal_certificate_ownership":proposal_owner_window.json(),"actual_eye_work_completed_pairs":work_completed_pairs,"actual_eye_work_cancelled_or_failed_pairs":work_canceled_pairs,"actual_eye_work_completed_frame_cost":service_completed_frames,"actual_eye_work_cancelled_or_failed_frame_cost":service_canceled_frames,"actual_eye_work_completed_cost_receipts":service_cost_completed_count,"actual_eye_work_cancelled_or_failed_cost_receipts":service_cost_canceled_count,"actual_eye_work_information_credit_count":service_credit_count,"actual_eye_work_information_eta_mean":if service_credit_count>0{Some(service_eta_sum/service_credit_count as f64)}else{None},"cv_fixed_opportunities":cv_fixed_opportunities,"physical_event_tile":tile,"replay_tile":std::env::var("UNDEFINED_REPLAY_TILE").ok(),"gradient_tile":std::env::var("UNDEFINED_GRAD_TILE").ok(),"echo_feedback_mode":std::env::var("UNDEFINED_ECHO_FEEDBACK").unwrap_or_else(|_|"compact".into()),"presentation_seconds":presentation_seconds,"behavior_and_attempt_log_seconds":behavior_seconds,"actual_graded_feedback_publish_seconds":feedback_publish_seconds,"autonomous_feedback_dispatch_seconds":feedback_dispatch_seconds,"actual_expression_credit_seconds":expression_credit_seconds,"autonomous_feedback_yield_count":feedback_yielded,"actual_feedback_dispatch_count":feedback_events,"feedback_resource_boundary_remaining":feedback_resource_remaining,"accounting_seconds":accounting_start.elapsed().as_secs_f64(),"learning_mode":std::env::var("UNDEFINED_LEARNING_MODE").unwrap_or_else(|_|"joint".into())})).map_err(|e|e.to_string())?;file.flush().map_err(|e|e.to_string())?;
+    Ok(receipts)
+}
+/// Checkpoint state tensors are archival facts, not a CPU model. Keeping
+/// inherited inactive states in host memory avoids eager CUDA replication.
+fn runtime_state_storage(mut state:crate::checkpoint::RuntimeState,device:tch::Device)->crate::checkpoint::RuntimeState{
+    state.working=state.working.to_device(device);state.persistent=state.persistent.to_device(device);
+    for x in &mut state.sent{x.carrier=x.carrier.to_device(device);}
+    state
+}
+fn learning_geometry(parent:u64)->Result<u64,String>{
+    if matches!(parent,19|20){Ok(20)}else{Err("live V20 weak-message receipt learning requires actual closed V19/V20 generation".into())}
+}
+fn operator_semantics(geometry:u64)->&'static str{
+    match geometry{20=>"free_relation_full_native_weak_message_receipt_v20",19=>"free_relation_full_native_self_eye_command_v19",18=>"free_relation_full_native_physical_receipt_logscale_v18",17=>"free_relation_full_native_physical_receipt_v17",16=>"free_relation_full_native_state_read_receipt_v16",_=>"free_relation_local_transport_continuous_v14"}
+}
+pub fn execute_continuous_tasks(cp:Checkpoint,tasks:Vec<RealTask>,workspace:&Path,record_path:&Path,dispatch:usize)->Result<Checkpoint,String>{
+    let target=learning_geometry(cp.optimizer.native_geometry_version)?;
+    execute_continuous_tasks_at(cp,tasks,workspace,record_path,dispatch,0,false,target,false)
+}
+fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&Path,record_path:&Path,dispatch:usize,task_base:usize,revisit:bool,target:u64,owned_verified_history:bool)->Result<Checkpoint,String>{
+    let restore_start=std::time::Instant::now();
+    if tasks.is_empty(){return Err("no new actual tasks".into())}
+    // New binary opts into v14 only at a persisted closed task boundary.
+    // No values are transformed: the dynamics are different, not conjugate.
+    let from_geometry=cp.manifest.native_geometry_version;
+    let transition=from_geometry!=target;
+    let audit=match target{
+        14=>crate::learn::migrate_native_v14(&mut cp.parameters,&mut cp.optimizer)?,
+        16=>crate::learn::migrate_native_v16(&mut cp.parameters,&mut cp.optimizer)?,17=>crate::learn::migrate_native_v17(&mut cp.parameters,&mut cp.optimizer)?,18=>crate::learn::migrate_native_v18(&mut cp.parameters,&mut cp.optimizer)?,19=>crate::learn::migrate_native_v19(&mut cp.parameters,&mut cp.optimizer)?,20=>crate::learn::migrate_native_v20(&mut cp.parameters,&mut cp.optimizer)?,
+        _=>return Err("unsupported requested geometry".into()),
+    };
+    if transition{println!("native operator transition v{from_geometry} -> v{target}: preserved inherited coordinates/state/moments and actual history; expanded read chart and new receipt dynamics; {audit:?}");}
+    let residual=cp.manifest.legacy_geometry.residual_transport_strength;
+    let params=std::mem::take(&mut cp.parameters);
+    let geometry=cp.optimizer.native_geometry_version;
+    let validated_model=Model::new_at(params,residual,geometry)?;
+    let codec_version=validated_model.codec()?.version;
+    let shared=||validated_model.fork_validated_shared();
+    let archive_count=cp.runtime.as_ref().map_or(0,|s|s.sent.len())+cp.contexts.values().map(|s|s.sent.len()).sum::<usize>();
+    let device=validated_model.parameters.values().next().ok_or("missing shared model parameters")?.device();
+    let gpu=device.is_cuda();let width=requested_logical_width(tasks.len(),gpu)?;
+    let planned_rows=(cp.contexts.len()+1).max(width);
+    let host_staged=use_host_facts(device,width,planned_rows)?;
+    let admission=admit_logical_window(device,planned_rows,width,dispatch,host_staged)?;
+    let storage=if host_staged{tch::Device::Cpu}else{device};
+    let mut main=match cp.runtime.take(){Some(state)=>Session::restore_shared(shared(),runtime_state_storage(state,storage),Some(codec_version),owned_verified_history)?,None=>Session::new_independent_shared(shared(),cp.initial.to_device(storage),None,0,Some(codec_version))?};
+    let base_h=main.working().detach().copy();let base_s=main.persistent().detach().copy();let epoch=main.epoch();
+    if host_staged{main.stage_actual_facts_host()?;}
+    let mut rows=vec![main];let mut names=vec!["main".to_string()];let mut used_names=std::collections::BTreeSet::from(["main".to_owned()]);
+    for (id,state) in std::mem::take(&mut cp.contexts){
+        let mut row=Session::restore_shared(shared(),runtime_state_storage(state,storage),Some(codec_version),owned_verified_history)?;
+        if host_staged{row.stage_actual_facts_host()?;check_host_facts_memory("initial context archive")?;}
+        if !used_names.insert(id.clone()){return Err("context id collision".into())}
+        rows.push(row);names.push(id);
+    }
+    while rows.len()<width{
+        let id=format!("independent-{:04}",rows.len());if !used_names.insert(id.clone()){return Err("context id collision".into())}
+        let mut row=Session::new_independent_shared(shared(),base_h.copy(),Some(base_s.copy()),epoch,Some(codec_version))?;
+        if host_staged{row.stage_actual_facts_host()?;check_host_facts_memory("initial context archive")?;}
+        rows.push(row);names.push(id);
+        if !host_staged&&rows.len()%128==0{check_actual_large_window_memory(&rows,width,"allocating independent context states")?;}
+    }
+    drop(validated_model);
+    check_actual_large_window_memory(&rows,width,"independent context allocation")?;
+    for row in &mut rows{row.bind_event_frontier()?;}
+    let restore_seconds=restore_start.elapsed().as_secs_f64();
+    Session::enable_deferred_events(&mut rows);let raw_file=fs::OpenOptions::new().create_new(true).write(true).open(record_path).map_err(|e|e.to_string())?;let mut file=io::BufWriter::with_capacity(4*1024*1024,raw_file);
+    writeln!(file,"{}",json!({"event":"actual_causal_event_frontier","protocol":"actual_causal_event_frontier_v21","external_time":"actual environment supplied; constant for memory-only events","historic_external_anchor":"preserve numeric parent origin without attributing old units to new events","resource_unit":"actual_processed_pairs / physical_frame_width_24","forecast_elapsed":0.0,"independent_contexts":rows.len()})).map_err(|e|e.to_string())?;
+    writeln!(file,"{}",json!({"event":"actual_logical_memory_admission","plan":admission})).map_err(|e|e.to_string())?;
+    writeln!(file,"{}",json!({"event":"actual_shared_restore_profile","contexts":rows.len(),"immutable_old_ack_carriers":archive_count,"owned_verified_history":owned_verified_history,"shared_model_validations":1,"restore_seconds":restore_seconds})).map_err(|e|e.to_string())?;
+    if transition{
+        writeln!(file,"{}",json!({"event":"operator_transition","parent_manifest_sha256":cp.loaded_manifest_sha256,
+            "from_geometry":from_geometry,"to_geometry":geometry,"operator_semantics_id":operator_semantics(geometry),
+            "warm_start_retained_coordinates":true,"dynamics_equivalent":false,"optimizer_steps":cp.optimizer.steps})).map_err(|e|e.to_string())?;
+        file.flush().map_err(|e|e.to_string())?;
+    }
+    let mut at=0usize;let mut round=0usize;
+    while at<tasks.len(){
+        // Use real independent tasks; a causal multi-turn task remains in its
+        // own context. No duplicated question or averaged internal state.
+        let k=width.min(tasks.len()-at);let total=rows.len();let tile=event_tile_width(width,total);
+        let logical_steps_before=cp.optimizer.steps;
+        writeln!(file,"{}",json!({"event":"actual_logical_window_open","task_start":task_base+at,"task_end":task_base+at+k,"logical_width":k,"resident_contexts":total,"physical_event_tile":tile,"optimizer_steps_before":logical_steps_before,"single_shared_parameter_epoch":true,"host_factual_storage":host_staged})).map_err(|e|e.to_string())?;
+        let mut assigned=vec![None;total];
+        for i in 0..k{assigned[(round*width+i)%total]=Some(at+i);}
+        // The denominator is the actual protocol's predetermined number
+        // of opportunities, not whether an action later happened to speak
+        // or require correction. Each declared echo has one optional
+        // correction opportunity. No outcome enters this calculation.
+        let cv_declared_echo=assigned.iter().map(|t|t.is_some_and(|t|tasks[t].exact_echo_stimulus(tasks[t].demonstrated_expression.as_deref()))).collect::<Vec<_>>();
+        let cv_fixed_opportunities=k.checked_add(cv_declared_echo.iter().filter(|&&v|v).count()).ok_or("CV opportunity count overflow")?;
+
+        let mut receipts=vec![Vec::<usize>::new();total];
+        if host_staged{
+            // Device microbatches are storage scheduling only. Global row
+            // identities and receipt list remain aligned across one epoch.
+            for first in (0..total).step_by(tile){
+                let last=(first+tile).min(total);
+                if !assigned[first..last].iter().any(|t|t.is_some()){continue}
+                Session::stage_actual_facts_tile(&mut rows[first..last],device)?;for row in &rows[first..last]{if row.working().device()!=device{return Err("factual tile activation did not reach shared model device".into())}}
+                let returned=execute_factual_tile(&mut rows[first..last],&names[first..last],&assigned[first..last],&tasks,workspace,&mut file,task_base,revisit,dispatch,tile,k,true,first)?;
+                for (dst,src) in receipts[first..last].iter_mut().zip(returned){*dst=src;}
+                for row in &rows[first..last]{if row.look_pending().is_some()||row.wire_open()||row.pending_action().is_some(){return Err("cannot host-stage unresolved actual device operation".into())}}Session::stage_actual_facts_tile(&mut rows[first..last],tch::Device::Cpu)?;for row in &rows[first..last]{if row.working().device()!=tch::Device::Cpu{return Err("completed factual tile did not reach host storage".into())}}
+                check_host_facts_memory("actual completed factual tile")?;
+                writeln!(file,"{}",json!({"event":"actual_host_fact_tile_closed","start_row":first,"end_row":last,"logical_width":k,"optimizer_steps":cp.optimizer.steps,"host_storage_only":true})).map_err(|e|e.to_string())?;
+                file.flush().map_err(|e|e.to_string())?;file.get_ref().sync_data().map_err(|e|e.to_string())?;
+            }
+        }else{
+            receipts=execute_factual_tile(&mut rows,&names,&assigned,&tasks,workspace,&mut file,task_base,revisit,dispatch,tile,k,false,0)?;
+        }
+        if cp.optimizer.steps!=logical_steps_before{return Err("parameters changed during frozen logical behavioral epoch".into())}
+        if host_staged{writeln!(file,"{}",json!({"event":"actual_host_staged_epoch","logical_width":k,"resident_contexts":total,"global_fixed_cv_opportunities":cv_fixed_opportunities,"physical_event_tile":tile,"optimizer_steps_before":logical_steps_before,"one_shared_parameter_epoch":true})).map_err(|e|e.to_string())?;}
+        let update_starts=rows.iter().map(|s|s.events().len()).collect::<Vec<_>>();let transaction_start=std::time::Instant::now();
         check_actual_large_window_memory(&rows,k,"before actual joint parameter transaction")?;
         if receipts.iter().any(|v|!v.is_empty())||rows.iter().any(Session::has_unlearned_measurements){
             match Session::learn_contexts_with_motor_cv(&mut rows,&mut cp.optimizer,&receipts,cv_fixed_opportunities){
                 Ok(r)=>{
                     let before=r.verified_before.iter().map(|v|json!({"name":v.name,"value":v.value})).collect::<Vec<_>>();
                     let after=r.verified_after.iter().map(|v|json!({"name":v.name,"value":v.value})).collect::<Vec<_>>();
-                    writeln!(file,"{}",json!({"event":"actual_learning_transaction","cv_fixed_opportunities":cv_fixed_opportunities,"cv_declared_echo_tasks":cv_declared_echo.iter().filter(|&&v|v).count(),"bounded_score_reference":r.bounded_score_reference,"learning_mode":r.learning_mode,"covector_domains":r.covector_domains,"candidate_trials":r.candidate_trials,"finite_direction_proposals":r.finite_direction_proposals,"finite_direction_hints":r.finite_direction_hints,"covector_trust_start":r.covector_trust_start,"motor_curvature":r.motor_curvature,"risk_conditional":r.risk_conditional,"risk_holdout":r.risk_holdout,"signed_curvature":r.signed_curvature,"physical_natural":r.physical_natural,"physical_two_plane":r.physical_two_plane,"physical_natural_fallback":r.physical_natural_fallback,"optimizer_coordinate_system":cp.optimizer.coordinate_system,"moment_risk_revision":cp.optimizer.moment_risk_revision,"objective_risk_revision":if cp.optimizer.native_geometry_version>=18{crate::learn::CURRENT_V18_RISK_REVISION}else{1},"gradient_names":r.gradient_names,"joint_weights":r.joint_weights,"joint_score_before":r.joint_score_before,"joint_score_after":r.joint_score_after,"relative_before":r.relative_before,"relative_after":r.relative_after,"context_ids":names,"actual_outcomes":receipts,"accepted":r.accepted,"reason":r.reason,"optimizer_steps":cp.optimizer.steps,"slopes":r.slopes,"gradient_norms":r.gradient_norms,"scale":r.actual_scale,"accepted_update_norm":r.accepted_update_norm,"objective_names":r.objective_names,"objective_values":r.objective_values,"objectives_before":before,"objectives_after":after,"transaction_wall_seconds":transaction_start.elapsed().as_secs_f64(),"initial_replay_seconds":r.initial_replay_seconds,"backward_seconds":r.backward_seconds,"replay_graph_mode":r.replay_graph_mode,"replay_graph_fallback":r.replay_graph_fallback,"replay_graph_attempt_seconds":r.replay_graph_attempt_seconds,"replay_graph_peak_allocated_bytes":r.replay_graph_peak_allocated_bytes,"replay_graph_peak_reserved_bytes":r.replay_graph_peak_reserved_bytes,"replay_graph_budget_bytes":r.replay_graph_budget_bytes,"metric_seconds":r.metric_seconds,"baseline_seconds":r.baseline_seconds,"candidate_seconds":r.candidate_seconds,"candidate_replays":r.candidate_replays,"pruned_proposals":r.pruned_proposals,"pruned_origin_seeds":r.pruned_origin_seeds,"vjp_requested_width":r.vjp.requested_width,"vjp_batched_calls":r.vjp.batched_calls,"vjp_serial_calls":r.vjp.serial_calls,"vjp_fallback":r.vjp.fallback,"candidate_full_replays":r.candidate_full_replays,"candidate_screen_calls":r.candidate_screen_calls,"candidate_screen_rejects":r.candidate_screen_rejects,"candidate_screen_errors":r.candidate_screen_errors,"candidate_screen_seconds":r.candidate_screen_seconds})).map_err(|e|e.to_string())?;
+                    writeln!(file,"{}",json!({"event":"actual_learning_transaction","cv_fixed_opportunities":cv_fixed_opportunities,"cv_declared_echo_tasks":cv_declared_echo.iter().filter(|&&v|v).count(),"bounded_score_reference":r.bounded_score_reference,"learning_mode":r.learning_mode,"covector_domains":r.covector_domains,"candidate_trials":r.candidate_trials,"finite_direction_proposals":r.finite_direction_proposals,"finite_direction_hints":r.finite_direction_hints,"covector_trust_start":r.covector_trust_start,"motor_curvature":r.motor_curvature,"risk_conditional":r.risk_conditional,"risk_holdout":r.risk_holdout,"signed_curvature":r.signed_curvature,"physical_natural":r.physical_natural,"physical_two_plane":r.physical_two_plane,"physical_natural_fallback":r.physical_natural_fallback,"optimizer_coordinate_system":cp.optimizer.coordinate_system,"moment_risk_revision":cp.optimizer.moment_risk_revision,"effective_rank_trust":cp.optimizer.effective_rank_trust,"objective_risk_revision":if cp.optimizer.native_geometry_version>=18{crate::learn::CURRENT_V18_RISK_REVISION}else{1},"gradient_names":r.gradient_names,"joint_weights":r.joint_weights,"joint_score_before":r.joint_score_before,"joint_score_after":r.joint_score_after,"relative_before":r.relative_before,"relative_after":r.relative_after,"context_ids":names,"actual_outcomes":receipts,"accepted":r.accepted,"reason":r.reason,"optimizer_steps":cp.optimizer.steps,"slopes":r.slopes,"gradient_norms":r.gradient_norms,"scale":r.actual_scale,"accepted_update_norm":r.accepted_update_norm,"objective_names":r.objective_names,"objective_values":r.objective_values,"objectives_before":before,"objectives_after":after,"transaction_wall_seconds":transaction_start.elapsed().as_secs_f64(),"initial_replay_seconds":r.initial_replay_seconds,"backward_seconds":r.backward_seconds,"replay_graph_mode":r.replay_graph_mode,"replay_graph_fallback":r.replay_graph_fallback,"replay_graph_attempt_seconds":r.replay_graph_attempt_seconds,"replay_graph_peak_allocated_bytes":r.replay_graph_peak_allocated_bytes,"replay_graph_peak_reserved_bytes":r.replay_graph_peak_reserved_bytes,"replay_graph_budget_bytes":r.replay_graph_budget_bytes,"metric_seconds":r.metric_seconds,"baseline_seconds":r.baseline_seconds,"candidate_seconds":r.candidate_seconds,"candidate_replays":r.candidate_replays,"pruned_proposals":r.pruned_proposals,"pruned_origin_seeds":r.pruned_origin_seeds,"vjp_requested_width":r.vjp.requested_width,"vjp_batched_calls":r.vjp.batched_calls,"vjp_serial_calls":r.vjp.serial_calls,"vjp_fallback":r.vjp.fallback,"candidate_full_replays":r.candidate_full_replays,"candidate_screen_calls":r.candidate_screen_calls,"candidate_screen_rejects":r.candidate_screen_rejects,"candidate_screen_errors":r.candidate_screen_errors,"candidate_screen_seconds":r.candidate_screen_seconds})).map_err(|e|e.to_string())?;
                 }
                 Err(e) if e.contains("no matching real")||e.contains("no valid scalar real outcome groups")=>{writeln!(file,"{}",json!({"event":"actual_learning_skipped","reason":e})).map_err(|e|e.to_string())?;}
                 Err(e)=>return Err(e),
@@ -910,7 +1000,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
     // Real external session boundary: separate causal transcripts, not a
     // concatenation or mean H. Shared parameters retained exactly once.
     let closure_wall_start=std::time::Instant::now();let closure_start=rows.iter().map(|s|s.events().len()).collect::<Vec<_>>();
-    for s in rows.iter_mut(){let time=s.clocks.external;if s.look_pending().is_some()||s.wire_open()||s.pending_action().is_some(){let actual=s.close_event_frontier(time,"external context environment closed",true)?;if !actual.is_empty(){return Err("unexpected live response at closed environment".into())}}let now=s.clocks.external;for source in s.available(){s.retire_source(source.id,now)?;}}
+    for s in rows.iter_mut(){let time=s.clocks.external;if s.look_pending().is_some()||s.wire_open()||s.pending_action().is_some(){if host_staged{return Err("host-staged context left an unresolved device operation before final archival".into())}let actual=s.close_event_frontier(time,"external context environment closed",true)?;if !actual.is_empty(){return Err("unexpected live response at closed environment".into())}}let now=s.clocks.external;for source in s.available(){s.retire_source(source.id,now)?;}}
     Session::flush_deferred_events(&mut rows)?;
     let mut retired=if owned_verified_history{Some(Session::retire_closed_ack_history(&mut rows)?.into_iter())}else{None};
     for (i,s) in rows.iter_mut().enumerate(){
@@ -918,7 +1008,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         if let Some(receipts)=retired.as_mut(){let receipt=receipts.next().ok_or("closed ACK external receipt mismatch")?;
             writeln!(file,"{}",json!({"event":"actual_closed_ack_archive","context":names[i],"receipt":receipt})).map_err(|e|e.to_string())?;
         }
-        let state=s.export_quiescent_moving_history()?;
+        let state=s.export_quiescent_moving_history()?;let state=if host_staged{runtime_state_storage(state,tch::Device::Cpu)}else{state};
         if i==0{cp.runtime=Some(state)}else{cp.contexts.insert(names[i].clone(),state);}
         writeln!(file,"{}",json!({"event":"actual_environment_closed","context":names[i],"clocks":s.clocks,"optimizer_steps":cp.optimizer.steps})).map_err(|e|e.to_string())?;
     }
@@ -993,7 +1083,7 @@ fn real_window_info_with_transition(path:&Path,start:usize,end:usize,transition:
     // Recoverability scans the actual event identity and task extent only;
     // serde validates every line but discards unrelated numeric arrays rather
     // than allocating an entire dynamic JSON tree for every real event.
-    #[derive(Deserialize)] struct ClosureReceipt<'a>{#[serde(borrow)]event:&'a str,task:Option<usize>,accepted:Option<bool>,optimizer_steps:Option<u64>,#[serde(borrow)]optimizer_coordinate_system:Option<&'a str>,joint_score_before:Option<f64>,joint_score_after:Option<f64>,accepted_update_norm:Option<f64>,slopes:Option<Vec<f64>>,#[serde(default)] bounded_score_reference:bool,task_start:Option<usize>,task_end:Option<usize>,logical_width:Option<usize>,optimizer_steps_before:Option<u64>,optimizer_steps_after:Option<u64>,accepted_steps:Option<u64>,#[serde(borrow)]parent_manifest_sha256:Option<&'a str>,from_geometry:Option<u64>,to_geometry:Option<u64>,#[serde(borrow)]operator_semantics_id:Option<&'a str>,warm_start_retained_coordinates:Option<bool>,dynamics_equivalent:Option<bool>}
+    #[derive(Deserialize)] struct ClosureReceipt<'a>{#[serde(borrow)]event:&'a str,task:Option<usize>,accepted:Option<bool>,optimizer_steps:Option<u64>,#[serde(borrow)]optimizer_coordinate_system:Option<&'a str>,joint_score_before:Option<f64>,joint_score_after:Option<f64>,accepted_update_norm:Option<f64>,slopes:Option<Vec<f64>>,effective_rank_trust:Option<crate::checkpoint::AcceptedEffectiveRankTrust>,#[serde(default)] bounded_score_reference:bool,task_start:Option<usize>,task_end:Option<usize>,logical_width:Option<usize>,optimizer_steps_before:Option<u64>,optimizer_steps_after:Option<u64>,accepted_steps:Option<u64>,#[serde(borrow)]parent_manifest_sha256:Option<&'a str>,from_geometry:Option<u64>,to_geometry:Option<u64>,#[serde(borrow)]operator_semantics_id:Option<&'a str>,warm_start_retained_coordinates:Option<bool>,dynamics_equivalent:Option<bool>}
     let f=fs::File::open(path).map_err(|e|e.to_string())?;let mut attempts=std::collections::BTreeSet::new();let mut feedback=std::collections::BTreeSet::new();let mut closed=0usize;let mut trust=None;
     // Old immutable logs lack these markers; new logical windows must prove
     // exact adjacent coverage and at most one true joint optimizer transaction.
@@ -1030,7 +1120,7 @@ fn real_window_info_with_transition(path:&Path,start:usize,end:usize,transition:
                 if v.optimizer_steps!=step.checked_add(*accepted){return Ok((false,None))}
             }else if logical_seen{return Ok((false,None))}
             if v.accepted==Some(true)&&v.optimizer_coordinate_system==Some(crate::learn::NATIVE_COVECTOR_SYSTEM){
-                if let (Some(step),Some(before),Some(after),Some(delta_norm),Some(s))=(v.optimizer_steps,v.joint_score_before,v.joint_score_after,v.accepted_update_norm,v.slopes){
+                if let Some(t)=v.effective_rank_trust{if Some(t.step)!=v.optimizer_steps||Some(t.before)!=v.joint_score_before||Some(t.after)!=v.joint_score_after||Some(t.delta_norm)!=v.accepted_update_norm||!t.hard_actual_guards_verified||t.effective_work>=0.||t.combined_work>=0.{return Err("invalid effective-rank actual transaction receipt".into())}trust=None;}else if let (Some(step),Some(before),Some(after),Some(delta_norm),Some(s))=(v.optimizer_steps,v.joint_score_before,v.joint_score_after,v.accepted_update_norm,v.slopes){
                     if s.len()==1&&before.is_finite()&&after.is_finite()&&after<before&&delta_norm.is_finite()&&delta_norm>0.&&s[0].is_finite()&&s[0]<0.{trust=Some(crate::checkpoint::AcceptedCovectorTrust{step,before,after,slope:s[0],delta_norm,bounded_score_reference:v.bounded_score_reference});}
                 }
             }
@@ -1046,6 +1136,24 @@ fn verified_prior_trust(cp:&Checkpoint,log:&Path)->Result<Option<crate::checkpoi
     if c["manifest_sha256"].as_str()!=Some(cp.loaded_manifest_sha256.as_str())||c["payload_sha256"].as_str()!=Some(cp.manifest.payload_sha256.as_str())||c["optimizer_steps"].as_u64()!=Some(cp.optimizer.steps){return Err("actual trust hint must belong to this exact verified checkpoint".into())}
     let (closed,trust)=real_window_info(log,c["start"].as_u64().ok_or("trust start")? as usize,c["end"].as_u64().ok_or("trust end")? as usize)?;
     if !closed{return Err("trust hint belongs to an unclosed actual window".into())}Ok(trust.filter(|t|t.step==cp.optimizer.steps))
+}
+/// A failed real full window may be revisited in a different declared logical
+/// grouping. This validates original exposure, not a previous optimizer step.
+/// No old outcome/tensor is supplied to H or treated as a new learning receipt.
+fn verified_revisit_source(source:&Path,digest:&str,count:usize,parent_hash:&str,parent:&str)->Result<serde_json::Value,String>{
+    use std::io::BufRead;
+    let dir=source.canonicalize().map_err(|e|e.to_string())?;let cfg=stream_json(&dir.join("stream.json"))?;
+    if cfg["task_sha256"].as_str()!=Some(digest)||cfg["task_count"].as_u64()!=Some(count as u64)||cfg["initial_manifest_sha256"].as_str()!=Some(parent_hash)||cfg["initial_parent"].as_str()!=Some(parent){return Err("revisit provenance must match exact failed source task set and immutable parent".into())}
+    let attempt=dir.join("window-00000000").join("attempt-0001");let old=stream_json(&attempt.join("start.json"))?;
+    if old["start"].as_u64()!=Some(0)||old["end"].as_u64()!=Some(count as u64)||old["parent_hash"].as_str()!=Some(parent_hash)||attempt.join("commit.json").exists(){return Err("revisit source is not the stated uncommitted full actual window".into())}
+    let log=attempt.join("actual.jsonl");let mut reader=io::BufReader::with_capacity(1024*1024,fs::File::open(&log).map_err(|e|e.to_string())?);
+    let mut h=Sha256::new();let mut line=Vec::new();let mut attempts=std::collections::BTreeSet::new();let mut feedback=std::collections::BTreeSet::new();
+    loop{line.clear();if reader.read_until(b'\n',&mut line).map_err(|e|e.to_string())?==0{break}h.update(&line);let s=std::str::from_utf8(&line).map_err(|e|e.to_string())?;if !s.contains("\"actual_attempt_before_feedback\"")&&!s.contains("\"actual_feedback\""){continue}
+        let v:serde_json::Value=serde_json::from_str(s).map_err(|e|e.to_string())?;let id=v["task"].as_u64().ok_or("revisit source actual row without task index")? as usize;
+        match v["event"].as_str(){Some("actual_attempt_before_feedback")=>{if !attempts.insert(id){return Err("duplicate old exposure task".into())}},Some("actual_feedback")=>{if !feedback.insert(id){return Err("duplicate old feedback task".into())}},_=>{}}
+    }
+    let expected=(0..count).collect::<std::collections::BTreeSet<_>>();if attempts!=expected||feedback!=expected{return Err("revisit source has incomplete actual exposure/feedback".into())}
+    Ok(json!({"source_stream":dir.to_string_lossy(),"source_actual_sha256":format!("{:x}",h.finalize()),"source_task_sha256":digest,"source_parent_manifest_sha256":parent_hash,"prior_exposed_tasks":count,"prior_actual_feedback_tasks":count,"prior_optimizer_commit":false,"original_task_index_identity":true}))
 }
 /// Explicit recoverable independent-exercise stream. Each real save window
 /// is an external environment closure, with exactly the same existing runner
@@ -1064,7 +1172,7 @@ pub fn execute_learning_stream(root:&Path,initial_parent:&str,task_path:&Path,st
     let span=width.checked_mul(save_windows).ok_or("stream window overflow")?;
     fs::create_dir_all(records).map_err(|e|e.to_string())?;
     let initial_hash=hash_bytes(&fs::read(initial.join("manifest.json")).map_err(|e|e.to_string())?);
-    let config=json!({"schema":"undefined-real-learning-stream-1","task_sha256":digest,"task_count":tasks.len(),"initial_parent":initial_parent,"initial_manifest_sha256":initial_hash,"stem":stem,"batch_width":width,"checkpoint_batches":save_windows,"tasks_per_checkpoint":span});
+    let revisit_provenance=match std::env::var_os("UNDEFINED_REVISIT_SOURCE"){Some(p)=>Some(verified_revisit_source(Path::new(&p),&digest,tasks.len(),&initial_hash,initial_parent)?),None=>None};let mut config=json!({"schema":"undefined-real-learning-stream-1","task_sha256":digest,"task_count":tasks.len(),"initial_parent":initial_parent,"initial_manifest_sha256":initial_hash,"stem":stem,"batch_width":width,"checkpoint_batches":save_windows,"tasks_per_checkpoint":span});if let Some(p)=&revisit_provenance{config["revisit_provenance"]=p.clone();}
     let config_path=records.join("stream.json");if config_path.exists(){if stream_json(&config_path)?!=config{return Err("stream task/parent/window config changed; use a new stream directory".into())}}else{commit_stream_json(&config_path,&config)?;}
     let mut cursor=0usize;let mut parent=initial_parent.to_owned();let mut parent_hash=initial_hash;let mut cp:Option<Checkpoint>=None;let mut prior_actual_trust=None;
     while cursor<tasks.len(){
@@ -1102,22 +1210,22 @@ pub fn execute_learning_stream(root:&Path,initial_parent:&str,task_path:&Path,st
         }
         if let Some((generation,mh,trust,steps))=found{if let Some(t)=trust.filter(|t|t.step==steps){prior_actual_trust=Some(t);}else if prior_actual_trust.is_some_and(|t:crate::checkpoint::AcceptedCovectorTrust|t.step!=steps){prior_actual_trust=None;}parent=generation;parent_hash=mh;cursor=end;cp=None;continue}
         if records.join("stop.request").exists(){println!("stream paused at committed boundary {cursor}/{} parent={parent}",tasks.len());return Ok(parent)}
-        let mut current=match cp.take(){Some(v)=>v,None=>crate::checkpoint::load_checkpoint_closed_stream(&root.join(&parent),device).map_err(|e|e.to_string())?};
+        let mut current=match cp.take(){Some(v)=>v,None=>{let path=root.join(&parent);let host=storage_for_parent(&path,device,width)?;crate::checkpoint::load_checkpoint_closed_stream_host(&path,device,host).map_err(|e|e.to_string())?}};
         if current.loaded_manifest_sha256!=parent_hash||!matches!(current.optimizer.native_geometry_version,19|20){return Err("stream actual parent hash/geometry mismatch".into())}
         // Historical v3 parents predate serialized trust. A hint from their
         // already verified closed actual transaction is not a new moment or
         // weight. It may help select the first candidate, but is committed
         // only with a new accepted real step.
         let inherited_trust=current.optimizer.trust;let inherited_steps=current.optimizer.steps;
-        if inherited_trust.is_none()&&current.optimizer.coordinate_system==crate::learn::NATIVE_COVECTOR_SYSTEM{current.optimizer.trust=prior_actual_trust.filter(|t|t.step==current.optimizer.steps);if current.optimizer.trust.is_none()&&cursor==0{if let Some(log)=std::env::var_os("UNDEFINED_TRUST_RECEIPT"){current.optimizer.trust=verified_prior_trust(&current,&std::path::PathBuf::from(log))?;prior_actual_trust=current.optimizer.trust;}}}
+        if inherited_trust.is_none()&&current.optimizer.effective_rank_trust.is_none()&&current.optimizer.coordinate_system==crate::learn::NATIVE_COVECTOR_SYSTEM{current.optimizer.trust=prior_actual_trust.filter(|t|t.step==current.optimizer.steps);if current.optimizer.trust.is_none()&&cursor==0{if let Some(log)=std::env::var_os("UNDEFINED_TRUST_RECEIPT"){current.optimizer.trust=verified_prior_trust(&current,&std::path::PathBuf::from(log))?;prior_actual_trust=current.optimizer.trust;}}}
         let index=attempts.last().map_or(1,|(n,_)|n+1);let attempt=dir.join(format!("attempt-{index:04}"));fs::create_dir(&attempt).map_err(|e|e.to_string())?;
-        let generation=format!("{stem}-w{end:08}-a{index:04}");let revisit=attempts.iter().any(|(_,p)|p.join("actual.jsonl").exists());
+        let generation=format!("{stem}-w{end:08}-a{index:04}");let revisit=revisit_provenance.is_some()||attempts.iter().any(|(_,p)|p.join("actual.jsonl").exists());
         let target=learning_geometry(current.optimizer.native_geometry_version)?;let expected_transition=ExpectedOperatorTransition{parent:parent_hash.clone(),from:current.optimizer.native_geometry_version,to:target,semantics:operator_semantics(target).into(),steps:inherited_steps};
-        let begin=json!({"generation":generation,"parent":parent,"parent_hash":parent_hash,"start":cursor,"end":end,"revisit_due_to_recovery":revisit,"from_geometry":current.optimizer.native_geometry_version,"to_geometry":target,"operator_semantics_id":operator_semantics(target)});
+        let mut begin=json!({"generation":generation,"parent":parent,"parent_hash":parent_hash,"start":cursor,"end":end,"revisit_due_to_recovery":revisit,"from_geometry":current.optimizer.native_geometry_version,"to_geometry":target,"operator_semantics_id":operator_semantics(target)});if let Some(p)=&revisit_provenance{begin["revisit_provenance"]=p.clone();}
         commit_stream_json(&attempt.join("start.json"),&begin)?;
         current=execute_continuous_tasks_at(current,tasks[cursor..end].to_vec(),Path::new(env!("CARGO_MANIFEST_DIR")),&attempt.join("actual.jsonl"),32,cursor,revisit,target,true)?;
         let (closed,trust)=real_window_info_with_transition(&attempt.join("actual.jsonl"),cursor,end,Some(&expected_transition))?;if !closed{return Err("actual window log did not close before checkpoint".into())}
-        if current.optimizer.steps==inherited_steps{current.optimizer.trust=inherited_trust;}else if let Some(t)=trust.filter(|t|t.step==current.optimizer.steps){prior_actual_trust=Some(t);}
+        if current.optimizer.steps==inherited_steps{current.optimizer.trust=inherited_trust;}else if current.optimizer.effective_rank_trust.is_some(){prior_actual_trust=None;}else if let Some(t)=trust.filter(|t|t.step==current.optimizer.steps){prior_actual_trust=Some(t);}
         let save_start=std::time::Instant::now();let dest=root.join(&generation);let manifest=crate::checkpoint::save_checkpoint(&current,&dest).map_err(|e|e.to_string())?;verify_closed_ack_window(&attempt.join("actual.jsonl"),&current.manifest,&manifest)?;let checkpoint_seconds=save_start.elapsed().as_secs_f64();
         let mh=hash_bytes(&fs::read(dest.join("manifest.json")).map_err(|e|e.to_string())?);
         let commit=json!({"generation":generation,"manifest_sha256":mh,"start":cursor,"end":end,"optimizer_steps":manifest.optimizer.steps,"payload_sha256":manifest.payload_sha256});commit_stream_json(&attempt.join("commit.json"),&commit)?;
@@ -1126,7 +1234,7 @@ pub fn execute_learning_stream(root:&Path,initial_parent:&str,task_path:&Path,st
     }
     // If resuming an already completed stream, validate the last child's
     // actual payload before reporting completion rather than just a journal.
-    if cp.is_none(){let last=crate::checkpoint::load_checkpoint_closed_stream(&root.join(&parent),device).map_err(|e|e.to_string())?;if last.loaded_manifest_sha256!=parent_hash{return Err("completed stream child hash mismatch".into())}}
+    if cp.is_none(){let path=root.join(&parent);let host=storage_for_parent(&path,device,width)?;let last=crate::checkpoint::load_checkpoint_closed_stream_host(&path,device,host).map_err(|e|e.to_string())?;if last.loaded_manifest_sha256!=parent_hash{return Err("completed stream child hash mismatch".into())}}
     Ok(parent)
 }
 /// One disposable end-to-end GPU system smoke: genuine physical sources and
@@ -1527,7 +1635,7 @@ pub fn verify_system_runtime(checkpoint:&Path,record:&Path,device:tch::Device)->
     let actual_tasks=if let Some(file)=task_file{let t=load_tasks(&file)?;if t.len()!=128{return Err("expanded frozen system input must contain exactly 128 real tasks".into())}Some(t)}else{None};
     let count=actual_tasks.as_ref().map_or(16,Vec::len);let tile=if count==128{32}else{2};
     std::env::set_var("UNDEFINED_BATCH_SIZE",count.to_string());std::env::set_var("UNDEFINED_GPU_TILE",tile.to_string());std::env::set_var("UNDEFINED_LEARNING_MODE","joint");std::env::set_var("UNDEFINED_VERIFY_SYSTEM_GRAPH","1");
-    let mut cp=crate::checkpoint::load_checkpoint_closed_stream(checkpoint,device).map_err(|e|e.to_string())?;let parent_steps=cp.optimizer.steps;
+    let host=storage_for_parent(checkpoint,device,count)?;let mut cp=crate::checkpoint::load_checkpoint_closed_stream_host(checkpoint,device,host).map_err(|e|e.to_string())?;let parent_steps=cp.optimizer.steps;
     let source_geometry=cp.optimizer.native_geometry_version;if !matches!(source_geometry,19|20){return Err("system verification requires true closed V19/V20 parent".into())}
     if cp.optimizer.trust.is_none()&&cp.optimizer.coordinate_system==crate::learn::NATIVE_COVECTOR_SYSTEM{if let Some(log)=std::env::var_os("UNDEFINED_TRUST_RECEIPT"){cp.optimizer.trust=verified_prior_trust(&cp,&std::path::PathBuf::from(log))?;}}
     // Allocate sixteen actual trials but keep one additional inherited

@@ -33,10 +33,12 @@ impl Control {
 }
 pub struct ObservationUpdate {pub working:Tensor,pub persistent:Tensor,pub message:Tensor,pub write:bool,pub logp:Tensor,pub prediction:Tensor}
 pub struct Intent {pub state:Tensor,pub world:Tensor,pub goal:Tensor,pub participant:Tensor,pub duration:f64}
-pub struct Drive {pub wave:Tensor,pub length:usize,pub ended:bool,pub nbits:usize,pub logp:Tensor,pub pair_offset:usize,pub raw:Option<Tensor>,pub noise:Option<Tensor>,pub slots:usize,pub behavior_mean:Option<Tensor>,pub behavior_scale:Option<Tensor>,pub behavior_discrete:Option<Tensor>}
-impl Drive { pub fn snapshot(&self)->Self{Self{wave:self.wave.detach().copy(),length:self.length,ended:self.ended,nbits:self.nbits,logp:self.logp.detach().copy(),pair_offset:self.pair_offset,raw:self.raw.as_ref().map(|t|t.detach().copy()),noise:self.noise.as_ref().map(|t|t.detach().copy()),slots:self.slots,behavior_mean:self.behavior_mean.as_ref().map(|t|t.detach().copy()),behavior_scale:self.behavior_scale.as_ref().map(|t|t.detach().copy()),behavior_discrete:self.behavior_discrete.as_ref().map(|t|t.detach().copy())}} }
+pub struct RefinementReceipt{pub before:Tensor,pub after:Tensor,pub dt:f64,pub behavior_mean:Tensor,pub behavior_scale:Tensor,pub noise:Tensor,pub chosen:bool,pub behavior_choice:Tensor}
+impl RefinementReceipt{pub fn snapshot(&self)->Self{Self{before:self.before.detach().copy(),after:self.after.detach().copy(),dt:self.dt,behavior_mean:self.behavior_mean.detach().copy(),behavior_scale:self.behavior_scale.detach().copy(),noise:self.noise.detach().copy(),chosen:self.chosen,behavior_choice:self.behavior_choice.detach().copy()}}}
+pub struct Drive {pub wave:Tensor,pub length:usize,pub ended:bool,pub nbits:usize,pub logp:Tensor,pub pair_offset:usize,pub raw:Option<Tensor>,pub noise:Option<Tensor>,pub slots:usize,pub behavior_mean:Option<Tensor>,pub behavior_scale:Option<Tensor>,pub behavior_discrete:Option<Tensor>,pub refinement:Vec<RefinementReceipt>}
+impl Drive { pub fn snapshot(&self)->Self{Self{wave:self.wave.detach().copy(),length:self.length,ended:self.ended,nbits:self.nbits,logp:self.logp.detach().copy(),pair_offset:self.pair_offset,raw:self.raw.as_ref().map(|t|t.detach().copy()),noise:self.noise.as_ref().map(|t|t.detach().copy()),slots:self.slots,behavior_mean:self.behavior_mean.as_ref().map(|t|t.detach().copy()),behavior_scale:self.behavior_scale.as_ref().map(|t|t.detach().copy()),behavior_discrete:self.behavior_discrete.as_ref().map(|t|t.detach().copy()),refinement:self.refinement.iter().map(RefinementReceipt::snapshot).collect()}} }
 /// Actual raw physical Gaussian parameters and discrete boundary log mass.
-pub struct DriveDensity {pub total:Tensor,pub normal_mean:Option<Tensor>,pub scale:Option<Tensor>,pub discrete:Tensor}
+pub struct DriveDensity {pub total:Tensor,pub normal_mean:Option<Tensor>,pub scale:Option<Tensor>,pub discrete:Tensor,pub path:Vec<(Tensor,Tensor)>,pub path_choice:Vec<Tensor>}
 pub struct Forecast {pub natural:Tensor,pub acted:Tensor,pub natural_risk:Tensor,pub action_risk:Tensor,pub natural_risk_logit:Tensor,pub action_risk_logit:Tensor,pub natural_risk_features:Tensor,pub action_risk_features:Tensor,pub natural_external:Tensor,pub external_prediction:Tensor,intent_view:Tensor,natural_view:Tensor,acted_view:Tensor}
 /// Ephemeral contractions of one actual state and parameter snapshot.
 /// Caller may only reuse within that unchanged causal frontier.
@@ -473,10 +475,12 @@ impl Model {
         let external=if self.query_dimension()>48{Tensor::cat(&[external.shallow_clone(),zero(h,&[n,self.query_dimension()-48])],1)}else{external.shallow_clone()};
         let drive=h.narrow(1,480,self.query_dimension()/8).reshape([n,self.query_dimension()])+&external;
         let read=self.query_read(h,&drive);let q=&read.q;
-        let next=if let Some(set)=bundle{
+        let preactivation=if let Some(set)=bundle{
             let d=self.query_dimension();let ac=linear(&drive,&set.ac,None);let bd=linear(q,&set.bd,None);
-            (ac.narrow(1,0,d)+bd.narrow(1,0,d)+ac.narrow(1,d,d)*bd.narrow(1,d,d)+self.p("query_a")).tanh()
-        }else{(linear(&drive,self.p("query_A"),None)+linear(q,self.p("query_B"),None)+linear(&drive,self.p("query_C"),None)*linear(q,self.p("query_D"),None)+self.p("query_a")).tanh()};
+            ac.narrow(1,0,d)+bd.narrow(1,0,d)+ac.narrow(1,d,d)*bd.narrow(1,d,d)+self.p("query_a")
+        }else{linear(&drive,self.p("query_A"),None)+linear(q,self.p("query_B"),None)+linear(&drive,self.p("query_C"),None)*linear(q,self.p("query_D"),None)+self.p("query_a")};
+        crate::factor_credit::record_site(&preactivation,&drive,q);
+        let next=preactivation.tanh();
         let next=if self.operator_version>=14{
             // Finite-time endpoint for a native held target; an adaptive
             // sequence remains causal, not an exact nonlinear semigroup.
@@ -1434,10 +1438,10 @@ impl Model {
         let mut out=Vec::with_capacity(n);
         for i in 0..n{let k=meta[2*i] as usize;let ended=meta[2*i+1]!=0.;let len=physical_length(k);let wave=v.get(i as i64).narrow(0,0,len as i64);let chosen_loc=loc.get(i as i64).narrow(0,0,len as i64);
             let noise=if sample{Some(((&wave-&chosen_loc)/&scale).detach())}else{None};
-            let behavior_mean=sample.then(||chosen_loc.detach().copy());
+            let behavior_mean=Some(chosen_loc.detach().copy());
             let behavior_scale=sample.then(||scale.detach().copy());
             let behavior_discrete=factual_discrete.as_ref().map(|v|v.get(i as i64).detach());
-            out.push(Drive{wave:wave.tanh(),length:len,ended,nbits:k*8,logp:lp.get(i as i64)+amp.get(i as i64).narrow(0,0,len as i64).sum(h.kind()),pair_offset:offsets[i],raw:if sample{Some(wave)}else{None},noise,slots:slots[i],behavior_mean,behavior_scale,behavior_discrete});
+            out.push(Drive{wave:wave.tanh(),length:len,ended,nbits:k*8,logp:lp.get(i as i64)+amp.get(i as i64).narrow(0,0,len as i64).sum(h.kind()),pair_offset:offsets[i],raw:if sample{Some(wave)}else{None},noise,slots:slots[i],behavior_mean,behavior_scale,behavior_discrete,refinement:Vec::new()});
         }Ok(out)
     }
     pub fn drive(&self,intent:&Tensor,slots:usize,pair_offset:usize,sample:bool)->FieldResult<Drive>{
@@ -1455,14 +1459,120 @@ impl Model {
         for i in 0..nbytes{let (go,lp)=sampled_bernoulli(&c.get(i as i64),sample);logp=logp+lp;if !go{k=i+1;ended=true;break}}
         let n=physical_length(k);let scale=self.motor_scale();
         let chosen_loc=loc.narrow(0,0,n as i64);let (v,amp_lp)=sampled_normal(&chosen_loc,&scale,sample);let noise=if sample{Some(((&v-&chosen_loc)/&scale).detach())}else{None};
-        let behavior_mean=sample.then(||chosen_loc.detach().copy());
+        let behavior_mean=Some(chosen_loc.detach().copy());
         let behavior_scale=sample.then(||scale.detach().copy());
         let behavior_discrete=sample.then(||{
             let y=Tensor::from_slice(&(0..k).map(|j|i64::from(j+1<k||!ended)).collect::<Vec<_>>()).to_device(c.device()).to_kind(Kind::Bool);
             replay_bernoulli_elements(&c.narrow(0,0,k as i64),&y).sum(Kind::Double).detach()
         });
-        Ok(Drive{wave:v.tanh(),length:n,ended,nbits:k*8,logp:logp+amp_lp,pair_offset,raw:if sample{Some(v)}else{None},noise,slots,behavior_mean,behavior_scale,behavior_discrete})
+        Ok(Drive{wave:v.tanh(),length:n,ended,nbits:k*8,logp:logp+amp_lp,pair_offset,raw:if sample{Some(v)}else{None},noise,slots,behavior_mean,behavior_scale,behavior_discrete,refinement:Vec::new()})
     }
+
+
+    // A same-history, exchange-symmetric pair. Correlation is derived from
+    // the brain's actual intended duration, not an extra learned head.
+    // No candidate is external evidence until its actual execution.
+    fn predicted_total_risk(&self,f:&Forecast)->Tensor{
+        let pa=self.intervention_logit_for_forecast(f).to_kind(Kind::Double).sigmoid();
+        let ra=f.action_risk_logit.to_kind(Kind::Double).sigmoid().reshape([]);
+        let rn=f.natural_risk_logit.to_kind(Kind::Double).sigmoid().reshape([]);
+        &pa*ra+(1.-pa)*rn
+    }
+    fn intervention_logit_for_forecast(&self,f:&Forecast)->Tensor{
+        let scale=1.+(self.communicative_effect_view(&f.intent_view)+self.communicative_effect_view(&f.acted_view)-self.communicative_effect_view(&f.natural_view)).select(-1,0).squeeze().sigmoid();
+        (&f.natural_risk_logit-&f.action_risk_logit).squeeze()*scale
+    }
+    fn refinement_drive(d:&Drive,raw:&Tensor)->Drive{
+        Drive{wave:raw.tanh(),length:d.length,ended:d.ended,nbits:d.nbits,logp:zero(raw,&[]),pair_offset:d.pair_offset,
+            raw:None,noise:None,slots:d.slots,behavior_mean:None,behavior_scale:None,behavior_discrete:None,refinement:Vec::new()}
+    }
+    fn refinement_prob_batch(&self,before:&Tensor,intents:&[&Intent],drives:&[&Drive],x:&[Tensor],y:&[Tensor],elapsed:&[f64])->FieldResult<Vec<Tensor>>{
+        if drives.is_empty(){return Ok(Vec::new())}
+        if drives.len()!=intents.len()||drives.len()!=x.len()||x.len()!=y.len()||x.len()!=elapsed.len(){return Err("invalid native symmetric candidate batch".into())}
+        let xd=drives.iter().zip(x).map(|(d,r)|Self::refinement_drive(d,r)).collect::<Vec<_>>();
+        let yd=drives.iter().zip(y).map(|(d,r)|Self::refinement_drive(d,r)).collect::<Vec<_>>();
+        // Both hypothetical branches share exactly the same causal prefix.
+        // One batched forecast, same native field and parameter snapshot.
+        let both_before=Tensor::cat(&[before,before],0);
+        let mut ii=intents.to_vec();ii.extend_from_slice(intents);
+        let mut dd=xd.iter().collect::<Vec<_>>();dd.extend(yd.iter());
+        let mut ee=elapsed.to_vec();ee.extend_from_slice(elapsed);
+        let f=self.forecast_action_batch(&both_before,&ii,&dd,&ee)?;
+        let n=drives.len();
+        Ok((0..n).map(|i|(self.predicted_total_risk(&f[i])-self.predicted_total_risk(&f[n+i])).clamp_min(0.)).collect())
+    }
+    pub fn refine_drive_batch(&self,before:&Tensor,intents:&[&Intent],drives:&mut [Drive],elapsed:&[f64],sample:bool,eligible:&[bool])->FieldResult<()>{
+        if self.operator_version<20||!sample{return Ok(())}
+        if intents.len()!=drives.len()||elapsed.len()!=drives.len()||eligible.len()!=drives.len(){return Err("invalid real symmetric refinement rows".into())}
+        let ids=drives.iter().enumerate().filter_map(|(i,d)|(eligible[i]&&d.length>0&&intents[i].duration>0.&&intents[i].duration.is_finite()).then_some(i)).collect::<Vec<_>>();
+        if ids.is_empty(){return Ok(())}
+        let priors=before.index_select(0,&Tensor::from_slice(&ids.iter().map(|&i|i as i64).collect::<Vec<_>>()).to_device(before.device()));
+        let si=ids.iter().map(|&i|intents[i]).collect::<Vec<_>>();let times=ids.iter().map(|&i|elapsed[i]).collect::<Vec<_>>();
+        let sd=ids.iter().map(|&i|&drives[i]).collect::<Vec<_>>();
+        let mut x=Vec::new();let mut y=Vec::new();let mut locs=Vec::new();let mut scales=Vec::new();let mut noises=Vec::new();
+        for (&d,&i) in sd.iter().zip(&ids){
+            let mean=d.behavior_mean.as_ref().ok_or("missing true initial candidate location")?;
+            let sigma=d.behavior_scale.as_ref().ok_or("missing true initial candidate scale")?;
+            let raw=d.raw.as_ref().ok_or("missing true initial candidate sample")?;
+            let dt=intents[i].duration;let rho=(-dt).exp();let scale=sigma*(-(-2.*dt).exp_m1()).sqrt();
+            let loc=mean+rho*(raw-mean);let noise=Tensor::randn_like(&loc);
+            y.push(&loc+&scale*&noise);x.push(raw.shallow_clone());locs.push(loc);scales.push(scale);noises.push(noise);
+        }
+        let probs=self.refinement_prob_batch(&priors,&si,&sd,&x,&y,&times)?;
+        let choices=Tensor::stack(&probs,0).bernoulli().to_kind(Kind::Int64).to_device(tch::Device::Cpu);
+        let choices=Vec::<i64>::try_from(&choices).map_err(|e|e.to_string())?;
+        for(k,&i) in ids.iter().enumerate(){
+            let d=&mut drives[i];let chosen=choices[k]!=0;
+            let prob=if chosen{probs[k].shallow_clone()}else{1.-&probs[k]};
+            let lp=prob.log();
+            d.logp=&d.logp+(replay_normal_logp(&locs[k],&scales[k],&y[k])+&lp).to_kind(d.logp.kind());
+            let raw=if chosen{&y[k]}else{&x[k]};d.raw=Some(raw.detach());d.wave=raw.tanh();
+            d.refinement.push(RefinementReceipt{before:x[k].detach(),after:y[k].detach(),dt:intents[i].duration,behavior_mean:locs[k].detach(),behavior_scale:scales[k].detach(),noise:noises[k].detach(),chosen,behavior_choice:prob.detach()});
+        }
+        Ok(())
+    }
+    /// Joint X,Y and actual selection conditional law. The selected Z is
+    /// NOT an independent Gaussian. Return its probability separately so
+    /// zero candidate choice mass can saturate the finite contrast exactly.
+    pub fn refinement_path_density_batch(&self,before:&Tensor,intents:&[&Intent],drives:&[&Drive],elapsed:&[f64],densities:&mut [DriveDensity])->FieldResult<()>{
+        let ids=drives.iter().enumerate().filter_map(|(i,d)|(!d.refinement.is_empty()).then_some(i)).collect::<Vec<_>>();
+        if ids.is_empty(){return Ok(())}
+        if ids.iter().any(|&i|drives[i].refinement.len()!=1){return Err("unknown native refinement protocol".into())}
+        let prior=before.index_select(0,&Tensor::from_slice(&ids.iter().map(|&i|i as i64).collect::<Vec<_>>()).to_device(before.device()));
+        let si=ids.iter().map(|&i|intents[i]).collect::<Vec<_>>();let sd=ids.iter().map(|&i|drives[i]).collect::<Vec<_>>();
+        let x=sd.iter().map(|d|d.refinement[0].before.shallow_clone()).collect::<Vec<_>>();
+        let y=sd.iter().map(|d|d.refinement[0].after.shallow_clone()).collect::<Vec<_>>();
+        let times=ids.iter().map(|&i|elapsed[i]).collect::<Vec<_>>();
+        let probs=self.refinement_prob_batch(&prior,&si,&sd,&x,&y,&times)?;
+        for(k,&i) in ids.iter().enumerate(){
+            let s=&drives[i].refinement[0];let density=&mut densities[i];
+            let mean=density.normal_mean.as_ref().ok_or("missing current initial physical density")?;
+            let sigma=density.scale.as_ref().ok_or("missing current initial physical scale")?;
+            let rho=(-s.dt).exp();let loc=mean+rho*(&s.before-mean);let scale=sigma*(-(-2.*s.dt).exp_m1()).sqrt();
+            let prob=if s.chosen{probs[k].shallow_clone()}else{1.-&probs[k]};
+            // A currently impossible recorded choice has true probability
+            // zero. Its stabilized finite path ratio must use path_choice,
+            // not fabricate epsilon mass. The local base score is separate.
+            density.total=&density.total+replay_normal_logp(&loc,&scale,&s.after);
+            density.path.push((loc,scale));density.path_choice.push(prob);
+        }
+        Ok(())
+    }
+    /// Reparameterized actual chosen waveform from the original noise pair.
+    /// The recorded discrete selection is fixed; its gradient lives in the
+    /// actual path score, not a straight-through artificial decision.
+    pub fn refined_fixed_noise_from_signal(&self,_before:&Tensor,_intent_state:&Tensor,actual:&Drive,signal:&Tensor,_elapsed:f64)->FieldResult<Option<Tensor>>{
+        if actual.refinement.is_empty(){return self.fixed_noise_from_signal(signal,actual)}
+        if actual.refinement.len()!=1{return Err("unknown recorded native refinement protocol".into())}
+        let s=&actual.refinement[0];let noise=actual.noise.as_ref().ok_or("actual refined path lost initial noise")?;
+        let first=2*(actual.pair_offset%24);let z=signal.squeeze_dim(0);
+        let mean=z.narrow(1,48,48).flatten(0,-1).narrow(0,first as i64,actual.length as i64);
+        let sigma=self.motor_scale();
+        let rho=(-s.dt).exp();let pair_noise=rho*noise+(-(-2.*s.dt).exp_m1()).sqrt()*&s.noise;
+        let raw=if s.chosen{&mean+&sigma*pair_noise}else{&mean+&sigma*noise};
+        Ok(Some(raw.tanh().reshape([-1,2])))
+    }
+
     pub fn demonstrated_boundary_loss(&self,intent:&Tensor,slots:usize,pair_offset:usize,observed_byte_boundaries:&[(usize,bool)])->FieldResult<Tensor>{
         if observed_byte_boundaries.is_empty(){return Ok(zero(intent,&[]))}
         let z=self.motor_signal_at_pair(intent,slots,pair_offset)?;self.demonstrated_boundary_from_signal(&z,pair_offset,observed_byte_boundaries)
@@ -1519,7 +1629,8 @@ impl Model {
         if actual.length>cap||noise.numel()!=actual.length{return Err("invalid actual sampled motor coordinate extent".into())}
         let loc=z.narrow(1,48,48).flatten(0,-1).narrow(0,first as i64,actual.length as i64);
         let scale=self.motor_scale();
-        Ok(Some((loc+scale*noise).tanh().reshape([-1,2])))
+        let effective=if let Some(r)=actual.refinement.first(){if actual.refinement.len()!=1{return Err("unknown actual refinement protocol".into())}if r.chosen{(-r.dt).exp()*noise+(-(-2.*r.dt).exp_m1()).sqrt()*&r.noise}else{noise.shallow_clone()}}else{noise.shallow_clone()};
+        Ok(Some((loc+scale*effective).tanh().reshape([-1,2])))
     }
     /// Exact log probability of the independent raw normal actuator falling
     /// in an inward rectangle about genuinely acquired physical targets.
@@ -1810,10 +1921,11 @@ impl Model {
         self.drive_logp_from_signal(intent,actual,slots,&signal)
     }
     pub fn drive_logp_from_signal(&self,intent:&Tensor,actual:&Drive,slots:usize,signal:&Tensor)->FieldResult<Tensor>{
+        if !actual.refinement.is_empty(){return Err("refined actual proposal requires same-history joint path density".into())}
         Ok(self.drive_density_from_signal(intent,actual,slots,signal)?.total)
     }
     pub fn drive_density_from_signal(&self,intent:&Tensor,actual:&Drive,slots:usize,signal:&Tensor)->FieldResult<DriveDensity>{
-        let Some(raw)=actual.raw.as_ref() else{let discrete=intent.to_kind(Kind::Double).sum(Kind::Double)*0.;return Ok(DriveDensity{total:discrete.shallow_clone(),normal_mean:None,scale:None,discrete})};
+        let Some(raw)=actual.refinement.first().map(|r|&r.before).or(actual.raw.as_ref()) else{let discrete=intent.to_kind(Kind::Double).sum(Kind::Double)*0.;return Ok(DriveDensity{total:discrete.shallow_clone(),normal_mean:None,scale:None,discrete,path:Vec::new(),path_choice:Vec::new()})};
         if slots!=actual.slots||signal.size()!=[1,slots as i64,96]{return Err("invalid equivalent actual physical capacity".into())};
         let z=signal.squeeze_dim(0);
         let first=2*(actual.pair_offset%24);let cap=slots*48-first;
@@ -1828,11 +1940,12 @@ impl Model {
         let mut discrete=intent.to_kind(Kind::Double).sum(Kind::Double)*0.;
         for i in 1..=k{discrete=discrete+replay_bernoulli_logp(&cont.get((len(i)-1) as i64),i<k||!actual.ended);}
         let total=replay_normal_logp(&mean,&scale,raw)+&discrete;
-        Ok(DriveDensity{total,normal_mean:Some(mean),scale:Some(scale),discrete})
+        Ok(DriveDensity{total,normal_mean:Some(mean),scale:Some(scale),discrete,path:Vec::new(),path_choice:Vec::new()})
     }
     /// Genuine sampled drive log likelihood over its actual raw waveform and
     /// continue/stop trace; gather only the known used coordinates.
     pub fn drive_logp_from_signals_batch(&self,intents:&Tensor,actual:&[&Drive],signals:&[&Tensor])->FieldResult<Vec<Tensor>>{
+        if actual.iter().any(|d|!d.refinement.is_empty()){return Err("refined actual proposals require same-history joint path density".into())}
         Ok(self.drive_density_from_signals_batch(intents,actual,signals)?.into_iter().map(|d|d.total).collect())
     }
     pub fn drive_density_from_signals_batch(&self,intents:&Tensor,actual:&[&Drive],signals:&[&Tensor])->FieldResult<Vec<DriveDensity>>{
@@ -1844,7 +1957,7 @@ impl Model {
         let mut b_ix=Vec::new();let mut b_y=Vec::new();let mut b_rows=Vec::new();let mut base=0i64;
         for i in 0..n{let d=actual[i];let s=signals[i];
             if s.device()!=dev||s.kind()!=kind||s.size()!=[1,d.slots as i64,96]{return Err("invalid actual drive signal extent".into())}
-            flat.push(s.reshape([-1]));if let Some(v)=d.raw.as_ref(){
+            flat.push(s.reshape([-1]));if let Some(v)=d.refinement.first().map(|r|&r.before).or(d.raw.as_ref()){
                 let first=2*(d.pair_offset%24);let cap=d.slots*48-first;let k=d.nbits/8;
                 if len(k)!=d.length||d.length>cap||v.numel()!=d.length{return Err("physical version changes actual decision extent".into())}
                 for j in 0..d.length{let q=(first+j) as i64;wire_ix.push(base+(q/48)*96+48+q%48);wire_rows.push(i as i64);}
@@ -1868,7 +1981,7 @@ impl Model {
                 let mean=mu.as_ref().ok_or("sampled drive has no actual physical coordinates")?.narrow(0,offset,len);offset+=len;
                 (Some(mean),scale.as_ref().map(Tensor::shallow_clone))
             }else{(None,None)};
-            out.push(DriveDensity{total:normal.get(i as i64)+&ds,normal_mean,scale,discrete:ds});
+            out.push(DriveDensity{total:normal.get(i as i64)+&ds,normal_mean,scale,discrete:ds,path:Vec::new(),path_choice:Vec::new()});
         }
         Ok(out)
     }
@@ -2425,7 +2538,7 @@ mod tests{
         let b=m.observation_control_with_evidence(&state,40,0.5,1.,0.,0.,Some(&e1),false).unwrap();
         let relative=a.mode_logits.get(0)-a.mode_logits.get(2)-b.mode_logits.get(0)+b.mode_logits.get(2);
         let g=Tensor::run_backward(&[relative],&[&state],false,false).remove(0);let n=g.norm().double_value(&[]);assert!(n>0.);
-        let i=m.intent(&h).unwrap();let d=Drive{wave:Tensor::zeros([4],(Kind::Float,Device::Cpu)),length:4,ended:true,nbits:8,logp:Tensor::zeros([],(Kind::Float,Device::Cpu)),pair_offset:0,raw:None,noise:None,slots:1,behavior_mean:None,behavior_scale:None,behavior_discrete:None};
+        let i=m.intent(&h).unwrap();let d=Drive{wave:Tensor::zeros([4],(Kind::Float,Device::Cpu)),length:4,ended:true,nbits:8,logp:Tensor::zeros([],(Kind::Float,Device::Cpu)),pair_offset:0,raw:None,noise:None,slots:1,behavior_mean:None,behavior_scale:None,behavior_discrete:None,refinement:Vec::new()};
         let f=m.forecast_action(&h,&i,&d,0.1).unwrap();
         assert_eq!(maxdiff(&f.natural,&f.acted),0.);assert_eq!(maxdiff(&f.natural_external,&f.external_prediction),0.);
         assert_eq!(maxdiff(&f.natural_risk,&f.action_risk),0.);

@@ -2,7 +2,7 @@
 //! Historical covariance coordinates are preserved; no token target, future
 //! target before its event, or fabricated inactive branch enters this path.
 use std::collections::{BTreeMap, BTreeSet};
-use crate::checkpoint::{AcceptedCovectorTrust, FiniteDirectionHint, Moment, OptimizerState};
+use crate::checkpoint::{AcceptedCovectorTrust, AcceptedEffectiveRankTrust, FiniteDirectionHint, Moment, OptimizerState};
 use tch::{no_grad, Kind, Tensor};
 
 type R<T> = Result<T, String>;
@@ -322,7 +322,7 @@ pub fn migrate_native_v16(params:&mut BTreeMap<String,Tensor>,optimizer:&mut Opt
  if V16_READ_EXPANSION.iter().any(|(n,_,_,_)|!finite(&params[*n])){return Err("nonfinite inherited read map".into())}
  if prior==16{return migrate_warm_geometry(params,optimizer,16)}
  let mut staged:BTreeMap<String,Tensor>=params.iter().map(|(n,p)|(n.clone(),p.shallow_clone())).collect();
- let mut staged_opt=OptimizerState{trust:optimizer.trust,line_trust:optimizer.line_trust,moment_risk_revision:optimizer.moment_risk_revision,steps:optimizer.steps,lr:optimizer.lr,beta1:optimizer.beta1,beta2:optimizer.beta2,coordinate_system:optimizer.coordinate_system.clone(),native_geometry_version:prior,moments:optimizer.moments.iter().map(|(n,m)|(n.clone(),Moment{m:m.m.shallow_clone(),v:m.v.shallow_clone(),covariance:m.covariance.iter().map(Tensor::shallow_clone).collect(),t:m.t})).collect()};
+ let mut staged_opt=OptimizerState{trust:optimizer.trust,effective_rank_trust:optimizer.effective_rank_trust,line_trust:optimizer.line_trust,moment_risk_revision:optimizer.moment_risk_revision,steps:optimizer.steps,lr:optimizer.lr,beta1:optimizer.beta1,beta2:optimizer.beta2,coordinate_system:optimizer.coordinate_system.clone(),native_geometry_version:prior,moments:optimizer.moments.iter().map(|(n,m)|(n.clone(),Moment{m:m.m.shallow_clone(),v:m.v.shallow_clone(),covariance:m.covariance.iter().map(Tensor::shallow_clone).collect(),t:m.t})).collect()};
  let _=migrate_warm_geometry(&staged,&mut staged_opt,14)?;
  for(n,axis,_,new) in V16_READ_EXPANSION {
    let width=new[axis];let p=&staged[n];
@@ -352,7 +352,7 @@ pub fn migrate_native_v17(params:&mut BTreeMap<String,Tensor>,optimizer:&mut Opt
  if !finite(&params["tensor_eye_input"]){return Err("nonfinite actual eye input inheritance".into())}
  if prior==17{return migrate_warm_geometry(params,optimizer,17)}
  let mut staged:BTreeMap<String,Tensor>=params.iter().map(|(n,p)|(n.clone(),p.shallow_clone())).collect();
- let mut staged_opt=OptimizerState{trust:optimizer.trust,line_trust:optimizer.line_trust,moment_risk_revision:optimizer.moment_risk_revision,steps:optimizer.steps,lr:optimizer.lr,beta1:optimizer.beta1,beta2:optimizer.beta2,coordinate_system:optimizer.coordinate_system.clone(),native_geometry_version:prior,moments:optimizer.moments.iter().map(|(n,m)|(n.clone(),Moment{m:m.m.shallow_clone(),v:m.v.shallow_clone(),covariance:m.covariance.iter().map(Tensor::shallow_clone).collect(),t:m.t})).collect()};
+ let mut staged_opt=OptimizerState{trust:optimizer.trust,effective_rank_trust:optimizer.effective_rank_trust,line_trust:optimizer.line_trust,moment_risk_revision:optimizer.moment_risk_revision,steps:optimizer.steps,lr:optimizer.lr,beta1:optimizer.beta1,beta2:optimizer.beta2,coordinate_system:optimizer.coordinate_system.clone(),native_geometry_version:prior,moments:optimizer.moments.iter().map(|(n,m)|(n.clone(),Moment{m:m.m.shallow_clone(),v:m.v.shallow_clone(),covariance:m.covariance.iter().map(Tensor::shallow_clone).collect(),t:m.t})).collect()};
  let _=migrate_warm_geometry(&staged,&mut staged_opt,16)?;
  let x=&staged["tensor_eye_input"];let grown=append_zero_axis(x,1,144).set_requires_grad(true);staged.insert("tensor_eye_input".into(),grown);
  if staged_opt.coordinate_system==NATIVE_COORDINATE_SYSTEM{if let Some(m)=staged_opt.moments.get_mut("tensor_eye_input"){m.m=append_zero_axis(&m.m,1,144);}}
@@ -405,7 +405,7 @@ pub fn migrate_native_v19(params:&mut BTreeMap<String,Tensor>,optimizer:&mut Opt
     if !matches!(prior,18|19){return Err("v19 requires actual closed v18 parent or v19 continuation".into())}
     if prior==19{return migrate_warm_geometry(params,optimizer,19)}
     let mut staged:BTreeMap<String,Tensor>=params.iter().map(|(n,p)|(n.clone(),p.shallow_clone())).collect();
-    let mut staged_opt=OptimizerState{trust:optimizer.trust,line_trust:optimizer.line_trust,moment_risk_revision:optimizer.moment_risk_revision,
+    let mut staged_opt=OptimizerState{trust:optimizer.trust,effective_rank_trust:optimizer.effective_rank_trust,line_trust:optimizer.line_trust,moment_risk_revision:optimizer.moment_risk_revision,
         steps:optimizer.steps,lr:optimizer.lr,beta1:optimizer.beta1,beta2:optimizer.beta2,coordinate_system:optimizer.coordinate_system.clone(),
         native_geometry_version:prior,moments:optimizer.moments.iter().map(|(n,m)|(n.clone(),Moment{
             m:m.m.shallow_clone(),v:m.v.shallow_clone(),covariance:m.covariance.iter().map(Tensor::shallow_clone).collect(),t:m.t})).collect()};
@@ -1000,7 +1000,33 @@ impl MotorMetricCorrection{
 /// actual weighted Bernoulli curvature B=diag(sqrt(a*p*(1-p)))X. The
 /// native raw moment map is applied only in its existing risk coordinates,
 /// no full-model Jacobian or new objective.
-struct RiskMetricCorrection{wi:usize,bi:usize,b:Tensor,q:Tensor,system:Tensor,chol:Tensor}
+struct RiskMetricCorrection{wi:usize,bi:usize,solve:RiskMetricSolve,system:Tensor,chol:Tensor}
+enum RiskMetricSolve{Dual{b:Tensor,q:Tensor},Primal{root:RiskMomentRoot}}
+/// Symmetric R with P=R², exactly the same scalar/axis factors as the
+/// original native metric_root_moment, promoted to f64 for the primal solve.
+struct RiskRootDomain{scale:Tensor,axes:Vec<Tensor>,inverse_axes:Vec<Tensor>}
+struct RiskMomentRoot{old:RiskRootDomain,h:RiskRootDomain,bias:RiskRootDomain}
+impl RiskRootDomain{
+ fn new(name:&str,axes:usize,moments:&BTreeMap<String,Moment>,opt:&OptimizerState,template:&Tensor)->R<Self>{
+  let Some(m)=moments.get(name)else{return Ok(Self{scale:Tensor::ones([],(Kind::Double,template.device())),axes:vec![],inverse_axes:vec![]})};
+  if m.t==0||m.covariance.len()!=axes||m.v.numel()!=1{return Err(format!("invalid native risk root {name}"))}
+  // Compute factors in the original chart dtype and then promote, so
+  // the feature-space formula does not change its existing moment law.
+  let v=&m.v/(1.-opt.beta2.powf(m.t as f64));let scale=(v.clamp_min(0.).sqrt()+1e-8).pow_tensor_scalar(-0.5).to_kind(Kind::Double);
+  let mut factors=vec![];let mut inverse_axes=vec![];
+  for c in &m.covariance{let scale=c.diagonal(0,-2,-1).mean(c.kind()).clamp_min(1e-20);let reg=c/scale+Tensor::eye(c.size()[0],(c.kind(),c.device()))*0.1;let(e,q)=reg.linalg_eigh("L");let root=(&q*e.clamp_min(0.1).pow_tensor_scalar(-0.25/(axes as f64))).matmul(&q.transpose(0,1)).to_kind(Kind::Double);
+   // Numerical symmetry is explicit; each original 2x2 root is SPD.
+   let root=(&root+root.transpose(0,1))*0.5;let inv=root.f_inverse().map_err(|e|e.to_string())?;if !finite(&root)||!finite(&inv){return Err("invalid native risk axis factor".into())}factors.push(root);inverse_axes.push(inv);
+  }
+  if !finite(&scale)||scale.le(0.).any().int64_value(&[])!=0{return Err("invalid native risk root scale".into())}
+  Ok(Self{scale,axes:factors,inverse_axes})
+ }
+ fn apply(&self,x:&Tensor,inverse:bool)->Tensor{let mut out=if inverse{x/&self.scale}else{x*&self.scale};let factors=if inverse{&self.inverse_axes}else{&self.axes};for(k,axis)in (x.dim()-factors.len()..x.dim()).enumerate(){out=out.movedim_int(axis as i64,-1).matmul(&factors[k]).movedim_int(-1,axis as i64);}out}
+}
+impl RiskMomentRoot{
+ fn new(chart:&EffectiveChart,moments:&BTreeMap<String,Moment>,opt:&OptimizerState)->R<Self>{let t=&chart.base["brain_risk"];Ok(Self{old:RiskRootDomain::new("brain_risk",3,moments,opt,t)?,h:RiskRootDomain::new("brain_risk#native_h",3,moments,opt,t)?,bias:RiskRootDomain::new("brain_risk_bias",0,moments,opt,t)?})}
+ fn apply(&self,x:&Tensor,inverse:bool)->Tensor{let n=x.size()[0];let w=x.narrow(1,0,4192).reshape([n,1,524,2,2,2]);let b=x.narrow(1,4192,1);Tensor::cat(&[Tensor::cat(&[self.old.apply(&w.narrow(2,0,360),inverse),self.h.apply(&w.narrow(2,360,164),inverse)],2).reshape([n,4192]),self.bias.apply(&b,inverse)],1)}
+}
 fn risk_indices(chart:&EffectiveChart)->R<(usize,usize)>{
  let wi=chart.names.iter().position(|n|n=="brain_risk").ok_or("missing native risk tensor chart")?;let bi=chart.names.iter().position(|n|n=="brain_risk_bias").ok_or("missing native risk bias chart")?;
  if chart.base["brain_risk"].size()!=[1,524,2,2,2]||chart.sizes[bi]!=1{return Err("invalid native conditional risk coordinate shape".into())}
@@ -1017,10 +1043,13 @@ impl RiskMetricCorrection{
  fn block(&self,mapped:&[Tensor])->Tensor{let n=if mapped[self.wi].dim()==2{mapped[self.wi].size()[0]}else{1};Tensor::cat(&[mapped[self.wi].reshape([n,4192]),mapped[self.bi].reshape([n,1])],1)}
  fn apply(&self,mapped:&mut[Tensor])->R<f64>{
   let batch=mapped[self.wi].dim()==2;let n=if batch{mapped[self.wi].size()[0]}else{1};let raw=self.block(mapped);let z=raw.to_kind(Kind::Double);
-  let rhs=self.b.matmul(&z.transpose(0,1));let c=rhs.f_cholesky_solve(&self.chol,false).map_err(|e|e.to_string())?;
-  let residual=norm(&(&self.system.matmul(&c)-&rhs))/norm(&rhs).max(1e-20);
-  if !finite(&c)||!residual.is_finite()||residual>1e-6{return Err("conditional risk positive dual solve residual exceeded".into())}
-  let v=(&z-c.transpose(0,1).matmul(&self.q)).to_kind(raw.kind());if !finite(&v){return Err("nonfinite conditional risk metric direction".into())}
+  let (rhs,v,sol)=match &self.solve{
+   RiskMetricSolve::Dual{b,q}=>{let rhs=b.matmul(&z.transpose(0,1));let c=rhs.f_cholesky_solve(&self.chol,false).map_err(|e|e.to_string())?;let v=&z-c.transpose(0,1).matmul(q);(rhs,v,c)},
+   RiskMetricSolve::Primal{root}=>{let rhs=root.apply(&z,true).transpose(0,1).contiguous();let c=rhs.f_cholesky_solve(&self.chol,false).map_err(|e|e.to_string())?;let v=root.apply(&c.transpose(0,1).contiguous(),false);(rhs,v,c)},
+  };
+  let residual=norm(&(&self.system.matmul(&sol)-&rhs))/norm(&rhs).max(1e-20);
+  if !finite(&sol)||!residual.is_finite()||residual>1e-6{return Err("conditional risk positive solve residual exceeded".into())}
+  let v=v.to_kind(raw.kind());if !finite(&v){return Err("nonfinite conditional risk metric direction".into())}
   mapped[self.wi]=if batch{v.narrow(1,0,4192).reshape([n,-1])}else{v.narrow(1,0,4192).reshape([-1])};
   mapped[self.bi]=if batch{v.narrow(1,4192,1)}else{v.narrow(1,4192,1).reshape([-1])};
   Ok(residual)
@@ -1043,7 +1072,7 @@ fn risk_holdout_once(chart:&EffectiveChart,opt:&OptimizerState,e:&RiskConditionE
  let sample_mem=|r:&mut RiskHoldoutReport|{if let Some(m)=crate::device::cuda_allocator_memory(dev,0){r.allocator_sampled_peak_lower_bound=Some(r.allocator_sampled_peak_lower_bound.unwrap_or(0).max(m.allocated));}};
  let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||tch::no_grad(||->R<()>{
   risk_indices(chart)?;
-  if n>3072||e.features.size()!=[n,4193]||e.context_ids.len()!=n as usize||e.episode_weights.len()!=n as usize||e.fixed_opportunities==0||e.paired!=e.pair_first.len()||[&e.logits,&e.targets].iter().any(|v|v.numel()!=n as usize||v.device()!=dev||!finite(v))||!finite(&e.features){return Err("invalid actual context holdout extent".into())}
+  if dev!=chart.base["brain_risk"].device()||n>3072||e.features.size()!=[n,4193]||e.context_ids.len()!=n as usize||e.episode_weights.len()!=n as usize||e.fixed_opportunities==0||e.paired!=e.pair_first.len()||[&e.logits,&e.targets].iter().any(|v|v.numel()!=n as usize||v.device()!=dev||!finite(v))||!finite(&e.features){return Err("invalid actual context holdout extent".into())}
   let mut groups:BTreeMap<usize,Vec<i64>>=BTreeMap::new();
   for(i,c)in e.context_ids.iter().enumerate(){groups.entry(*c).or_default().push(i as i64);}
   report.contexts=groups.len();report.max_rows_per_context=groups.values().map(Vec::len).max().unwrap_or(0);
@@ -1124,41 +1153,51 @@ fn risk_holdout_once(chart:&EffectiveChart,opt:&OptimizerState,e:&RiskConditionE
  match result{Ok(Ok(()))=>{},Ok(Err(e))=>{report.reason=format!("independent holdout diagnostic unavailable: {e}");},Err(_)=>{report.reason="independent holdout backend panic; actual learning proceeds unchanged".into();}}
  Some(report)
 }
+const RISK_FEATURE_DIM:i64=4193;
+const RISK_STREAM_ROWS:i64=256;
 fn risk_conditional_stats(e:&RiskConditionEvidence,d:&Tensor)->(f64,f64,f64){
- let x=e.features.to_kind(Kind::Double);let y=e.targets.to_kind(Kind::Double).reshape([-1]);let a=e.factors.to_kind(Kind::Double).reshape([-1]);let r=e.logits.to_kind(Kind::Double).reshape([-1]);let p=r.sigmoid();
- let dr=x.matmul(&d.reshape([-1,1])).reshape([-1]);let slope=(&a*(&p-&y)*&dr).sum(Kind::Double).double_value(&[]);
- let curv=(&a*&p*(Tensor::ones_like(&p)-&p)*dr.square()).sum(Kind::Double).double_value(&[]);
- let z=&r+dr;let score=(&a*((-&z).softplus()*&y+z.softplus()*(Tensor::ones_like(&y)-&y))).sum(Kind::Double).double_value(&[]);
- (slope,curv,score)
+ let n=e.features.size()[0];let dev=d.device();let(mut slope,mut curv,mut score)=(0.,0.,0.);
+ for start in (0..n).step_by(RISK_STREAM_ROWS as usize){let k=(n-start).min(RISK_STREAM_ROWS);let x=e.features.narrow(0,start,k).to_device(dev).to_kind(Kind::Double);let y=e.targets.reshape([-1]).narrow(0,start,k).to_device(dev).to_kind(Kind::Double);let a=e.factors.reshape([-1]).narrow(0,start,k).to_device(dev).to_kind(Kind::Double);let r=e.logits.reshape([-1]).narrow(0,start,k).to_device(dev).to_kind(Kind::Double);let p=r.sigmoid();
+  let dr=x.matmul(&d.reshape([-1,1])).reshape([-1]);slope+=(&a*(&p-&y)*&dr).sum(Kind::Double).double_value(&[]);
+  curv+=(&a*&p*(Tensor::ones_like(&p)-&p)*dr.square()).sum(Kind::Double).double_value(&[]);let z=&r+dr;score+=(&a*((-&z).softplus()*&y+z.softplus()*(Tensor::ones_like(&y)-&y))).sum(Kind::Double).double_value(&[]);
+ }(slope,curv,score)
 }
 fn native_risk_curvature(chart:&EffectiveChart,g:&Tensor,mapped:&mut[Tensor],moments:&BTreeMap<String,Moment>,opt:&OptimizerState,e:&RiskConditionEvidence,out:&mut Option<RiskMetricCorrection>)->R<RiskConditionalReport>{
  let(wi,bi)=risk_indices(chart)?;let mut report=RiskConditionalReport::unavailable("conditional risk not applied".into(),e);let n=e.features.size().first().copied().unwrap_or(0);
- if n<=0||e.features.size()!=[n,4193]||[&e.logits,&e.targets,&e.factors].iter().any(|v|v.numel()!=n as usize||v.device()!=e.features.device()||!finite(v))||e.features.device()!=g.device()||!finite(&e.features)||!e.common_sq.is_finite()||e.common_sq<0.||!e.diff_sq.is_finite()||e.diff_sq<0.||e.paired*2>n as usize{return Err("invalid actual risk conditional support".into())}
- let x=e.features.to_kind(Kind::Double);let y=e.targets.to_kind(Kind::Double).reshape([-1]);let a=e.factors.to_kind(Kind::Double).reshape([-1]);let r=e.logits.to_kind(Kind::Double).reshape([-1]);
- if y.min().double_value(&[])<0.||y.max().double_value(&[])>1.||a.min().double_value(&[])<0.||(&x.select(1,4192)-1.).abs().max().double_value(&[])>1e-8{return Err("invalid actual risk target/factor or bias coordinate".into())}
- report.factor_sum=a.sum(Kind::Double).double_value(&[]);if report.factor_sum<=0.{return Err("empty risk curvature support".into())}
+ if n<=0||e.features.size()!=[n,RISK_FEATURE_DIM]||[&e.logits,&e.targets,&e.factors].iter().any(|v|v.numel()!=n as usize||v.device()!=e.features.device()||!finite(v))||!finite(&e.features)||!e.common_sq.is_finite()||e.common_sq<0.||!e.diff_sq.is_finite()||e.diff_sq<0.||e.paired*2>n as usize{return Err("invalid actual risk conditional support".into())}
+ let dev=g.device();let w=Tensor::cat(&[chart.base["brain_risk"].reshape([-1]),chart.base["brain_risk_bias"].reshape([-1])],0).to_kind(Kind::Double);
  report.diff_common_ratio=(e.common_sq>0.).then_some(e.diff_sq/e.common_sq).filter(|v|v.is_finite());
- let w=Tensor::cat(&[chart.base["brain_risk"].reshape([-1]),chart.base["brain_risk_bias"].reshape([-1])],0).to_kind(Kind::Double);
- report.logit_reconstruction_error=(x.matmul(&w.unsqueeze(1)).reshape([-1])-&r).abs().max().double_value(&[]);
- if !report.logit_reconstruction_error.is_finite()||report.logit_reconstruction_error>1e-3*(1.+r.abs().max().double_value(&[])){return Err("actual risk conditional logits do not match native readout".into())}
- let p=r.sigmoid();let gr=x.transpose(0,1).matmul(&(&a*(&p-&y)).unsqueeze(1)).reshape([-1]);report.gradient_norm=norm(&gr);
- report.fixed_h_before=(&a*((-&r).softplus()*&y+r.softplus()*(Tensor::ones_like(&y)-&y))).sum(Kind::Double).double_value(&[]);
- let h=&a*&p*(Tensor::ones_like(&p)-&p);report.positive_curvature_rows=h.gt(0.).sum(Kind::Int64).int64_value(&[]) as usize;report.curvature_rank_upper_bound=report.positive_curvature_rows.min(4193);if report.positive_curvature_rows==0{return Err("zero actual risk curvature rank".into())}let b=&x*h.clamp_min(0.).sqrt().unsqueeze(1);
- let q=risk_metric_map(&b,chart,moments,opt)?;let gram=b.matmul(&q.transpose(0,1));let sym=(&gram+gram.transpose(0,1))*0.5;
+ // Exact dimension-limited choice: the primal system never exceeds D²,
+ // while the existing dual is retained for fewer true rows. No row dropped.
+ let primal=n>RISK_FEATURE_DIM;let root=if primal{Some(RiskMomentRoot::new(chart,moments,opt)?)}else{None};
+ let mut gram=if primal{Some(Tensor::zeros([RISK_FEATURE_DIM,RISK_FEATURE_DIM],(Kind::Double,dev)))}else{None};let mut dual_rows=vec![];
+ let mut gr=Tensor::zeros([RISK_FEATURE_DIM],(Kind::Double,dev));let mut max_logit:f64=0.;
+ for start in (0..n).step_by(RISK_STREAM_ROWS as usize){let k=(n-start).min(RISK_STREAM_ROWS);let x=e.features.narrow(0,start,k).to_device(dev).to_kind(Kind::Double);let y=e.targets.reshape([-1]).narrow(0,start,k).to_device(dev).to_kind(Kind::Double);let a=e.factors.reshape([-1]).narrow(0,start,k).to_device(dev).to_kind(Kind::Double);let r=e.logits.reshape([-1]).narrow(0,start,k).to_device(dev).to_kind(Kind::Double);
+  if y.min().double_value(&[])<0.||y.max().double_value(&[])>1.||a.min().double_value(&[])<0.||(&x.select(1,4192)-1.).abs().max().double_value(&[])>1e-8{return Err("invalid actual risk target/factor or bias coordinate".into())}
+  report.factor_sum+=a.sum(Kind::Double).double_value(&[]);max_logit=max_logit.max(r.abs().max().double_value(&[]));
+  report.logit_reconstruction_error=report.logit_reconstruction_error.max((x.matmul(&w.unsqueeze(1)).reshape([-1])-&r).abs().max().double_value(&[]));
+  let p=r.sigmoid();gr+=x.transpose(0,1).matmul(&(&a*(&p-&y)).unsqueeze(1)).reshape([-1]);report.fixed_h_before+=(&a*((-&r).softplus()*&y+r.softplus()*(Tensor::ones_like(&y)-&y))).sum(Kind::Double).double_value(&[]);
+  let h=&a*&p*(Tensor::ones_like(&p)-&p);report.positive_curvature_rows+=h.gt(0.).sum(Kind::Int64).int64_value(&[]) as usize;let b=&x*h.clamp_min(0.).sqrt().unsqueeze(1);
+  if let Some(root)=root.as_ref(){let br=root.apply(&b,false);let acc=gram.as_mut().expect("primal gram");*acc+=br.transpose(0,1).matmul(&br);}else{dual_rows.push(b);}
+ }
+ if report.factor_sum<=0.{return Err("empty risk curvature support".into())}
+ if !report.logit_reconstruction_error.is_finite()||report.logit_reconstruction_error>1e-3*(1.+max_logit){return Err("actual risk conditional logits do not match native readout".into())}
+ report.gradient_norm=norm(&gr);report.curvature_rank_upper_bound=report.positive_curvature_rows.min(RISK_FEATURE_DIM as usize);if report.positive_curvature_rows==0{return Err("zero actual risk curvature rank".into())}
+ let (solve,gram,dim)=if let Some(root)=root{(RiskMetricSolve::Primal{root},gram.expect("primal gram"),RISK_FEATURE_DIM)}else{let b=Tensor::cat(&dual_rows,0);drop(dual_rows);let q=risk_metric_map(&b,chart,moments,opt)?;let gram=b.matmul(&q.transpose(0,1));(RiskMetricSolve::Dual{b,q},gram,n)};
  report.gram_asymmetry=(&gram-gram.transpose(0,1)).abs().max().double_value(&[])/gram.abs().max().double_value(&[]).max(1e-20);
- if !finite(&sym)||report.gram_asymmetry>1e-4{return Err("conditional actual risk metric lost symmetry".into())}
- let system=&sym+Tensor::eye(n,(Kind::Double,x.device()));let(chol,info)=system.f_linalg_cholesky_ex(false,false).map_err(|e|e.to_string())?;
- if !finite(&chol)||info.abs().max().int64_value(&[])!=0{return Err("conditional actual risk dual is not positive".into())}
+ if !finite(&gram)||!report.gram_asymmetry.is_finite()||report.gram_asymmetry>1e-4{return Err("conditional actual risk metric lost symmetry".into())}
+ let system=(&gram+gram.transpose(0,1))*0.5+Tensor::eye(dim,(Kind::Double,dev));drop(gram);let(chol,info)=system.f_linalg_cholesky_ex(false,false).map_err(|e|e.to_string())?;
+ if !finite(&chol)||info.abs().max().int64_value(&[])!=0{return Err("conditional actual risk system is not positive".into())}
  let diag=chol.diagonal(0,-2,-1).abs();report.condition_diagonal_ratio=diag.max().double_value(&[])/diag.min().double_value(&[]).max(1e-30);
- if !report.condition_diagonal_ratio.is_finite()||report.condition_diagonal_ratio>1e8{return Err("ill-conditioned actual risk dual".into())}
- let correction=RiskMetricCorrection{wi,bi,b,q,system,chol};
+ if !report.condition_diagonal_ratio.is_finite()||report.condition_diagonal_ratio>1e8{return Err("ill-conditioned actual risk system".into())}
+ let correction=RiskMetricCorrection{wi,bi,solve,system,chol};
  let prev_w=mapped[wi].shallow_clone();let prev_b=mapped[bi].shallow_clone();let old=-correction.block(mapped).reshape([-1]).to_kind(Kind::Double);
  report.solve_residual=correction.apply(mapped)?;
  let new=-correction.block(mapped).reshape([-1]).to_kind(Kind::Double);
  let gblock=risk_vectors(chart,g)?;if precise_dot(&gblock,&new)>1e-9*norm(&gblock)*norm(&new).max(1e-20){mapped[wi]=prev_w;mapped[bi]=prev_b;return Err("conditional risk block lost strict positive metric".into())}
  let(s0,h0,_)=risk_conditional_stats(e,&old);let(s1,h1,_)=risk_conditional_stats(e,&new);if [s0,h0,s1,h1].iter().any(|v|!v.is_finite()){mapped[wi]=prev_w;mapped[bi]=prev_b;return Err("nonfinite actual risk direction diagnostics".into())}
  report.slope_before=s0;report.slope_after=s1;report.curvature_before=h0;report.curvature_after=h1;
- report.applied=true;report.metric_revision=3;report.reason="actual paired/factual risk curvature on existing positive block metric; same joint covector".into();*out=Some(correction);Ok(report)
+ report.applied=true;report.metric_revision=3;report.reason=if primal{"actual paired/factual risk curvature: exact streamed feature-space whitened primal, same positive block and joint covector".into()}else{"actual paired/factual risk curvature: exact row-space dual, same positive block and joint covector".into()};*out=Some(correction);Ok(report)
 }
 /// P'=(P^{-1}+L sum_b s_b s_b^T/W_b)^{-1}; each partition
 /// uses the same actual weighted score evidence. Weighted Cauchy implies
@@ -1718,11 +1757,11 @@ where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>>,S:FnMut(&BTreeMap<
 }
 /// One coordinate sum of true globally weighted tile gradients; parameters
 /// must remain fixed for every tile. No retained tile graph or fabricated rows.
-pub const CURRENT_V18_RISK_REVISION:u64=12; // actual external matched-ACK wire feedback, raw NLL and intrinsic resource credit retained
+pub const CURRENT_V18_RISK_REVISION:u64=13; // actual external matched-ACK wire feedback, raw NLL and intrinsic resource credit retained
 fn native_objective_revision(geometry:u64)->u64{match geometry{20=>CURRENT_V18_RISK_REVISION,19=>11,18=>5,_=>1}}
-pub struct JointGradientAccumulator{chart:EffectiveChart,sum:Option<Tensor>,signed_sum:Option<Tensor>,signed_parts:BTreeMap<usize,Tensor>,vjp:VjpReport}
+pub struct JointGradientAccumulator{chart:EffectiveChart,sum:Option<Tensor>,signed_sum:Option<Tensor>,signed_parts:BTreeMap<usize,Tensor>,vjp:VjpReport,factor:Option<crate::factor_credit::FactorEvidence>}
 impl JointGradientAccumulator{
- pub fn new(params:&BTreeMap<String,Tensor>)->R<Self>{Ok(Self{chart:EffectiveChart::new(params)?,sum:None,signed_sum:None,signed_parts:BTreeMap::new(),vjp:VjpReport::default()})}
+ pub fn new(params:&BTreeMap<String,Tensor>)->R<Self>{Ok(Self{chart:EffectiveChart::new(params)?,sum:None,signed_sum:None,signed_parts:BTreeMap::new(),vjp:VjpReport::default(),factor:None})}
  pub fn add_tile(&mut self,params:&BTreeMap<String,Tensor>,score:&Tensor)->R<()>{
   let g=self.chart.row(params,score,false)?;
   self.sum=Some(if let Some(old)=self.sum.take(){old+g}else{g});Ok(())
@@ -1774,6 +1813,44 @@ impl JointGradientAccumulator{
   for (j,(i,_)) in parts.iter().enumerate(){let sg=rows.get(j as i64+1);let next=if let Some(old)=self.signed_parts.remove(i){old+sg}else{sg};self.signed_parts.insert(*i,next);}
   self.vjp.requested_width=self.vjp.requested_width.max(v.requested_width);self.vjp.batched_calls+=v.batched_calls;self.vjp.serial_calls+=v.serial_calls;if self.vjp.fallback.is_none(){self.vjp.fallback=v.fallback;}Ok(())
  }
+ /// One actual whole-score VJP with the native bilinear preactivations as
+ /// additional inputs. No extra forward and no retained graph across tiles.
+ pub fn add_tile_with_signed_and_factor(&mut self,params:&BTreeMap<String,Tensor>,score:&Tensor,parts:&[(usize,Tensor)],capture:crate::factor_credit::FactorCapture,plan:&crate::factor_credit::FactorPlan)->R<()>{
+  if self.chart.effective.is_some(){return Err("native factor VJP requires native parameter coordinates".into())}
+  let mut ids=BTreeSet::new();if parts.iter().any(|(i,t)|*i>=3||!ids.insert(*i)||t.numel()!=1||!finite(t)){return Err("invalid signed actual factor partition tile".into())}
+  let names:Vec<_>=self.chart.names.iter().filter(|n|params[*n].requires_grad()).collect();
+  let mut inputs=names.iter().map(|n|&params[*n]).collect::<Vec<_>>();let count=inputs.len();
+  inputs.extend(capture.inputs());
+  let (mut calculated,rows_signed,batched)=if score.requires_grad()&&!parts.is_empty()&&parts.iter().all(|(_,s)|s.requires_grad())&&matches!(score.device(),tch::Device::Cuda(_))&&cfg!(undefined_batched_vjp){
+      let mut losses=vec![score];losses.extend(parts.iter().map(|(_,s)|s));let n=losses.len() as i64;
+      match native_batched_vjp(&losses,&inputs){
+       Ok(v)=>{
+        let rs=(1..n).map(|i|v.iter().take(count).map(|g|if g.defined(){g.get(i)}else{Tensor::new()}).collect::<Vec<_>>()).collect::<Vec<_>>();
+        (v.into_iter().map(|g|if g.defined(){g.get(0)}else{Tensor::new()}).collect(),rs,true)
+       }
+       Err(e)=>{if self.vjp.fallback.is_none(){self.vjp.fallback=Some(e.chars().take(800).collect());}let v=Tensor::f_run_backward(&[score],&inputs,true,false).map_err(|e|e.to_string())?;(v,Vec::new(),false)}
+      }
+  }else{let v=if score.requires_grad(){Tensor::f_run_backward(&[score],&inputs,!parts.is_empty(),false).map_err(|e|e.to_string())?}else{(0..inputs.len()).map(|_|Tensor::new()).collect()};(v,Vec::new(),false)};
+  let site_grad=calculated.split_off(count);let factor=capture.finish(site_grad,plan)?;
+  if let Some(old)=self.factor.as_mut(){old.append(factor)?;}else{self.factor=Some(factor);}
+  let flatten=|v:Vec<Tensor>|->Tensor{
+   let actual:BTreeMap<_,_>=names.iter().zip(v.iter()).map(|(n,g)|((*n).as_str(),g)).collect();
+   Tensor::cat(&self.chart.names.iter().zip(&self.chart.sizes).map(|(n,size)|actual.get(n.as_str()).filter(|g|g.defined()).map(|g|g.detach().flatten(0,-1)).unwrap_or_else(||Tensor::zeros([*size as i64],(self.chart.base[n].kind(),self.chart.base[n].device())))).collect::<Vec<_>>(),0)
+  };
+  let g=flatten(calculated);if !finite(&g){return Err("nonfinite native joint factor covector".into())}
+  self.sum=Some(if let Some(old)=self.sum.take(){old+g}else{g});
+  if batched{
+   self.vjp.batched_calls+=1;self.vjp.requested_width=self.vjp.requested_width.max(1+parts.len());
+   for((i,_),gs) in parts.iter().zip(rows_signed){let sg=flatten(gs);let next=if let Some(old)=self.signed_parts.remove(i){old+sg}else{sg};self.signed_parts.insert(*i,next);}
+  }else{
+   self.vjp.serial_calls+=usize::from(score.requires_grad());self.vjp.requested_width=self.vjp.requested_width.max(1);
+   for(j,(i,t)) in parts.iter().enumerate(){let sg=self.chart.row(params,t,j+1<parts.len())?;self.vjp.serial_calls+=usize::from(t.requires_grad());let next=if let Some(old)=self.signed_parts.remove(i){old+sg}else{sg};self.signed_parts.insert(*i,next);}
+  }
+  Ok(())
+ }
+ pub fn finish_with_factor_evidence(self)->R<(Tensor,Vec<(usize,Tensor)>,VjpReport,crate::factor_credit::FactorEvidence)>{
+  Ok((self.sum.ok_or("no actual joint tiles accumulated")?,self.signed_parts.into_iter().collect(),self.vjp,self.factor.ok_or("no actual native factor evidence")?))
+ }
  pub fn finish_with_signed_parts(self)->R<(Tensor,Vec<(usize,Tensor)>,VjpReport)>{Ok((self.sum.ok_or("no actual joint tiles accumulated")?,self.signed_parts.into_iter().collect(),self.vjp))}
  pub fn finish_with_signed(self)->R<(Tensor,Option<Tensor>,VjpReport)>{Ok((self.sum.ok_or("no actual joint tiles accumulated")?,self.signed_sum,self.vjp))}
  pub fn finish(self)->R<Tensor>{self.sum.ok_or("no actual joint tiles accumulated".into())}
@@ -1786,6 +1863,87 @@ pub fn verified_step_joint_precomputed_evidence_screen<F,S>(params:&mut BTreeMap
 where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>>,S:FnMut(&BTreeMap<String,Tensor>,f64)->R<bool>{
  verified_step_impl(params,optimizer,groups,replay,None,true,Some(&mut screen),Some(gradient),evidence,signed,risk)
 }
+
+/// Finite native effective-rank repair. Same shared J and same actual event
+/// guards, with one mixed proposal before the ordinary line. The rank chart
+/// is nonsmooth at zero, so do not pretend its finite work is raw θ slope.
+pub fn verified_step_joint_precomputed_factor_screen<F,S>(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState,groups:&[LossGroup],gradient:Tensor,evidence:Option<MotorConditionEvidence>,signed:Option<SignedMetricEvidence>,risk:Option<RiskConditionEvidence>,factor:crate::factor_credit::FactorEvidence,mut replay:F,mut screen:S)->R<UpdateReport>
+where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>>,S:FnMut(&BTreeMap<String,Tensor>,f64)->R<bool>{
+ let chart=EffectiveChart::new(params)?;
+ if !finite(&gradient)||gradient.dim()!=1||gradient.numel()!=chart.sizes.iter().sum::<usize>(){return Err("invalid actual factor/ordinary joint covector".into())}
+ let plan=JointEvidencePlan::new(groups.iter().map(|g|g.name.clone()))?;
+ let mut before=groups.iter().map(|g|VerifiedLoss{name:g.name.clone(),value:g.loss.double_value(&[])}).collect::<Vec<_>>();
+ before.sort_by(|a,b|a.name.cmp(&b.name));let names=before.iter().map(|g|g.name.clone()).collect::<BTreeSet<_>>();
+ let old=plan.value(&before)?;
+ let start=std::time::Instant::now();
+ let proposal=factor.propose(params,optimizer.lr)?;
+ let mut attempted=None;
+ if proposal.changed>0&&proposal.work<0.&&proposal.work.is_finite(){
+  let normal=native_covector_change(&chart,&gradient,optimizer,None,signed.as_ref(),risk.as_ref());
+  let (change,mut moments,mut stats,curvature,signed_report,risk_report)=match normal{
+   Ok(v)=>v,Err(_)=>(Tensor::zeros_like(&gradient),clone_moments(&optimizer.moments),BTreeMap::new(),None,None,None)
+  };
+  let metric_time=start.elapsed().as_secs_f64();
+  let trial=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->R<(Vec<VerifiedLoss>,f64,f64,f64)>{
+   chart.write(params,&change,1.)?;proposal.apply(params)?;set_candidate_version(&chart,params)?;
+   // Remove exactly replaced factor coordinates from the ordinary linear
+   // work: their finite effective M residual is measured by the true G.
+   let mut raw_pieces=Vec::new();
+   for n in &chart.names{
+    let raw=(&params[n]-&chart.base[n]).detach().reshape([-1]);
+    let ordinary=if n=="query_C"||n=="query_D"{
+     let mut a=raw.reshape(chart.base[n].size());
+     let _=a.index_fill_(0,&proposal.ix,0.);
+     a.reshape([-1])
+    }else{raw};
+    raw_pieces.push(ordinary);
+   }
+   let other=Tensor::cat(&raw_pieces,0);let combined=precise_dot(&gradient,&other)+proposal.work;
+   let delta=Tensor::cat(&chart.names.iter().map(|n|(&params[n]-&chart.base[n]).detach().reshape([-1])).collect::<Vec<_>>(),0);
+   let raw_slope=precise_dot(&gradient,&delta);let change_norm=norm(&delta);
+   if !combined.is_finite()||combined>=0.||change_norm==0.{return Err("native effective-rank mixed candidate lacks negative actual model work".into())}
+   let values=evaluate(&mut replay,params,&names)?;
+   Ok((values,combined,raw_slope,change_norm))
+  }));
+  let duration=start.elapsed().as_secs_f64()-metric_time;
+  match trial{
+   Ok(Ok((values,combined,raw_slope,delta_norm)))=>{
+    let new=match plan.value(&values){Ok(v)=>v,Err(e)=>{chart.restore(params)?;return Err(e)}};
+    let hard=values.iter().zip(&before).all(|(a,b)|!hard_actual_certificate(&a.name)||a.value<=b.value+1e-8);
+    let good=hard&&new<old-1e-8;
+    let trace=CovectorTrial{port_before:before.iter().find(|x|x.name=="actual_sampled_port_distance").map(|x|x.value),port_after:values.iter().find(|x|x.name=="actual_sampled_port_distance").map(|x|x.value),accelerated_eta:false,rejection_reason:(!good).then_some("same actual joint score or certified constraints rejected finite effective rank move".into()),direction:"native_effective_rank_proximal".into(),scale:1.,actual_delta_norm:delta_norm,actual_slope:raw_slope,real_score:Some(new),accepted:good,next_scale:None};
+    if good{
+     // Rank-one factor gauge may change even for identical effective
+     // relationship. Old C/D momentum is not a valid transport through
+     // that finite chord. Other original chart moments are preserved.
+     moments.remove("query_C");moments.remove("query_D");
+     let revision=native_objective_revision(optimizer.native_geometry_version);
+     let next_step=match optimizer.steps.checked_add(1){Some(x)=>x,None=>{chart.restore(params)?;return Err("optimizer step overflow".into())}};
+     let mut r=UpdateReport::rejected("");
+     r.accepted=true;r.actual_scale=1.;r.learning_mode="joint".into();r.gradient_names=vec!["actual_joint_evidence".into()];
+     r.objective_names=groups.iter().map(|g|g.name.clone()).collect();r.objective_values=groups.iter().map(|g|g.loss.double_value(&[])).collect();
+     r.joint_weights=plan.weights;r.joint_score_before=Some(old);r.joint_score_after=Some(new);
+     r.verified_before=before;r.verified_after=values;r.gradient_norms=vec![norm(&gradient)];r.slopes=vec![raw_slope];r.accepted_update_norm=delta_norm;
+     if !stats.is_empty(){if let Err(e)=record_actual_covector_change(&chart,params,&gradient,&mut stats){chart.restore(params)?;return Err(e)}for k in ["query_C","query_D"]{if let Some(x)=stats.get_mut(k){x.effective_age=0;}}}
+     r.covector_domains=stats;r.motor_curvature=curvature;r.signed_curvature=signed_report;r.risk_conditional=risk_report;
+     r.metric_seconds=metric_time;r.candidate_seconds=duration;r.candidate_replays=1;r.candidate_full_replays=1;r.candidate_trials.push(trace);
+     r.codec_version=codec_version(params);r.bounded_score_reference=true;
+     r.reason=format!("real joint finite effective-rank improvement; {} native rows; effective factor work {:.12e}; mixed work {:.12e}; raw chart slope recorded separately",proposal.changed,proposal.work,combined);
+     optimizer.steps=next_step;optimizer.moments=moments;optimizer.moment_risk_revision=revision;optimizer.coordinate_system=NATIVE_COVECTOR_SYSTEM.into();optimizer.line_trust=[None;5];optimizer.trust=None;optimizer.effective_rank_trust=Some(AcceptedEffectiveRankTrust{step:next_step,before:old,after:new,raw_slope,effective_work:proposal.work,combined_work:combined,delta_norm,changed_rows:proposal.changed,hard_actual_guards_verified:hard,bounded_score_reference:true});
+     return Ok(r)
+    }
+    attempted=Some((trace,duration));
+   }
+   Ok(Err(e))=>{attempted=Some((CovectorTrial{port_before:None,port_after:None,accelerated_eta:false,rejection_reason:Some(e),direction:"native_effective_rank_proximal".into(),scale:1.,actual_delta_norm:0.,actual_slope:0.,real_score:None,accepted:false,next_scale:None},duration));}
+   Err(_)=>{attempted=Some((CovectorTrial{port_before:None,port_after:None,accelerated_eta:false,rejection_reason:Some("finite native factor candidate backend failure".into()),direction:"native_effective_rank_proximal".into(),scale:1.,actual_delta_norm:0.,actual_slope:0.,real_score:None,accepted:false,next_scale:None},duration));}
+  }
+  chart.restore(params)?;
+ }
+ let mut r=verified_step_impl(params,optimizer,groups,&mut replay,None,true,Some(&mut screen),Some(gradient),evidence,signed,risk)?;
+ if let Some((trace,duration))=attempted{r.candidate_trials.insert(0,trace);r.candidate_replays+=1;r.candidate_full_replays+=1;r.candidate_seconds+=duration;}
+ Ok(r)
+}
+
 fn verified_step_impl<F>(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState,groups:&[LossGroup],mut replay:F,mut real_guard:Option<&mut dyn FnMut(&BTreeMap<String,Tensor>)->R<bool>>,reuse_exact_baseline:bool,mut screen:Option<&mut dyn FnMut(&BTreeMap<String,Tensor>,f64)->R<bool>>,precomputed:Option<Tensor>,motor_evidence:Option<MotorConditionEvidence>,signed_evidence:Option<SignedMetricEvidence>,risk_evidence:Option<RiskConditionEvidence>)->R<UpdateReport>
 where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>> {
     if groups.is_empty() || groups.iter().any(|g|g.loss.numel()!=1||!finite(&g.loss)){return Err("no valid scalar real outcome groups".into());} if optimizer.steps==u64::MAX || !optimizer.beta1.is_finite() || !optimizer.beta2.is_finite() || !(0.0..1.0).contains(&optimizer.beta1) || !(0.0..1.0).contains(&optimizer.beta2) {return Err("invalid optimizer state before transaction".into());}
@@ -1917,7 +2075,7 @@ where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>> {
         let slopes=rows.matmul(&actual_delta.unwrap_or_else(||&change*scale));report.slopes=(0..direction_groups.len()).map(|i|slopes.double_value(&[i as i64])).collect();if let Some(n)=report.physical_natural.as_mut(){n.accepted=natural_applied;n.accelerated_eta_accepted=accelerated_eta;let eta=params["motor_logscale"].double_value(&[]);n.eta_after=Some(eta);n.sigma_after=Some(risk_scale_at(&chart,eta).double_value(&[]));let slope=|key:&str|report.covector_domains.get(key).map_or(0.,|s|s.accepted_slope);n.accepted_motor_slope=Some(slope("brain_motor")+slope("brain_motor#native_h")+slope("brain_motor_bias"));n.accepted_eta_slope=Some(slope("motor_logscale"));n.accepted_ideal_centered_slope=if structured_active{None}else{report.motor_curvature.as_ref().map(|c|c.selected_centered_slope*scale*if natural_applied{n.motor_natural_scale}else{1.})};}if let Some(r)=report.physical_two_plane.as_mut(){r.accepted=structured_active;if structured_active{let slope=|key:&str|report.covector_domains.get(key).map_or(0.,|s|s.accepted_slope);r.accepted_motor_slope=Some(slope("brain_motor")+slope("brain_motor#native_h")+slope("brain_motor_bias"));r.accepted_actual_scale=Some(scale);}}report.codec_version=codec_version(params);return Ok(Some(moments));}
         }Ok(None)
     }));
-    match run {Ok(Ok(Some(moments)))=>{optimizer.steps=optimizer.steps.checked_add(1).ok_or("optimizer step overflow")?;optimizer.moments=moments;if covector_chart{optimizer.line_trust=report.finite_direction_hints;if optimizer.native_geometry_version>=18{optimizer.moment_risk_revision=objective_revision;}optimizer.coordinate_system=NATIVE_COVECTOR_SYSTEM.into();optimizer.trust=Some(AcceptedCovectorTrust{step:optimizer.steps,before:report.joint_score_before.unwrap(),after:report.joint_score_after.unwrap(),slope:report.slopes[0],delta_norm:report.accepted_update_norm,bounded_score_reference:report.bounded_score_reference});}Ok(report)},Ok(Ok(None))=>{chart.restore(params)?;if covector_chart{optimizer.line_trust=report.finite_direction_hints;}Ok(report)},Ok(Err(e))=>{chart.restore(params)?;Err(e)},Err(_)=>{chart.restore(params)?;Err("tensor backend panic; complete parameter/codec rollback".into())}}
+    match run {Ok(Ok(Some(moments)))=>{optimizer.steps=optimizer.steps.checked_add(1).ok_or("optimizer step overflow")?;optimizer.moments=moments;if covector_chart{optimizer.line_trust=report.finite_direction_hints;if optimizer.native_geometry_version>=18{optimizer.moment_risk_revision=objective_revision;}optimizer.coordinate_system=NATIVE_COVECTOR_SYSTEM.into();optimizer.effective_rank_trust=None;optimizer.trust=Some(AcceptedCovectorTrust{step:optimizer.steps,before:report.joint_score_before.unwrap(),after:report.joint_score_after.unwrap(),slope:report.slopes[0],delta_norm:report.accepted_update_norm,bounded_score_reference:report.bounded_score_reference});}Ok(report)},Ok(Ok(None))=>{chart.restore(params)?;if covector_chart{optimizer.line_trust=report.finite_direction_hints;}Ok(report)},Ok(Err(e))=>{chart.restore(params)?;Err(e)},Err(_)=>{chart.restore(params)?;Err("tensor backend panic; complete parameter/codec rollback".into())}}
 }
 
 /// Actual repeated physical presentations from a real matched scene. `support`
@@ -1974,7 +2132,7 @@ where F:FnMut(&BTreeMap<String,Tensor>)->R<PhysicalAssessment> {
 
 #[cfg(test)] mod tests {
     use super::*;
-    fn optimizer()->OptimizerState{OptimizerState{trust:None,line_trust:[None;5],moment_risk_revision:0,steps:0,lr:0.03,beta1:0.9,beta2:0.98,coordinate_system:"multimode_effective_gradient_v1".into(),native_geometry_version:6,moments:BTreeMap::new()}}
+    fn optimizer()->OptimizerState{OptimizerState{trust:None,effective_rank_trust:None,line_trust:[None;5],moment_risk_revision:0,steps:0,lr:0.03,beta1:0.9,beta2:0.98,coordinate_system:"multimode_effective_gradient_v1".into(),native_geometry_version:6,moments:BTreeMap::new()}}
     fn vals(name:&str,value:f64)->Vec<VerifiedLoss>{vec![VerifiedLoss{name:name.into(),value}]}
     #[test]fn causality_and_actual_density(){
         let logits=Tensor::from_slice(&[0.2_f64, -0.3]).set_requires_grad(true);let credit=DecisionCredit{decision_id:3,event_seq:7,log_prob:categorical_log_prob(&logits,1).unwrap()};
@@ -2044,7 +2202,7 @@ pub fn joint_causal_credit(credits:&[DecisionCredit],receipts:&[OutcomeReceipt],
  fn native_fixture()->(BTreeMap<String,Tensor>,OptimizerState){
     let mut p=BTreeMap::new();for n in DORMANT_PARAMETERS.iter().copied().chain(["tensor_feedback","tensor_eye_input","tensor_target","tensor_world_intent","rec.weight","brain_write.weight","eye_decay.bias"]){p.insert(n.into(),Tensor::from(1.0_f64).set_requires_grad(true));}
     let mut moments=BTreeMap::new();for n in ["code","readout_W","sensor.weight","rec.weight","brain_write.weight","eye_decay.bias"]{moments.insert(n.into(),Moment{m:Tensor::from(0.1_f64),v:Tensor::from(0.2_f64),covariance:vec![],t:2});}
-    (p,OptimizerState{trust:None,line_trust:[None;5],moment_risk_revision:0,steps:189,lr:0.03,beta1:0.9,beta2:0.98,coordinate_system:"multimode_effective_gradient_v1".into(),native_geometry_version:6,moments})
+    (p,OptimizerState{trust:None,effective_rank_trust:None,line_trust:[None;5],moment_risk_revision:0,steps:189,lr:0.03,beta1:0.9,beta2:0.98,coordinate_system:"multimode_effective_gradient_v1".into(),native_geometry_version:6,moments})
  }
  #[test]fn active_native_is_direct_and_migration_is_exact_once(){
     let(mut p,mut opt)=native_fixture();let original=clone_map(&p);let rec_m=opt.moments["rec.weight"].m.detach_copy();let first=migrate_native_v7(&mut p,&mut opt).unwrap();
@@ -2166,9 +2324,9 @@ pub fn joint_causal_credit(credits:&[DecisionCredit],receipts:&[OutcomeReceipt],
   assert!(pool_loss_groups(&[vec![PooledLossGroup{name:"actual_prior_measurement".into(),numerator:&x*3.,denominator:0.}]]).is_err());
   assert!(plan.tile_score(&a,&BTreeMap::from([("actual_task_credit".into(),0.)])).is_err());
  }
- #[test]fn metric_transform_before_common_preserves_counterexample(){let mut p=BTreeMap::new();p.insert("x".into(),Tensor::zeros([2],(Kind::Double,tch::Device::Cpu)).set_requires_grad(true));let mut moments=BTreeMap::new();moments.insert("x".into(),Moment{m:Tensor::zeros([2],(Kind::Double,tch::Device::Cpu)),v:Tensor::from_slice(&[0.0625f64,1.])*0.02,covariance:vec![],t:1});let o=OptimizerState{trust:None,line_trust:[None;5],moment_risk_revision:0,steps:1,lr:0.01,beta1:0.9,beta2:0.98,coordinate_system:"test".into(),native_geometry_version:9,moments};let chart=EffectiveChart::new(&p).unwrap();let rows=Tensor::from_slice(&[1f64,0.,-0.6,0.8]).reshape([2,2]);let euclidean=common_direction(&rows).unwrap().0;let wrong=&euclidean*Tensor::from_slice(&[4f64,1.]);assert!(rows.matmul(&wrong).max().double_value(&[])>0.);let actual=metric_common_direction(&chart,&rows,&o).unwrap();assert!(rows.matmul(&actual).max().double_value(&[])<0.);}
+ #[test]fn metric_transform_before_common_preserves_counterexample(){let mut p=BTreeMap::new();p.insert("x".into(),Tensor::zeros([2],(Kind::Double,tch::Device::Cpu)).set_requires_grad(true));let mut moments=BTreeMap::new();moments.insert("x".into(),Moment{m:Tensor::zeros([2],(Kind::Double,tch::Device::Cpu)),v:Tensor::from_slice(&[0.0625f64,1.])*0.02,covariance:vec![],t:1});let o=OptimizerState{trust:None,effective_rank_trust:None,line_trust:[None;5],moment_risk_revision:0,steps:1,lr:0.01,beta1:0.9,beta2:0.98,coordinate_system:"test".into(),native_geometry_version:9,moments};let chart=EffectiveChart::new(&p).unwrap();let rows=Tensor::from_slice(&[1f64,0.,-0.6,0.8]).reshape([2,2]);let euclidean=common_direction(&rows).unwrap().0;let wrong=&euclidean*Tensor::from_slice(&[4f64,1.]);assert!(rows.matmul(&wrong).max().double_value(&[])>0.);let actual=metric_common_direction(&chart,&rows,&o).unwrap();assert!(rows.matmul(&actual).max().double_value(&[])<0.);}
  #[test]fn singleton_unbiased_and_equal_actual_matched_zero(){let t=PolicyTrial{trial_id:1,condition_id:1,first_decision_seq:5,outcome_seq:8,actual_loss:1.,past_baseline:None};assert_eq!(policy_advantages(&[t]).unwrap(),vec![Some(1.)]);let t2=PolicyTrial{trial_id:2,first_decision_seq:10,outcome_seq:12,..t};assert_eq!(policy_advantages(&[t,t2]).unwrap(),vec![Some(0.),Some(0.)]);}
- #[test]fn zero_gradient_local_guard_is_still_evaluated(){let mut p=BTreeMap::new();p.insert("x".into(),Tensor::from(0f64).set_requires_grad(true));let mut o=OptimizerState{trust:None,line_trust:[None;5],moment_risk_revision:0,steps:0,lr:0.1,beta1:0.9,beta2:0.98,coordinate_system:"test".into(),native_geometry_version:9,moments:BTreeMap::new()};let g=vec![LossGroup{name:"proxy".into(),loss:(&p["x"]-1.).square()},LossGroup{name:"at_zero_grad".into(),loss:p["x"].square()}];let r=verified_step(&mut p,&mut o,&g,|p|Ok(vec![VerifiedLoss{name:"proxy".into(),value:(&p["x"]-1.).square().double_value(&[])},VerifiedLoss{name:"at_zero_grad".into(),value:p["x"].square().double_value(&[])}])).unwrap();assert!(!r.accepted);assert_eq!(p["x"].double_value(&[]),0.);}
+ #[test]fn zero_gradient_local_guard_is_still_evaluated(){let mut p=BTreeMap::new();p.insert("x".into(),Tensor::from(0f64).set_requires_grad(true));let mut o=OptimizerState{trust:None,effective_rank_trust:None,line_trust:[None;5],moment_risk_revision:0,steps:0,lr:0.1,beta1:0.9,beta2:0.98,coordinate_system:"test".into(),native_geometry_version:9,moments:BTreeMap::new()};let g=vec![LossGroup{name:"proxy".into(),loss:(&p["x"]-1.).square()},LossGroup{name:"at_zero_grad".into(),loss:p["x"].square()}];let r=verified_step(&mut p,&mut o,&g,|p|Ok(vec![VerifiedLoss{name:"proxy".into(),value:(&p["x"]-1.).square().double_value(&[])},VerifiedLoss{name:"at_zero_grad".into(),value:p["x"].square().double_value(&[])}])).unwrap();assert!(!r.accepted);assert_eq!(p["x"].double_value(&[]),0.);}
 }
 
 #[cfg(test)]
@@ -2303,7 +2461,7 @@ mod batched_optimizer_math_tests{
     let mut p=BTreeMap::new();p.insert("tensor_brain_read".into(),Tensor::zeros([2,2,2],(Kind::Double,dev)).set_requires_grad(true));
     let mut ms=BTreeMap::new();let cov=Tensor::from_slice(&[2.,0.2,0.2,1.]).to_device(dev).reshape([2,2]);
     ms.insert("tensor_brain_read".into(),Moment{m:Tensor::zeros([2,2,2],(Kind::Double,dev)),v:Tensor::from(0.5f64).to_device(dev),covariance:vec![cov.shallow_clone(),cov.shallow_clone(),cov],t:1});
-    let opt=OptimizerState{trust:None,line_trust:[None;5],moment_risk_revision:0,steps:1,lr:0.01,beta1:0.9,beta2:0.98,coordinate_system:"test".into(),native_geometry_version:9,moments:ms};let chart=EffectiveChart::new(&p).unwrap();
+    let opt=OptimizerState{trust:None,effective_rank_trust:None,line_trust:[None;5],moment_risk_revision:0,steps:1,lr:0.01,beta1:0.9,beta2:0.98,coordinate_system:"test".into(),native_geometry_version:9,moments:ms};let chart=EffectiveChart::new(&p).unwrap();
     let rows=Tensor::from_slice(&[1.,0.2,0.3,0.4,0.2,0.1,0.1,0.2, -0.1,0.7,0.6,0.1,0.1,0.2,0.3,0.4, 0.2,-0.1,0.8,0.2,0.3,0.5,0.4,0.2]).to_device(dev).reshape([3,8]);
     let batch=chart_metric_root(&chart,&rows,&opt).unwrap();
     let serial=Tensor::stack(&(0..3).map(|i|chart_metric_root(&chart,&rows.get(i),&opt).unwrap()).collect::<Vec<_>>(),0);
@@ -2340,7 +2498,7 @@ mod joint_score_tests{
  }
  #[test]
  fn joint_candidate_allows_auxiliary_change_but_not_certified_loss(){
-  let build=||{let mut p=BTreeMap::new();p.insert("x".into(),Tensor::from(0f64).set_requires_grad(true));let o=OptimizerState{trust:None,line_trust:[None;5],moment_risk_revision:0,steps:0,lr:0.1,beta1:0.9,beta2:0.98,coordinate_system:"test".into(),native_geometry_version:9,moments:BTreeMap::new()};(p,o)};
+  let build=||{let mut p=BTreeMap::new();p.insert("x".into(),Tensor::from(0f64).set_requires_grad(true));let o=OptimizerState{trust:None,effective_rank_trust:None,line_trust:[None;5],moment_risk_revision:0,steps:0,lr:0.1,beta1:0.9,beta2:0.98,coordinate_system:"test".into(),native_geometry_version:9,moments:BTreeMap::new()};(p,o)};
   for hard in [false,true]{
    let (mut p,mut o)=build();
    let secondary=if hard{"actual_port_preserve_legal"}else{"actual_condition_measurement"};

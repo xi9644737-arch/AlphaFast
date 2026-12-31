@@ -4,6 +4,7 @@ mod checkpoint;
 mod physical;
 mod physical_cache;
 mod field;
+mod factor_credit;
 mod learn;
 mod motor_cv;
 mod runtime;
