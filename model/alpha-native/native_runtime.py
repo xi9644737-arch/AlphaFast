@@ -105,7 +105,7 @@ def autonomous_episode(model, state, packet, *, sample=False, offer_text=False, 
             evidence=model.adaptive_observe(state,packet,lengths,sample=sample,budget=safety_limit)
         if not bool(evidence['finished'][0]):
             return dict(answer='',finished=False,ids=[],trace=evidence['actions'],state=evidence['state'],interrupted=True)
-        plan=model.plan_expression(evidence['state'],max_actions=safety_limit,compute_limit=safety_limit,sample=sample) if offer_text else None
+        plan=model.plan_expression(evidence['state'],max_actions=safety_limit,compute_limit=safety_limit,sample=sample,persistent=evidence.get('persistent_state')) if offer_text else None
         return dict(answer=plan['text'] if plan else '',finished=plan['stopped'] if plan else True,ids=plan['ids'] if plan else [],
                     trace=evidence['actions'],state=plan['_state'] if plan else evidence['state'],interrupted=plan['interrupted'] if plan else False)
     if packet.shape[0]!=1 or state.shape[0]!=1 or packet.ndim!=3:
@@ -226,7 +226,7 @@ def evolve_observation(model, state, packet, decisions):
 
 
 @torch.inference_mode()
-def express_from_state(model,h,ready,*,limit=40,return_state=False):
+def express_from_state(model,h,ready,*,limit=40,return_state=False,persistent=None):
     """Actual brain expression from attained state; no semantic input to mouth."""
     if hasattr(model,'plan_expression'):
         result=[];attained=[]
@@ -234,7 +234,7 @@ def express_from_state(model,h,ready,*,limit=40,return_state=False):
             if not available:
                 result.append(dict(answer='',stopped=False,ids=[],acquisition_finished=False,interrupted=True))
                 attained.append(h[i:i+1]);continue
-            plan=model.plan_expression(h[i:i+1],max_actions=limit)
+            plan=model.plan_expression(h[i:i+1],max_actions=limit,persistent=None if persistent is None else persistent[i:i+1])
             acted=plan.pop('_state');plan={k:v for k,v in plan.items() if not k.startswith('_')}
             answer=plan.pop('text')
             result.append(dict(**plan,answer=answer,acquisition_finished=True))
@@ -283,7 +283,7 @@ def respond(model, state, questions, limit=40):
     if hasattr(model,'form_expression_intent'):
         h=state.expand(len(questions),*state.shape[1:])
         acquisition=model.observe_text(h,questions)
-        return express_from_state(model,acquisition['state'],acquisition['finished'].tolist(),limit=limit)
+        return express_from_state(model,acquisition['state'],acquisition['finished'].tolist(),limit=limit,persistent=acquisition.get('persistent_state'))
     seq = [torch.tensor(model.encode(q), dtype=torch.long) for q in questions]
     lengths = torch.tensor(list(map(len, seq)), device=state.device)
     ids = pad_sequence(seq, batch_first=True).to(state.device)

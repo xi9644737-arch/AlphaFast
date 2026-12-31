@@ -270,3 +270,33 @@ def rank_one_j_flow(X,g,b):
     d=generator_boost_coordinate(g/n)
     for _ in range(n):X=rational_open_flow(X,d,b)
     return X
+
+
+def rank_one_j_endpoint(X,target,b,rate,residual_strength=0.):
+    """Exact rank-one Möbius endpoint action on the full legal matrix ball.
+    Near a finite-precision edge use f64 locally, then validate actual dtype
+    domain in the caller. No whole-state normalization or clipping.
+    """
+    out_dtype=X.dtype
+    q=mv(X,b)
+    use64=bool((q.square().sum(-1)>0.99).any())
+    if use64:X,target,b,rate=(v.double() for v in (X,target,b,rate))
+    b=unit(b);nonzero=(b.square().sum(-1,keepdim=True)>0)
+    q=mv(X,b);r=target-q
+    if residual_strength:r=innovation_residual(q,r,residual_strength)
+    displacement=(-torch.expm1(-rate.abs()))*r
+    q2=q.square().sum(-1,keepdim=True)
+    if bool((q2>=1).any()):raise FloatingPointError('projection outside matrix ball')
+    radius2=torch.maximum(q2.new_full(q2.shape,1-2e-5),(1+q2)*.5)
+    y=bounded_relation_endpoint(q,displacement,radius2=radius2)
+    y2=y.square().sum(-1,keepdim=True)
+    if bool((y2>=1).any()):raise FloatingPointError('endpoint outside mathematical ball')
+    gamma0=(1-q2).rsqrt();gamma1=(1-y2).rsqrt()
+    d=(gamma1*y-gamma0*q)/(gamma1+gamma0)*nonzero
+    d2=d.square().sum(-1,keepdim=True)
+    if bool((d2>=1).any()):raise FloatingPointError('generator boost at precision boundary')
+    v=mv(X.transpose(-1,-2),d);k=2/(1-d2)
+    Y=X+outer(k*d,b+v);w=k*(v+d2*b)
+    denom=1+(w*b).sum(-1,keepdim=True)
+    Y=Y-outer(mv(Y,b),w)/denom.unsqueeze(-1)
+    return Y.to(out_dtype)

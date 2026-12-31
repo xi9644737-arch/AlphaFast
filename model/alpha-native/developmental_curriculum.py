@@ -139,12 +139,16 @@ def restore_course(a):
     if present and present!=added:raise ValueError('incomplete native intent operator checkpoint')
     target=m.state_dict()
     geometry_version=torch.load(a.resume/'curriculum_optimizer.pt',map_location='cpu',weights_only=True).get('native_geometry_version',1)
-    if geometry_version<4:
+    if geometry_version<5:
         for key in ('brain_motor','brain_motor_bias'):
             if key in state and state[key].shape!=target[key].shape:
-                new=target[key].clone();n=min(len(new),len(state[key]));new[:n].copy_(state[key][:n]);state[key]=new
-        for key in ('eye_decay.weight','eye_decay.bias'):
-            if key not in state:state[key]=target[key].clone()
+                # New continuous physical carrier is not compatible with
+                # old Huffman motor coordinates. Preserve the old checkpoint,
+                # explicitly initialize the new actuator in the current one.
+                state[key]=target[key].clone()
+        for key in target:
+            if key in ('eye_decay.weight','eye_decay.bias','motor_logscale') or key.startswith('physical_codec.'):
+                if key not in state:state[key]=target[key].clone()
     incompat=m.load_state_dict(state,strict=False)
     if set(incompat.missing_keys)!=(added-present) or incompat.unexpected_keys:
         raise ValueError(f'unexpected migration mismatch: {incompat}')
@@ -154,7 +158,8 @@ def restore_course(a):
         old_angle=h[:,:24,1,1,1].clone()
         displaced=h[:,:24,1,1,0].detach().norm().item()
         h=m.with_observation_phase(h,old_angle)
-        m.physical_migration=dict(version=4,displaced_eye_amplitude_norm=displaced,codec='alpha-physical-prefix-v1',motor_old_rows=22,motor_new_rows=m.brain_motor.shape[0])
+        m.physical_migration=dict(version=5,displaced_eye_amplitude_norm=displaced,codec='alpha-relation-lattice-v1',motor_new_rows=m.brain_motor.shape[0])
+    if geometry_version>=4:m.physical_migration=dict(version=5,previous_version=geometry_version,codec='alpha-relation-lattice-v1',motor_new_rows=m.brain_motor.shape[0],displaced_eye_amplitude_norm=0.)
     for start,end,rows in ((120,280,20),(280,440,20),(440,480,5)):
         X=m.unfold_tensor(h[:,start:end],rows)
         if not bool((torch.linalg.matrix_norm(X,ord=2)<1).all()):raise ValueError('initial brain matrix outside J domain; no silent projection')
@@ -182,8 +187,8 @@ def restore_course(a):
             if key.startswith(('tensor_','brain_write.','future_readout.','observation_action.',
                                'feedback_gate.','gaze_','view_uncertainty.','position_effect.',
                                'observation_moment.','observation_phase_')):opt.moments.pop(key)
-    if geometry_version<4:
-        affected=('brain_motor','brain_risk','motor_return.','eye_decay.','tensor_','observation_','gaze_','feedback_gate.','future_readout.','brain_write.','brain_duration.','brain_continue.','intent_drive.','view_uncertainty.','rec.','input_O','readout_W','extra_transfer.')
+    if geometry_version<5:
+        affected=('brain_motor','brain_risk','motor_return.','motor_logscale','physical_codec.','eye_decay.','tensor_','observation_','gaze_','feedback_gate.','future_readout.','brain_write.','brain_duration.','brain_continue.','intent_drive.','view_uncertainty.','rec.','input_O','readout_W','extra_transfer.')
         for key in list(opt.moments):
             if key.startswith(affected):opt.moments.pop(key)
     return m,h,opt

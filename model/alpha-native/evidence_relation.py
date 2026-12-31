@@ -3,7 +3,8 @@
 import math, torch
 from dataclasses import dataclass
 import torch.nn as nn
-import physical_prefix_codec as wire
+import physical_relation_codec as physical
+import time
 from shared_relation import SharedRelationAlpha
 from alpha import (
     unit,
@@ -18,6 +19,7 @@ from alpha import (
     rational_open_flow,
     bounded_relation_endpoint,
     rank_one_j_flow,
+    rank_one_j_endpoint,
     matrix_ball_margin,
 )
 
@@ -64,12 +66,14 @@ class PhysicalObservationPacket:
     precision_steps=(.25,.0625,0.)
     precision_costs=(.25,.5,1.)
 
-    def __init__(self,values,lengths,channel_valid=None):
+    def __init__(self,values,lengths,channel_valid=None,per_channel=False,source_data=None):
         if values.ndim!=3 or lengths.shape!=(values.shape[0],):
             raise ValueError('expected B,N,C observations and B valid lengths')
         if values.shape[1]<1 or bool(((lengths<0)|(lengths>values.shape[1])).any()):
             raise ValueError('invalid packet extent')
         self._values=values
+        self.per_channel=per_channel
+        self.source_data=source_data
         self.channel_valid=(torch.ones_like(values,dtype=torch.bool) if channel_valid is None else channel_valid.bool())
         if self.channel_valid.shape!=values.shape:raise ValueError("physical boundary shape mismatch")
         self.lengths=lengths
@@ -101,8 +105,9 @@ class PhysicalObservationPacket:
         relative=(self.positions[row,col]-pos[row,0])[:,None]
         denominator=region.sum(-1).to(self._values.dtype)
         zeros=self._values.new_zeros((len(center),self._values.shape[-1]))
-        mean=zeros.index_add(0,row,measured)/denominator.clamp_min(1)[:,None]
-        moment=zeros.index_add(0,row,measured*relative)/denominator.clamp_min(1)[:,None]
+        by_channel=zeros.index_add(0,row,mask.to(zeros)).clamp_min(1) if self.per_channel else denominator.clamp_min(1)[:,None]
+        mean=zeros.index_add(0,row,measured)/by_channel
+        moment=zeros.index_add(0,row,measured*relative)/by_channel
         physical_precision=(1/(1+4*precision)) if precision.is_floating_point() else self._values.new_tensor(self.precision_costs)[precision]
         cost=denominator*physical_precision
         return PhysicalObservation(mean,moment,pos,region,cost,phase,self.channel_valid)
@@ -703,7 +708,7 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
         temp=(1+v).sqrt()
         return torch.where(mask,(safe-mu)/temp,logits)
 
-    def adaptive_observe(self,h,packet,lengths,*,sample=False,budget=None,demonstration=None):
+    def adaptive_observe(self,h,packet,lengths,*,sample=False,budget=None,demonstration=None,explore_once=False,persistent=None):
         """One physical observation policy, including repeated and finer reads.
 
         The controller sees current eye/brain state, physical extent, coverage
@@ -726,18 +731,21 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
         cursor=torch.zeros(B,device=h.device,dtype=torch.long)
         tensor_mode=h.ndim==5 and hasattr(self,"observation_write")
         evaluation=h
-        def choose(logits,demonstrated=None):
-            actual_logits=self.exploratory_observation_logits(logits) if sample else logits
+        initial_working=h;h=h if persistent is None else persistent;initial_persistent=h
+        other_logps=[]
+        def choose(logits,demonstrated=None,sample_choice=None):
+            stochastic=sample if sample_choice is None else sample_choice
+            actual_logits=self.exploratory_observation_logits(logits) if stochastic else logits
             dist=torch.distributions.Categorical(logits=actual_logits)
-            if demonstrated is None:v=dist.sample() if sample else logits.argmax(-1)
+            if demonstrated is None:v=dist.sample() if stochastic else logits.argmax(-1)
             else:
                 v=torch.as_tensor(demonstrated,dtype=torch.long,device=logits.device).expand(logits.shape[0])
                 if bool((~torch.isfinite(logits.gather(1,v[:,None]))).any()):raise ValueError('illegal teacher action')
-            return v,dist.log_prob(v),dist.entropy()
-        def continuous(logits,shown,kind):
+            return v,dist.log_prob(v) if stochastic else logits[:,0]*0,dist.entropy()
+        def continuous(logits,shown,kind,stochastic):
             loc=logits[:,0];spread=torch.nn.functional.softplus(logits[:,1])+1e-3
             d=torch.distributions.Normal(loc,spread)
-            raw=d.sample() if sample else loc
+            raw=d.sample() if stochastic else loc
             if shown is not None:
                 # Historical explicitly requested mechanism demonstration only.
                 if kind=='extent':v=torch.as_tensor(shown,device=loc.device,dtype=loc.dtype).expand_as(loc)/2
@@ -745,7 +753,7 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
                 else:v=torch.as_tensor(shown,device=loc.device,dtype=loc.dtype).expand_as(loc)+1
                 return v,loc*0,loc*0
             v=raw.sigmoid() if kind!='dwell' else torch.nn.functional.softplus(raw)
-            return v,d.log_prob(raw),d.entropy()
+            return v,d.log_prob(raw) if stochastic else loc*0,d.entropy()
         for tick in range(budget):
             if bool(finished.all()):break
             alive=~finished
@@ -757,7 +765,10 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
             mode,extent,precision,dwell=raw.split(3,-1)
             # No coverage prerequisite for stopping. The policy may learn
             # to stop from real prediction improvement and physical cost.
-            act,lp,ent=choose(mode,shown.get('mode'));act=torch.where(alive,act,torch.full_like(act,2))
+            sample_mode=sample and (not explore_once or tick==0)
+            sample_args=sample and not explore_once
+            act,lp,ent=choose(mode,shown.get('mode'),sample_mode);act=torch.where(alive,act,torch.full_like(act,2))
+            task_Q=(-mode).sigmoid();observation_Q=torch.nn.functional.softplus(torch.stack((extent[:,2],precision[:,2],dwell[:,2]),-1))
             # Sequential next position is a neutral coordinate prior only;
             # it is independent of whether an address was ever observed.
             prior=pos.gather(1,cursor[:,None])
@@ -765,11 +776,11 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
             score,_,_=self.gaze_distribution(evaluation if tensor_mode else h,pos,safe,None if tensor_mode else prior)
             # Every valid physical location, including previously observed
             # locations, remains legal. The decision depends on current state.
-            center,loclp,locent=choose(score,shown.get('center'))
+            center,loclp,locent=choose(score,shown.get('center'),sample_args)
             if tensor_mode:
-                width,wlp,we=continuous(extent,shown.get('width'),'extent')
-                prec,plp,pe=continuous(precision,shown.get('precision'),'precision');prec=.25*prec
-                span,dlp,de=continuous(dwell,shown.get('stay'),'dwell')
+                width,wlp,we=continuous(extent,shown.get('width'),'extent',sample_args)
+                prec,plp,pe=continuous(precision,shown.get('precision'),'precision',sample_args);prec=.25*prec
+                span,dlp,de=continuous(dwell,shown.get('stay'),'dwell',sample_args)
                 radius=(width*lengths).round().long().clamp_min(0)
                 # A positive observation can consume fractional device time.
                 # Numerical device work is capped separately from decisions.
@@ -799,14 +810,18 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
                 observation=observation+self.position_effect(torch.cat((acquired.position,lengths.to(h.dtype).log1p()[:,None]),1))
                 if hasattr(self,'observation_write'):
                     try:
-                        updated,g,ev=self.observation_write(stepstate,observation,sample=sample,evaluation_context=evalstate,duration=dt) if tensor_mode else self.observation_write(stepstate,observation,sample=sample)
+                        updated,g,ev=self.observation_write(stepstate,observation,sample=sample_args,evaluation_context=evalstate,duration=dt) if tensor_mode else self.observation_write(stepstate,observation,sample=sample)
                     except FloatingPointError as exc:
                         if not tensor_mode:raise
                         numeric_faults.append(dict(tick=tick,event='observation',reason=str(exc)))
                         physical_truncated=physical_truncated|participating
                         break
-                    measurement.append(dict(**ev,active=participating,physical_mean=acquired.mean.detach(),physical_region=acquired.region.detach(),physical_phase=angle.detach(),physical_channel_valid=acquired.channel_valid,prior_state=evalstate if tensor_mode else stepstate,post_state=updated))
-                    wlp_sum=wlp_sum+ev['write_logp']*participating
+                    measurement.append(dict(**ev,active=participating,physical_mean=acquired.mean.detach(),physical_moment=acquired.ordered_moment.detach(),
+                        physical_position=acquired.position.detach(),physical_region=acquired.region.detach(),physical_phase=angle.detach(),
+                        physical_channel_valid=acquired.channel_valid,per_channel=source.per_channel,actual_duration=dt.detach(),
+                        actual_center=center.detach(),actual_radius=radius.detach(),actual_precision=prec.detach(),
+                        prior_persistent=stepstate,prior_state=evalstate if tensor_mode else stepstate,post_state=updated))
+                    wlp_sum=wlp_sum+ev['write_logp']*participating*int(sample_args)
                 else:updated,g=self.advance_with_gate(stepstate,observation)
                 updated=self.with_observation_phase(updated,angle+self.observation_phase_feedback(observation)*dt[:,None])
                 mask=participating.reshape(B,*([1]*(h.ndim-1)))
@@ -815,28 +830,37 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
                     evaluated=self.with_observation_phase(ev["evaluated_state"],angle+self.observation_phase_feedback(observation)*dt[:,None])
                     evalstate=torch.where(mask,evaluated,evalstate)
                 gate=torch.where(participating[:,None],g,gate)
+            think_written=torch.zeros(B,device=h.device,dtype=torch.bool);think_completed=torch.zeros_like(think_written);think_score=h.new_zeros(B);think_seconds=0.
             if bool(thinking.any()):
                 try:
-                    internally=self.think(evalstate,amplitude=span) if tensor_mode else self.think(h)
+                    started=time.perf_counter();internally=self.think(evalstate,amplitude=span) if tensor_mode else self.think(h)
+                    think_seconds=time.perf_counter()-started;think_completed=thinking
                 except FloatingPointError as exc:
                     if not tensor_mode:raise
                     numeric_faults.append(dict(tick=tick,event='internal',reason=str(exc)))
                     physical_truncated=physical_truncated|thinking
                 else:
-                    stepstate=torch.where(thinking.reshape(B,*([1]*(h.ndim-1))),internally,stepstate)
-                    if tensor_mode:evalstate=torch.where(thinking.reshape(B,1,1,1,1),internally,evalstate)
+                    if tensor_mode:
+                        write_logit=self.brain_write(torch.cat((self.brain_only_features(internally),h.new_zeros(B,48),h.new_zeros(B,1)),-1)).squeeze(-1)
+                        write=torch.bernoulli(write_logit.sigmoid()).bool() if sample_args else write_logit>0
+                        think_written=write&thinking
+                        think_score=torch.nn.functional.logsigmoid(torch.where(write,write_logit,-write_logit))*thinking*int(sample_args)
+                        stepstate=torch.where(think_written.reshape(B,1,1,1,1),internally,stepstate)
+                        evalstate=torch.where(thinking.reshape(B,1,1,1,1),internally,evalstate)
+                    else:stepstate=torch.where(thinking.reshape(B,*([1]*(h.ndim-1))),internally,stepstate)
             h=stepstate
             evaluation=evalstate if tensor_mode else h
             visits=visits+region.to(visits.dtype)
             cursor=torch.where(looking,(center+1).remainder(lengths.clamp_min(1)),cursor)
-            physical=acquired_cost+thinking.to(h.dtype)*.5
+            physical=acquired_cost+thinking.to(h.dtype)*span
             cost=cost+physical
-            logps.append((lp+wlp_sum+looking.to(lp.dtype)*(loclp+wlp+plp+dlp)+thinking.to(lp.dtype)*dlp*int(h.ndim==5 and isinstance(self,MultimodeCoupledAlpha)))*alive)
+            other_score=(wlp_sum+think_score+looking.to(lp.dtype)*(loclp+wlp+plp+dlp)+thinking.to(lp.dtype)*dlp*int(tensor_mode))*alive
+            other_logps.append(other_score);logps.append(lp*alive+other_score)
             gates.append(gate);trace.append(h)
-            actions.append(dict(measurements=measurement,mode=act,position=center,radius=radius,width=width,precision=prec,dwell=span,features=features,region=region,phase=angle,physical_cost=physical,look=looking,alive=alive,mode_logits=mode,entropy=(ent+looking*(locent+we+pe+de))*alive))
+            actions.append(dict(measurements=measurement,mode=act,position=center,radius=radius,width=width,precision=prec,dwell=span,features=features,region=region,phase=angle,physical_cost=physical,look=looking,alive=alive,mode_logits=mode,task_Q=task_Q,observation_Q=observation_Q,mode_sampled=sample_mode,think_written=think_written,think_completed=think_completed,think_seconds=think_seconds,entropy=(ent+looking*(locent+we+pe+de))*alive))
             finished=finished|((act==2)&alive)|physical_truncated
         states=torch.stack(trace,1) if trace else h[:,None][:,:0]
-        return dict(state=evaluation if tensor_mode else h,persistent_state=h,trace=states,actions=actions,logp=logps,cost=cost,visits=visits,finished=finished&~physical_truncated,gates=gates,physical_channel_valid=source.channel_valid,interrupted=~finished|physical_truncated,physical_truncated=physical_truncated,numeric_faults=numeric_faults)
+        return dict(state=evaluation if tensor_mode else h,persistent_state=h,trace=states,actions=actions,logp=logps,cost=cost,visits=visits,finished=finished&~physical_truncated,gates=gates,physical_channel_valid=source.channel_valid,interrupted=~finished|physical_truncated,physical_truncated=physical_truncated,numeric_faults=numeric_faults,other_logp=other_logps,initial_working=initial_working,initial_persistent=initial_persistent,source_data=source.source_data,source_values=source._values.detach(),source_lengths=lengths,source_per_channel=source.per_channel,encoding_seconds=getattr(source,'encoding_seconds',0.))
 
     def observe_packet(self,h,o,lengths,*,read=True):
         result=self.adaptive_observe(h,o,lengths)
@@ -1005,8 +1029,10 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         self.brain_write=nn.Linear(r+a+1,1)
         self.view_uncertainty=nn.Linear(r,a)
         self.intent_drive=nn.Linear(r+6,a,bias=False)
-        self.brain_motor=tparam(wire.WIRE,360,2,2,2)
-        self.brain_motor_bias=nn.Parameter(torch.zeros(wire.WIRE))
+        self.physical_codec=physical.PhysicalRelationCodec()
+        self.brain_motor=tparam(2*physical.HARDWARE,360,2,2,2)
+        self.brain_motor_bias=nn.Parameter(torch.zeros(2*physical.HARDWARE))
+        self.motor_logscale=nn.Parameter(torch.tensor(-1.5))
         self.brain_risk=tparam(1,360,2,2,2)
         self.brain_risk_bias=nn.Parameter(torch.zeros(()))
         self.brain_continue=nn.Linear(r,1)
@@ -1105,16 +1131,9 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         S=X.transpose(-1,-2)@X
         v=g-mv(S,g);v=v-(b*v).sum(-1,keepdim=True)*b
         b=unit(b+self.evidence_step.tanh()*v)
-        q=mv(X,b);r=target-q
-        if self.residual_transport_strength:r=innovation_residual(q,r,self.residual_transport_strength)
-        # Exposure from the full relation tensor is independent of phase norm.
-        fraction=-torch.expm1(-rate.abs())
-        # Every legal matrix, not merely Xb, belongs to the open matrix ball.
-        # Integrated rank-one J generator retains the complete domain.
-        # The rank-one half-rapidity expression is exactly the J exponential.
-        integrated=rate*r
-        integrated=integrated*(b.square().sum(-1,keepdim=True)>0).to(integrated)
-        return rank_one_j_flow(X,integrated,b)
+        # Preserve the previously selected endpoint semantics while the
+        # full legal J matrix domain is independently checked by the caller.
+        return rank_one_j_endpoint(X,target,b,rate,self.residual_transport_strength)
 
     def couple_brain(self,h,transfer=None,*,internal=False,time_scale=None,endogenous=None):
         eye=h[:,:120];b0=h[:,120:440];extra=h[:,440:]
@@ -1191,13 +1210,14 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         innovation=o.detach()-predicted
         surprise=(sigma.log()+.5*(innovation/sigma).square()).mean(-1,keepdim=True)
         seen=self.receive_eye(h,o,duration=duration,evaluation_context=context)
-        gate=self.transmission(seen) if transfer is None else torch.as_tensor(transfer,device=h.device,dtype=h.dtype)
+        decision_context=torch.cat((seen[:,:120],context[:,120:]),1)
+        gate=self.transmission(decision_context) if transfer is None else torch.as_tensor(transfer,device=h.device,dtype=h.dtype)
         message=self.eye_result(seen)*gate
         # The message can be computed/received without a durable write. Only
         # gated data (including its mismatch), never private raw eye content,
         # is supplied to the brain's write decision.
         delivered_error=(message-predicted*gate).square().mean(-1,keepdim=True)
-        logit=self.brain_write(torch.cat((self.brain_only_features(seen),message,delivered_error),-1))
+        logit=self.brain_write(torch.cat((self.brain_only_features(decision_context),message,delivered_error),-1))
         # A learned zero-write action remains physically possible. Whole
         # demonstration error provides dense policy credit even before any
         # complete expression succeeds.
@@ -1206,7 +1226,9 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
             # Only a stored actually executed choice, for differentiating
             # that historical branch. Never used in autonomous inference.
             write=torch.as_tensor(replay_write,device=h.device,dtype=torch.bool).reshape_as(logit)
-        exposure=torch.nn.functional.softplus(logit)
+        span=torch.as_tensor(duration,device=h.device,dtype=h.dtype)
+        if span.ndim==0:span=span.expand(len(h))
+        exposure=torch.nn.functional.softplus(logit)*span[:,None]
         # A temporary brain calculation receives the SELECTED eye message
         # even when persistent write is declined. No extra model, parameters,
         # state allocation in H, or access to raw unselected external data.
@@ -1233,15 +1255,42 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # Embedded step-doubling for genuinely state-dependent local fields.
         # Tolerance is numerical (relative norm), never a thinking criterion.
         def integrate(state,time,depth=0):
-            full=self.couple_brain(state,internal=True,time_scale=time)[0]
-            half=self.couple_brain(state,internal=True,time_scale=time/2)[0]
-            refined=self.couple_brain(half,internal=True,time_scale=time/2)[0]
-            error=(refined-full).detach().flatten(1).norm(dim=1)/(1+refined.detach().flatten(1).norm(dim=1))
-            if bool((error<=.005).all()):return refined
+            try:
+                full=self.couple_brain(state,internal=True,time_scale=time)[0]
+                half=self.couple_brain(state,internal=True,time_scale=time/2)[0]
+                refined=self.couple_brain(half,internal=True,time_scale=time/2)[0]
+                error=(refined-full).detach().flatten(1).norm(dim=1)/(1+refined.detach().flatten(1).norm(dim=1))
+                if bool((error<=.005).all()):return refined
+            except FloatingPointError:
+                if depth==6:raise
             if depth==6:raise FloatingPointError('numeric integration budget exhausted; not an autonomous stop')
             left=integrate(state,time/2,depth+1)
             return integrate(left,time/2,depth+1)
         return integrate(h,span)
+
+    def observation_value_loss(self,episode,*,task_loss,physical_loss=None,deterministic_continuation=True):
+        # Values correspond to the physically selected mode and actual return;
+        # never supervise an unexecuted alternative as if it happened.
+        terms=[]
+        for r in episode['actions']:
+            alive=r['alive'];mode=r['mode']
+            # Q^greedy only on fully deterministic continuation experiences
+            # (or the first actually exploratory decision and greedy remainder).
+            if not deterministic_continuation:continue
+            task=r['task_Q'].gather(1,mode[:,None]).squeeze(1)
+            row=(task-task.new_tensor(task_loss)).square()
+            if physical_loss is not None:
+                obs=r['observation_Q'].gather(1,mode[:,None]).squeeze(1)
+                row=row+(obs-obs.new_tensor(physical_loss)).square()
+            if bool(alive.any()):terms.append(row[alive].mean())
+        return torch.stack(terms).mean() if terms else episode['state'].sum()*0
+
+    def actual_task_observation_credit(self,episode,*,loss,prior):
+        # Direct actual return calibrates the mode Q. The sampled physical
+        # coordinates/range/precision/time/actual write are credited once.
+        score=episode.get('other_logp',[])
+        if not score:return episode['state'].sum()*0
+        return ((episode['state'].new_tensor(loss-prior))*torch.stack(score).sum(0)).mean()
 
     def predict_observation(self,h):
         return self.future_readout(self.brain_projection(h)[:,120:])
@@ -1271,22 +1320,23 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
             for m in step.get('measurements',()):
                 if bool(m['active'].any()):yield m
 
-    def predict_measured_region(self,state,region,phase,channel_valid=None):
+    def predict_measured_region(self,state,region,phase,channel_valid=None,per_channel=False):
         positions=torch.arange(region.shape[1],device=state.device,dtype=state.dtype)
         p=self.forecast_physical_field(state,positions).reshape(len(state),len(positions),24,2)
         if channel_valid is not None:p=p*channel_valid.reshape_as(p).to(p)
         u=torch.stack((phase.cos(),phase.sin()),-1)
         y=((p*u[:,None]).sum(-1,keepdim=True)*u[:,None]).flatten(2)
         if channel_valid is not None:y=y*channel_valid.to(y)
-        return (y*region[:,:,None]).sum(1)/region.sum(1).clamp_min(1)[:,None]
+        divisor=(region[:,:,None]&channel_valid).sum(1).clamp_min(1) if per_channel and channel_valid is not None else region.sum(1).clamp_min(1)[:,None]
+        return (y*region[:,:,None]).sum(1)/divisor
 
     def conditional_evidence_record(self,m):
         target=m['physical_mean'].detach()
         region=m['physical_region'];phase=m['physical_phase']
         channel_valid=m.get("physical_channel_valid")
-        before=self.predict_measured_region(m['prior_state'],region,phase,channel_valid)
-        after=self.predict_measured_region(m['evaluated_state'],region,phase,channel_valid)
-        retained=self.predict_measured_region(m['post_state'],region,phase,channel_valid)
+        before=self.predict_measured_region(m['prior_state'],region,phase,channel_valid,m.get("per_channel",False))
+        after=self.predict_measured_region(m['evaluated_state'],region,phase,channel_valid,m.get("per_channel",False))
+        retained=self.predict_measured_region(m['post_state'],region,phase,channel_valid,m.get("per_channel",False))
         mask=m['active']
         observed_channels=(region[:,:,None]&channel_valid).any(1) if channel_valid is not None else torch.ones_like(target,dtype=torch.bool)
         def masked_error(pred):return ((pred-target).square()*observed_channels).sum(-1)/observed_channels.sum(-1).clamp_min(1)
@@ -1333,7 +1383,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # Actual prediction improvement on selected physical directions is
         # a learning outcome in its own right. Average, not a per-look bonus.
         # Whole-field effect remains a separate end-to-end observation score.
-        credit=(((terminal-prior).detach()-local_gain)*torch.stack(episode['logp']).sum(0)).mean() if episode['logp'] else zero
+        credit=(((terminal-prior).detach()-local_gain)*torch.stack(episode.get('other_logp',episode['logp'])).sum(0)).mean() if episode.get('other_logp',episode['logp']) else zero
         return dict(loss=direct,whole_loss=terminal.mean(),local_loss=direct,
                     prior=prior,terminal=terminal,credit=credit,information=information,
                     observed=observed,evidence=rows)
@@ -1367,33 +1417,86 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         x=torch.cat(vectors);rank=int(torch.linalg.matrix_rank(x-x.mean(0)))
         return dict(sources=sources,measurements=len(x),distinct_rank=rank)
 
+    def replay_actual_episode(self,episode,*,initial=None,persistent_initial=None):
+        persistent=episode['initial_persistent'].detach() if persistent_initial is None else persistent_initial
+        evaluation=episode['initial_working'].detach() if initial is None else initial
+        if episode.get('source_data') is not None:source=self.physical_source_packet(episode['source_data'],evaluation)
+        else:source=PhysicalObservationPacket(episode['source_values'],episode['source_lengths'],episode['physical_channel_valid'],per_channel=episode['source_per_channel'])
+        measurements=[];risks=[];visits=torch.zeros_like(source.index);cost=evaluation.new_zeros(len(evaluation))
+        for r in episode['actions']:
+            coverage=((visits>0)&source.valid).sum(-1).to(evaluation.dtype)/source.lengths.clamp_min(1)
+            meta=torch.stack((coverage,cost.log1p(),source.lengths.to(evaluation.dtype).log1p()/8),-1)
+            z=self.observation_action(torch.cat((self.observation_features(evaluation),meta),-1))
+            mode,extent,precision,dwell=z.split(3,-1)
+            risks.append(dict(task_Q=(-mode).sigmoid(),observation_Q=torch.nn.functional.softplus(torch.stack((extent[:,2],precision[:,2],dwell[:,2]),-1)),mode=r['mode'],alive=r['alive']))
+            for m in r['measurements']:
+                active=m['active'];dt=m['actual_duration'];angle=m['physical_phase']
+                acquired=source.acquire(m['actual_center'],m['actual_radius'],m['actual_precision'],active,angle)
+                obs=acquired.mean+self.observation_moment(acquired.ordered_moment)+self.position_effect(torch.cat((acquired.position,source.lengths.to(evaluation.dtype).log1p()[:,None]),1))
+                updated,gate,ev=self.observation_write(persistent,obs,evaluation_context=evaluation,duration=dt,replay_write=m['write'])
+                actual_angle=angle+self.observation_phase_feedback(obs)*dt[:,None]
+                mask=active.reshape(len(active),1,1,1,1)
+                predicted=ev['evaluated_state']
+                measurements.append(dict(**ev,active=active,physical_mean=acquired.mean.detach(),physical_region=acquired.region,physical_phase=angle,
+                    physical_channel_valid=acquired.channel_valid,per_channel=source.per_channel,prior_state=evaluation,post_state=updated))
+                persistent=torch.where(mask,self.with_observation_phase(updated,actual_angle),persistent)
+                evaluation=torch.where(mask,self.with_observation_phase(predicted,actual_angle),evaluation)
+            thinking=r.get('think_completed',(r['mode']==1)&r['alive'])
+            if bool(thinking.any()):
+                nxt=self.think(evaluation,r['dwell'])
+                evaluation=torch.where(thinking.reshape(len(thinking),1,1,1,1),nxt,evaluation)
+                persistent=torch.where(r['think_written'].reshape(len(thinking),1,1,1,1),nxt,persistent)
+            visits=visits+r['region'].to(visits.dtype);cost=cost+r['physical_cost']
+        return dict(state=evaluation,persistent_state=persistent,measurements=measurements,actions=risks)
+
     def verified_evidence_replay(self,episodes):
-        """Finite update check on already actually acquired sources only.
-        Stored branch choices are observations of the learner, not teacher
-        prescribed optimal actions. Returns absolute and pair-difference
-        losses from the current shared native conditional operation.
-        """
-        rows=[];pred=[];masks=[]
+        rows=[]
         for ep in episodes:
-            for m in self.actual_measurements(ep):
-                active=m['active'];h=m['prior_state'].detach()[active]
-                _,_,ev=self.observation_write(h,m['observed_signal'][active],
-                                               replay_write=m['write'][active])
-                y=self.predict_measured_region(ev['evaluated_state'],m['physical_region'][active],m['physical_phase'][active],m['physical_channel_valid'][active] if m.get("physical_channel_valid") is not None else None)
-                rows.append(m['physical_mean'][active]);pred.append(y)
-                mask=m.get('physical_channel_valid')
-                masks.append((m['physical_region'][active,:,None]&mask[active]).any(1) if mask is not None else torch.ones_like(y,dtype=torch.bool))
-        if not rows:raise ValueError('cannot verify an update without actual acquired evidence')
-        actual=torch.cat(rows);y=torch.cat(pred);valid=torch.cat(masks)
-        count=valid.sum(-1).clamp_min(1)
-        absolute=(((y-actual).square()*valid).sum(-1)/count/(1+(actual.square()*valid).sum(-1)/count)).mean()
-        pair_mask=valid[:,None,:]&valid[None,:,:]
-        count2=pair_mask.sum(-1).clamp_min(1)
-        pair_indices=torch.triu(torch.ones(len(y),len(y),device=y.device,dtype=torch.bool),diagonal=1)&pair_mask.any(-1)
-        truth=actual[:,None]-actual[None,:];diff=y[:,None]-y[None,:]-truth
-        pair_values=((diff.square()*pair_mask).sum(-1)/count2)/(1+(truth.square()*pair_mask).sum(-1)/count2)
-        pair=pair_values[pair_indices].mean() if bool(pair_indices.any()) else absolute*0.
-        return torch.stack((absolute,pair))
+            replay=self.replay_actual_episode(ep)
+            rows.extend(self.conditional_evidence_record(m) for m in replay['measurements'] if bool(m['active'].any()))
+        if not rows:raise ValueError('no actually acquired evidence for finite replay')
+        absolute=torch.stack([r['posterior'].mean() for r in rows]).mean()
+        group=dict(loss=absolute,evidence=rows)
+        diff=self.physical_distinction_loss([group])
+        return torch.stack((absolute,diff))
+
+    @torch.no_grad()
+    def recovered_source_from_actual_observations(self,episode,index=0):
+        """Teacher-side audit only. Invert actual measured local signals
+        where physically distinguishable; never add these recovered bytes to H.
+        Each selected lane must correspond to one specific physical pair.
+        """
+        if episode.get('source_data') is None:return None
+        n=int(episode['source_lengths'][index]);observations=[[] for _ in range(n)]
+        if not n:return None
+        for r in self.actual_measurements(episode):
+            if not bool(r['active'][index]):continue
+            reg=r['physical_region'][index]
+            for lane in range(24):
+                positions=reg.nonzero().flatten()
+                positions=positions[positions.remainder(24)==lane]
+                if len(positions)!=1:continue
+                j=int(positions[0]);phi=r['physical_phase'][index,lane]
+                meas=r['physical_mean'][index,2*lane:2*lane+2]
+                prec=r['actual_precision'][index]
+                delta=float(prec) if prec.is_floating_point() else PhysicalObservationPacket.precision_steps[int(prec)]
+                observations[j].append((phi,meas,delta))
+        if any(not x for x in observations):return None
+        like=episode['state'];levels=(2*torch.arange(4,device=like.device,dtype=like.dtype)/3-1)
+        x,y=torch.meshgrid(levels,levels,indexing='ij');v=torch.stack((x.flatten(),y.flatten()),-1)
+        angles=self.physical_codec.angles(n,v);restored=[]
+        for j,rows in enumerate(observations):
+            c,s=angles[j].cos(),angles[j].sin()
+            candidates=physical.GAMMA*torch.stack((c*v[:,0]-s*v[:,1],s*v[:,0]+c*v[:,1]),-1)
+            allowed=torch.ones(len(v),device=like.device,dtype=torch.bool)
+            for phi,meas,delta in rows:
+                u=torch.stack((phi.cos(),phi.sin()))
+                predicted=(candidates@u)[:,None]*u
+                allowed&=((predicted-meas).abs()<=delta/2+2e-6).all(-1)
+            if int(allowed.sum())!=1:return None
+            restored.append(candidates[allowed][0])
+        try:return self.physical_codec.decode(torch.stack(restored),2*n,{'format':'utf8'})
+        except (ValueError,UnicodeError):return None
 
     def brain_only_features(self,h):
         return torch.einsum('bixyz,rixyz->br',h[:,120:],self.tensor_feedback[:,120:])
@@ -1412,14 +1515,22 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         intent=self.couple_brain(h,internal=True,time_scale=span,endogenous=drive)[0]
         return intent,world,goal,other
 
-    def physical_text_packet(self,texts,like):
-        values,lengths,_=wire.packet(texts,like)
-        return values,lengths
+    def physical_source_packet(self,sources,like):
+        start=time.perf_counter();values,lengths,mask=self.physical_codec.field(sources,like)
+        packet=PhysicalObservationPacket(values,lengths,mask,per_channel=True,source_data=list(sources))
+        packet.encoding_seconds=time.perf_counter()-start
+        return packet
 
-    def observe_text(self,h,texts,*,sample=False,budget=None):
-        values,lengths,mask=wire.packet(texts,h)
-        source=PhysicalObservationPacket(values,lengths,mask)
-        return self.adaptive_observe(h,source,lengths,sample=sample,budget=budget)
+    def physical_text_packet(self,texts,like):
+        packet=self.physical_source_packet(texts,like)
+        return packet._values,packet.lengths
+
+    def observe_text(self,h,texts,*,sample=False,budget=None,explore_once=False,persistent=None):
+        packet=self.physical_source_packet(texts,h)
+        return self.adaptive_observe(h,packet,packet.lengths,sample=sample,budget=budget,explore_once=explore_once,persistent=persistent)
+
+    def observe_source(self,h,sources,*,sample=False,budget=None,explore_once=False,persistent=None):
+        return self.observe_text(h,sources,sample=sample,budget=budget,explore_once=explore_once,persistent=persistent)
 
     def motor_signal(self,intent,slots):
         """Render the brain's intended outgoing field simultaneously at physical
@@ -1427,7 +1538,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         token distribution or writable language state is visible here."""
         if slots<1:raise ValueError('a positive physical capacity is required')
         x=intent[:,120:].reshape(len(intent),1440,2)
-        w=self.brain_motor.reshape(wire.WIRE,1440,2)
+        w=self.brain_motor.reshape(2*physical.HARDWARE,1440,2)
         j=torch.arange(1440,device=x.device,dtype=x.dtype)
         freq=math.pi*torch.exp(-math.log(1024.)*(j/1439.))
         phase=torch.arange(slots,device=x.device,dtype=x.dtype)[:,None]*freq
@@ -1436,58 +1547,64 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         q=x[:,:,0,None]*w[:,:,1].T-x[:,:,1,None]*w[:,:,0].T
         return torch.einsum('lk,bko->blo',c,p)+torch.einsum('lk,bko->blo',d,q)+self.brain_motor_bias
 
-    @staticmethod
-    def motor_target(text,like):
-        return wire.target(text,like)[0]
+    def motor_target(self,text,like):
+        return self.physical_codec.encode(text)[0].flatten().to(like)
 
-    @staticmethod
-    def demonstration_packet(text,like):
-        return wire.drive_packet(text,like)
+    def demonstration_packet(self,text,like):
+        return self.physical_codec.packet(text)
 
-    @staticmethod
-    def choose_motor_bits(signal,*,sample=False):
-        if signal.ndim!=2 or signal.shape[1]!=wire.WIRE:raise ValueError('invalid motor signal')
-        if not bool(torch.isfinite(signal).all()):raise FloatingPointError('nonfinite physical motor command')
-        return torch.bernoulli(signal.sigmoid()).bool() if sample else signal>0
-
-    transduce_motor=staticmethod(wire.transduce)
-
-    def utterance_rate(self,root,intent,signal):
-        # Size diagnostic, not a Poisson decoder. Every hazard is emitted
-        # from the same intent before a single physical symbol is sent.
-        neutral=self.couple_brain(intent,internal=True,endogenous=signal.new_zeros(1,48))[0]
-        potential=self.whole_risk(root,intent)
-        natural=self.whole_risk(root,neutral)
-        rate=signal[:,0].sigmoid().cumprod(0).sum()
-        return rate,potential,natural
+    def transduce_motor(self,wave):
+        return self.physical_codec.transduce(wave)
 
     def choose_expression_packet(self,root,intent,signal,*,sample=False):
-        rate,potential,natural=self.utterance_rate(root,intent,signal)
-        # The brain chooses the complete waveform simultaneously; mouth only
-        # parses the actual Boolean boundary and payload. No character search.
-        bits=self.choose_motor_bits(signal,sample=sample)
-        count=wire.boundary(bits)[0]
-        return bits,rate,signal.new_tensor(count),potential,natural
+        # Nonempty is conditional on the ONE actual execution decision,
+        # not an instruction to intervene. All boundaries and real values
+        # are produced in parallel from J, before sending any physical data.
+        cont=signal[:,:physical.HARDWARE].flatten()
+        loc=signal[:,physical.HARDWARE:].flatten()
+        if sample:
+            present=torch.bernoulli(cont.sigmoid()).bool()
+            scale=torch.nn.functional.softplus(self.motor_logscale)+1e-4
+            dist=torch.distributions.Normal(loc,scale);raw=dist.sample()
+        else:
+            present=cont>0;raw=loc
+        present=present.clone();present[0]=True
+        ends=(~present).nonzero().flatten();n=int(ends[0]) if len(ends) else len(present)
+        ended=bool(len(ends))
+        values=raw[:n].tanh()
+        rate=1+cont[1:].sigmoid().cumprod(0).sum()
+        score=[]
+        if sample:
+            end=n+int(ended)
+            if end>1:score.append(-torch.nn.functional.binary_cross_entropy_with_logits(cont[1:end],present[1:end].to(cont),reduction='sum'))
+            score.append(dist.log_prob(raw)[:n].sum())
+        return dict(values=values,length=n,ended=ended,meta={'format':'utf8'},version=int(self.physical_codec.version_counter)),rate,score
 
     def intent_potential_loss(self,*args,**kwargs):
-        raise RuntimeError('Teacher success is not a label on the student intention; use verified actual event outcomes')
+        raise RuntimeError('Teacher success cannot be a label on private student intention')
 
-    def motor_efference(self,bits,n,ended,dtype):
-        n,tail,_,_=wire.boundary(bits)
-        mask=torch.ones((n,wire.FRAME),device=bits.device,dtype=torch.bool)
-        if n:mask[-1,tail:]=False
-        frames,_=wire.frame_field(bits[:n,1:25].to(dtype),mask)
-        return frames
+    def motor_efference(self,wave):
+        values=wave['values'][:int(wave['length'])]
+        n=(len(values)+physical.HARDWARE-1)//physical.HARDWARE
+        pad=torch.nn.functional.pad(values,(0,n*physical.HARDWARE-len(values)))
+        return pad.reshape(n,physical.HARDWARE)
 
-    def motor_branch(self,root,intent,bits,n=None,ended=None):
-        frames=self.motor_efference(bits,n,ended,root.dtype)
-        neutral=self.couple_brain(intent,internal=True,endogenous=root.new_zeros(1,48))[0]
-        acted=intent
+    def motor_branch(self,root,intent,wave,n=None,ended=None):
+        frames=self.motor_efference(wave)
+        neutral=intent;acted=intent
         for j,frame in enumerate(frames):
-            pos=frame.new_tensor([[2*j/max(len(frames)-1,1)-1,math.log1p(len(frames))]])
+            pos=frame.new_tensor([[2*j/max(len(frames)-1,1)-1,math.log1p(int(wave['length']))]])
             drive=self.motor_return(frame[None])+self.position_effect(pos)
+            # Identical physical evaluation clock in both branches.
+            neutral=self.couple_brain(neutral,internal=True,endogenous=root.new_zeros(1,48))[0]
             acted=self.couple_brain(acted,internal=True,endogenous=drive)[0]
-        return (acted if len(frames) else neutral),neutral
+        # Physical event ending/interruption outcome has its explicit public
+        # boundary, not an imagined successful decoded string.
+        end=root.new_tensor([[float(wave['ended']),math.log1p(int(wave['length']))]])
+        natural_end=root.new_tensor([[1.,math.log1p(int(wave['length']))]])
+        neutral=self.couple_brain(neutral,internal=True,endogenous=root.new_zeros(1,48))[0]
+        acted=self.couple_brain(acted,internal=True,endogenous=self.position_effect(end))[0] if len(frames) else neutral
+        return acted,neutral
 
     def whole_risk(self,commit,state):
         # Original commitment is shared by all compared futures. Values
@@ -1498,14 +1615,13 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
     def expression_candidate(self,h,slots,*,sample=False):
         intent,world,goal,other=self.form_expression_intent(h)
         signal=self.motor_signal(intent,slots)[0]
-        bits,rate,count,potential,intent_natural=self.choose_expression_packet(h,intent,signal,sample=sample)
-        txt,ended,valid,bits=self.transduce_motor(bits)
-        acted,baseline=self.motor_branch(h,intent,bits,int(count),ended)
+        wave,rate,score=self.choose_expression_packet(h,intent,signal,sample=sample)
+        txt,ended,valid,_=self.transduce_motor(wave)
+        acted,baseline=self.motor_branch(h,intent,wave)
         rn=self.whole_risk(h,baseline);ra=self.whole_risk(h,acted)
-        cont=self.brain_continue(self.brain_only_features(h))
         return dict(intent=intent,world=world,goal=goal,other=other,signal=signal,
-                    text=txt,ended=ended,valid=valid,bits=bits,acted=acted,
-                    baseline=baseline,natural_risk=rn,action_risk=ra,continue_value=cont,rate=rate,count=count,intent_risk=potential,intent_natural=intent_natural)
+                    text=txt,ended=ended,valid=valid,wave=wave,acted=acted,baseline=baseline,
+                    natural_risk=rn,action_risk=ra,rate=rate,proposal_score=score)
 
     def prospective_action_state(self,h,action_directions):
         prospective=h
@@ -1515,56 +1631,44 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
 
     def expression_demonstration_loss(self,h,text,*,intent=None):
         if intent is None:intent=self.form_expression_intent(h)[0]
-        data,mask,L=wire.target(text,h);n=len(data)
-        z=self.motor_signal(intent,n+1)[0]
-        cost=torch.nn.functional.binary_cross_entropy_with_logits
-        # Positive survival lines and independent ending line, summed NLL
-        # (not mixed with the 24 data lines). Tail is a separate physical fact.
-        boundary=torch.nn.functional.softplus(-z[:n,0]).sum()+torch.nn.functional.softplus(z[n,0])
-        payload=cost(z[:n,1:25][mask],data[mask]) if n else z.sum()*0
-        tail=cost(z[n-1,25:],wire.drive_packet(text,h)[n-1,25:].to(z)) if n else z.sum()*0
-        return boundary+payload+tail
+        data=self.motor_target(text,h);L=data.numel()
+        if not L:return intent.sum()*0
+        # Empty action is trained by real intervention results, not by
+        # forcing a physically empty conditional nonempty proposal.
+        slots=(L+1+physical.HARDWARE-1)//physical.HARDWARE
+        z=self.motor_signal(intent,slots)[0]
+        cont=z[:,:physical.HARDWARE].flatten();out=z[:,physical.HARDWARE:].flatten().tanh()
+        boundary=torch.nn.functional.softplus(-cont[1:L]).sum()+torch.nn.functional.softplus(cont[L])
+        return boundary+(out[:L]-data).square().mean()
 
     def whole_demonstration_coordinates(self,h,text,*,intent=None):
         if intent is None:intent=self.form_expression_intent(h)[0]
-        data,mask,L=wire.target(text,h);n=len(data)
-        z=self.motor_signal(intent,n+1)[0]
-        rate=z[:,0].sigmoid().cumprod(0).sum()
-        return dict(data=z[:n,1:25],target=data,rate=rate,length=n,mask=mask)
+        data=self.motor_target(text,h);L=data.numel()
+        slots=max(1,(L+1+physical.HARDWARE-1)//physical.HARDWARE)
+        z=self.motor_signal(intent,slots)[0]
+        c=z[:,:physical.HARDWARE].flatten();v=z[:,physical.HARDWARE:].flatten().tanh()
+        return dict(data=v[:L],target=data,rate=1+c[1:].sigmoid().cumprod(0).sum(),length=L)
 
     @staticmethod
     def joint_distinction_loss(records):
-        """Shared native action must explain DIFFERENT verified outcomes.
-        Compare physical bit differences at common actually demonstrated
-        positions. No semantic labels, no hidden-state similarity or
-        absolute per-sample memory. Return mean loss and individual credit.
-        A common logit displacement cancels exactly in pair contrasts."""
-        if not records:raise ValueError('empty verified teaching group')
-        exemplar=records[0]['rate']
-        data=[exemplar*0 for _ in records];pairs=[]
-        for i in range(len(records)):
-            a=records[i]
-            for j in range(i):
-                b=records[j];n=min(a['length'],b['length']);terms=[]
+        if not records:raise ValueError('no actual teaching records')
+        zero=records[0]['rate']*0.;pairs=[];credit=[zero for _ in records]
+        for i,a in enumerate(records):
+            for j,b in enumerate(records[:i]):
+                terms=[];n=min(a['length'],b['length'])
                 if n:
-                    diff=a['target'][:n]-b['target'][:n]
-                    mask=(diff!=0)&a.get("mask",torch.ones_like(a["target"],dtype=torch.bool))[:n]&b.get("mask",torch.ones_like(b["target"],dtype=torch.bool))[:n]
-                    if bool(mask.any()):
-                        margin=(a['data'][:n]-b['data'][:n])*diff
-                        terms.append(torch.nn.functional.softplus(-margin[mask]).mean())
-                if a['length']!=b['length']:
-                    sign=1. if a['length']>b['length'] else -1.
-                    gap=sign*(a['rate'].clamp_min(1e-8).log()-b['rate'].clamp_min(1e-8).log())
-                    terms.append(torch.nn.functional.softplus(-gap))
+                    d=a['target'][:n]-b['target'][:n]
+                    if bool((d.detach()!=0).any()):
+                        terms.append(((a['data'][:n]-b['data'][:n]-d).square().mean())/(1+d.square().mean()))
+                # No contrast with empty proposals: actual no-action risk is
+                # separately learned. Length is actual ordered data length.
+                if a['length'] and b['length'] and a['length']!=b['length']:
+                    sign=1 if a['length']>b['length'] else -1
+                    terms.append(torch.nn.functional.softplus(-sign*(a['rate'].log()-b['rate'].log())))
                 if terms:
-                    cost=torch.stack(terms).mean()
-                    pairs.append(cost)
-                    for k in (i,j):data[k]=data[k]+cost
-        if not pairs:return exemplar*0,torch.stack(data)
-        # If per-row policy terms are subsequently averaged, this factor
-        # gives exactly the derivatives of the group mean over valid pairs.
-        per=torch.stack(data)*len(records)/len(pairs)
-        return torch.stack(pairs).mean(),per
+                    v=torch.stack(terms).mean();pairs.append(v);credit[i]=credit[i]+v;credit[j]=credit[j]+v
+        if not pairs:return zero,torch.stack(credit)
+        return torch.stack(pairs).mean(),torch.stack(credit)*len(records)/len(pairs)
 
     def measured_expression_loss(self,root,action_state,*,observed_loss):
         # No hypothetical branch labels. Use one measured continuation at a
@@ -1590,7 +1694,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         final reply of an episode can be sensed and returned to its caller."""
         h=plan['_state']
         if not text:return {'state':h,'finished':torch.zeros(1,device=h.device,dtype=torch.bool),'actions':[]}
-        return self.observe_text(h,[text],sample=sample,budget=budget)
+        return self.observe_text(h,[text],sample=sample,budget=budget,persistent=plan.get('_persistent',h))
 
     def learn_from_paired_paths(self,short,long,*,short_loss,long_loss,
                                 short_work,long_work,same_visible_history,goal_unchanged):
@@ -1706,7 +1810,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
 
     def deliberate(self,h,*,compute_limit=16,sample=False):
         if len(h)!=1 or compute_limit<0:raise ValueError('invalid deliberation request')
-        policy=[];clock=[];states=[];self.last_numeric_fault=None
+        policy=[];clock=[];states=[];self.last_numeric_fault=None;self.last_thought_spans=[]
         for steps in range(compute_limit+1):
             adv=self.brain_continue(self.brain_only_features(h)).squeeze()
             go=bool(torch.bernoulli(adv.sigmoid()).item()) if sample else bool(adv.item()>0)
@@ -1714,7 +1818,8 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
             clock.append(adv);states.append(h)
             if not go or steps==compute_limit:return h,steps,go,policy,clock,states
             span=torch.nn.functional.softplus(self.brain_duration(self.brain_only_features(h)))
-            try:h=self.think(h,span)
+            try:
+                h=self.think(h,span);self.last_thought_spans.append(span.detach())
             except FloatingPointError as exc:
                 self.last_numeric_fault=str(exc)
                 return h,steps,True,policy,clock,states
@@ -1731,51 +1836,45 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         if actual.shape!=result['prediction'].shape:raise ValueError('incompatible physical outcome')
         return (result['prediction']-actual.detach()).square().mean()
 
-    def plan_expression(self,h,*,max_actions,compute_limit=16,sample=False):
-        """Self-selected latent computation, one whole motor command per
-        state, no language search. A safety interruption is not voluntary
-        silence or task completion. Counters distinguish actual native steps."""
-        if len(h)!=1 or max_actions<1 or compute_limit<0:raise ValueError('bad physical resource limit')
+    def plan_expression(self,h,*,max_actions,compute_limit=16,sample=False,persistent=None):
+        if len(h)!=1 or max_actions<1 or compute_limit<0:raise ValueError('invalid physical resource limit')
+        durable=h if persistent is None else persistent
         h,steps,wants_think,policy,clock,thought_states=self.deliberate(h,compute_limit=compute_limit,sample=sample)
-        if wants_think:
-            world,goal=self.world_intent_prediction(h)
+        def interruption(reason):
             return dict(ids=[],text='',stopped=False,intervened=False,transport_valid=True,interrupted=True,
-                        world=world[0].detach().tolist(),goal=goal[0].detach().tolist(),
-                        participant=self.predict_participant_intention(h)[0].detach().tolist(),
-                        forecast=world[0].detach().tolist(),thoughts=steps,score=None,numeric_fault=self.last_numeric_fault,_state=h,_decision=h,_policy=policy,_clock=clock,_trajectory=thought_states)
+                        thoughts=steps,score=None,numeric_fault=reason,_state=h,_persistent=durable,_decision=h,_policy=policy,_clock=clock,_trajectory=thought_states,_thought_spans=list(self.last_thought_spans))
+        if wants_think:return interruption(self.last_numeric_fault)
         try:c=self.expression_candidate(h,max_actions,sample=sample)
-        except FloatingPointError as exc:
-            return dict(ids=[],text='',stopped=False,intervened=False,transport_valid=True,interrupted=True,
-                        thoughts=steps,score=None,numeric_fault=str(exc),_state=h,_decision=h,_policy=policy,_clock=clock,_trajectory=thought_states)
-        gain=c['natural_risk']-c['action_risk']
-        interrupted=False
-        # One action decision: the brain's planned extent, modulated by its
-        # predicted intended-effect advantage. No separate hard gate that
-        # vetoes its physical attempts when current speech is imperfect.
-        n,tail,ended,physical_valid=wire.boundary(c['bits'])
+        except FloatingPointError as exc:return interruption(str(exc))
+        gain=(c['natural_risk']-c['action_risk']).squeeze()
+        actual_prob=(gain/(1+gain.detach().square()).sqrt()).sigmoid()
+        executes=bool(torch.bernoulli(actual_prob).item()) if sample else bool(gain.detach()>0)
         if sample:
-            z=c['signal'];bits=c['bits'];end=n+int(ended)
-            policy.append(-torch.nn.functional.binary_cross_entropy_with_logits(z[:end,0],bits[:end,0].to(z),reduction='sum'))
-            if n:
-                mask=torch.ones((n,wire.FRAME),device=z.device,dtype=torch.bool);mask[-1,tail:]=False
-                policy.append(-torch.nn.functional.binary_cross_entropy_with_logits(z[:n,1:25][mask],bits[:n,1:25][mask].to(z),reduction='sum'))
-                policy.append(-torch.nn.functional.binary_cross_entropy_with_logits(z[n-1,25:],bits[n-1,25:].to(z),reduction='sum'))
-        executes=n>0
-        if executes:
-            text=c['text'];finished=c['ended'];state=c['acted']
-            effect=self.predict_actual_action_outcome(state,c['baseline'])
-        else:
-            text='';finished=c['ended'];state=c['baseline']
-            effect=torch.zeros_like(c['world'])
+            # This is the only whether-to-intervene choice, based on risk of
+            # the actual full proposal. The proposed physical action itself
+            # also receives its actual whole-episode policy score.
+            policy.extend(c['proposal_score'])
+            policy.append(torch.nn.functional.logsigmoid((gain if executes else -gain)/(1+gain.detach().square()).sqrt()))
+        wave=c['wave'];state=c['acted'] if executes else c['baseline']
+        text=c['text'] if executes else '';finished=c['ended'] if executes else True
+        # Actual action creates a working state; its persistent storage
+        # is itself a decision, not automatic promotion of earlier temporary info.
+        msg=self.motor_return(self.motor_efference(wave)[0:1]) if executes and len(self.motor_efference(wave)) else h.new_zeros(1,48)
+        write_logit=self.brain_write(torch.cat((self.brain_only_features(state),msg,h.new_zeros(1,1)),-1))
+        write=torch.bernoulli(write_logit.sigmoid()).bool() if sample else write_logit>0
+        if sample:policy.append(torch.nn.functional.logsigmoid(torch.where(write,write_logit,-write_logit)).squeeze())
+        durable=torch.where(write.reshape(1,1,1,1,1),state,durable)
         response=self.communicative_effect(state).sigmoid()[0]
-        return dict(ids=wire.encode_bits(text),physical_frames=n,text=text,stopped=finished,intervened=executes,
+        effect=self.predict_actual_action_outcome(state,c['baseline']) if executes else torch.zeros_like(c['world'])
+        return dict(ids=[],physical_length=wave['length'] if executes else 0,text=text,stopped=finished,intervened=executes,
                     understood_forecast=float(response[0].detach()),complete_forecast=float(response[1].detach()),
-                    transport_valid=c['valid'] if executes else True,
-                    interrupted=interrupted or (executes and not c['ended']),
-                    world=c['world'][0].detach().tolist(),goal=c['goal'][0].detach().tolist(),
-                    participant=c['other'][0].detach().tolist(),forecast=(c['world']+effect)[0].detach().tolist(),
-                    natural_risk=float(c['natural_risk'].detach()),action_risk=float(c['action_risk'].detach()),
-                    thoughts=steps,score=float(gain.detach()),intended_gain=float((c['intent_natural']-c['intent_risk']).detach()),extent=float(c['rate'].detach()),_state=state,_decision=h,_policy=policy,_clock=clock,_trajectory=thought_states)
+                    transport_valid=c['valid'] if executes else True,interrupted=bool(executes and not finished),
+                    world=c['world'][0].detach().tolist(),goal=c['goal'][0].detach().tolist(),participant=c['other'][0].detach().tolist(),
+                    forecast=(c['world']+effect)[0].detach().tolist(),natural_risk=float(c['natural_risk'].detach()),
+                    action_risk=float(c['action_risk'].detach()),thoughts=steps,score=float(gain.detach()),
+                    extent=float(c['rate'].detach()),persistent_write=bool(write),
+                    _state=state,_persistent=durable,_decision=h,_policy=policy,_clock=clock,_trajectory=thought_states,
+                    _proposal_wave=wave,_intent=c['intent'],_natural_state=c['baseline'],_proposed_state=c['acted'],_thought_spans=list(self.last_thought_spans))
 
     def propose_continuous_action(self,h):
         """One unlabelled native physical action direction, not a teacher's

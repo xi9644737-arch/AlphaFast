@@ -547,7 +547,7 @@ class MultimodeGradientOptimizer:
     def __init__(self,lr=.0003,beta1=.9,beta2=.98):
         self.lr=lr;self.beta1=beta1;self.beta2=beta2;self.steps=0;self.moments={}
 
-    def state_dict(self):return dict(coordinate_system='multimode_effective_gradient_v1',native_geometry_version=4,lr=self.lr,beta1=self.beta1,beta2=self.beta2,steps=self.steps,moments=copy.deepcopy(self.moments))
+    def state_dict(self):return dict(coordinate_system='multimode_effective_gradient_v1',native_geometry_version=5,lr=self.lr,beta1=self.beta1,beta2=self.beta2,steps=self.steps,moments=copy.deepcopy(self.moments))
 
     @torch.no_grad()
     def _direction(self,name,g,axes):
@@ -593,7 +593,9 @@ class MultimodeGradientOptimizer:
             coordinates.write(change,0.);return dict(accepted=False,actual_scale=0.,reason='no valid actual replay')
         for f in (1.,.5,.25,.125,.0625,.03125,.015625):
             coordinates.write(change,f)
-            y=torch.as_tensor(verify()).detach().flatten()
+            try:y=torch.as_tensor(verify()).detach().flatten()
+            except FloatingPointError:
+                coordinates.write(change,0.);continue
             if y.shape==base.shape and bool(y.isfinite().all()) and bool((y<=base+1e-8).all()) and bool((y<base-1e-8).any()):
                 return dict(accepted=True,actual_scale=f,verified_before=base.tolist(),verified_after=y.tolist())
         coordinates.write(change,0.)
@@ -630,6 +632,12 @@ class MultimodeGradientOptimizer:
         return -out,norms
 
     def step(self,model,objective,*,verify=None):
+        codec=getattr(model,'physical_codec',None)
+        phase_before=codec.eta_c.detach().clone() if codec is not None else None
+        def version_commit():
+            if codec is not None and not torch.equal(codec.eta_c.detach(),phase_before):
+                with torch.no_grad():codec.version_counter.add_(1)
+            return int(codec.version_counter) if codec is not None else None
         c=ActionCoordinates(model);loss=objective();groups=None
         if isinstance(loss,dict):
             if not loss or any(v.ndim!=0 for v in loss.values()):raise ValueError('named scalar verified outcome losses')
@@ -678,7 +686,7 @@ class MultimodeGradientOptimizer:
                 return dict(loss=sum(reported.values()),groups=reported,gradient_norms=norms.tolist(),norm=0.,slopes=slopes.tolist(),**check)
             change=change*check['actual_scale'];slopes=rows@change;self.steps+=1
             return dict(loss=sum(reported.values()),groups=reported,gradient_norms=norms.tolist(),
-                        norm=float(change.norm()),**check,slopes=slopes.tolist(),tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))
+                        norm=float(change.norm()),**check,slopes=slopes.tolist(),codec_version=version_commit(),tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))
         try:check=self._finite_verified_write(c,change,verify)
         except Exception:
             c.write(change,0.);self.moments=backup;raise
@@ -687,6 +695,48 @@ class MultimodeGradientOptimizer:
             return dict(loss=float(loss.detach()),norm=0.,**check)
         change=change*check['actual_scale'];self.steps+=1
         return dict(loss=float(loss.detach()),norm=float(change.norm()),directional_derivative=float(raw@change),**check,tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))
+
+    @torch.no_grad()
+    def step_representation(self,model,measure,*,sigma=.75,seed=214827):
+        """Actual paired perturbation estimator for integer lifting. The
+        callable executes actual fresh physical paths, not cached predictions.
+        It returns real multiobjective costs and actual evidence source count.
+        This estimates the smoothed objective; no fictitious round derivative.
+        """
+        codec=model.physical_codec;base=codec.eta_d.clone();version=codec.version_counter.clone()
+        gen=torch.Generator(device='cpu').manual_seed(int(seed))
+        eps=torch.randn(base.shape,generator=gen,dtype=torch.float64).to(base)
+        def run(candidate):
+            codec.eta_d.copy_(candidate)
+            codec.version_counter.copy_(version+1)
+            losses,support=measure()
+            vals=torch.as_tensor(losses,device=base.device,dtype=base.dtype).flatten()
+            if not bool(vals.isfinite().all()):raise FloatingPointError('invalid actual representation score')
+            return vals,int(support)
+        try:
+            plus,np=run(base+sigma*eps);minus,nm=run(base-sigma*eps)
+            codec.version_counter.copy_(version)
+            orig,no=run(base)
+            delta=(plus-minus)/(2*sigma)
+            slopes=delta[:,None]*eps.flatten()[None,:]
+            direction,norms=self.common_direction(slopes)
+            if min(np,nm,no)<1 or direction is None or float(direction.norm())<1e-9:
+                return dict(accepted=False,reason='no independent actual support or no common smoothed direction',plus=plus.tolist(),minus=minus.tolist(),actual_support=[np,nm,no],baseline=orig.tolist())
+            candidate=base+sigma*direction.reshape_as(base)/direction.norm()
+            new,nn=run(candidate)
+            accepted=nn>=1 and bool((new<=orig+1e-8).all()) and bool((new<orig-1e-8).any())
+            result=dict(accepted=accepted,plus=plus.tolist(),minus=minus.tolist(),baseline=orig.tolist(),candidate=new.tolist(),actual_support=[np,nm,no,nn],seed=seed,sigma=sigma,gradient_norms=norms.tolist())
+            if accepted:
+                final=candidate.clone();codec.eta_d.copy_(base);codec.eta_d.copy_(final);codec.version_counter.copy_(version+1)
+                # Physical-coordinate-dependent optimizer moments have changed
+                # version; don't silently reuse them as if data encoding stable.
+                for key in list(self.moments):
+                    if key.startswith(('physical_codec.','tensor_eye_input','tensor_eye_feedback','tensor_eye_output','brain_motor','observation_action.','future_readout.')):self.moments.pop(key)
+                result['version']=int(codec.version_counter);return result
+            return result
+        finally:
+            if 'accepted' not in locals() or not accepted:
+                codec.eta_d.copy_(base);codec.version_counter.copy_(version)
 
 def cross_experience_loss(model,teach_loss,attempt_without_answer,score_after_attempt,virtual_update):
     """Teaching-only Eq.35d. One set of weights; no deployed auxiliary model.
