@@ -1,0 +1,623 @@
+//! Finite physical source/port boundary for the sole native event field.
+//! No vocabulary, semantic state, or unselected source read is exposed.
+//! Integer lifting has no pretend derivative through rounding. Carrier
+//! rotations and an unquantized measurement retain their true derivatives.
+use tch::{Device, Kind, Tensor};
+
+pub const HARDWARE: usize = 48;
+pub const LANES: usize = HARDWARE / 2;
+pub const GAMMA: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceFormat {
+    Bits,
+    Utf8,
+    Bytes,
+    Tensor { dtype: String, shape: Vec<usize> },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawSource {
+    pub data: Vec<u8>,
+    pub nbits: usize,
+    pub format: SourceFormat,
+}
+impl RawSource {
+    pub fn text(s: &str) -> Self {
+        Self { data: s.as_bytes().to_vec(), nbits: s.len() * 8, format: SourceFormat::Utf8 }
+    }
+    pub fn bytes(data: Vec<u8>) -> Self {
+        let nbits = data.len() * 8;
+        Self { data, nbits, format: SourceFormat::Bytes }
+    }
+    pub fn bits(data: Vec<u8>, nbits: usize) -> Result<Self, String> {
+        let s = Self { data, nbits, format: SourceFormat::Bits };
+        s.validate()?; Ok(s)
+    }
+    /// UTF-8 physical blocks can end partway through a Unicode scalar.
+    /// The incremental port, not the physical codec, checks the full stream.
+    pub fn utf8_chunk(data: Vec<u8>) -> Self {
+        let nbits = data.len() * 8;
+        Self { data, nbits, format: SourceFormat::Utf8 }
+    }
+    pub fn tensor(data: Vec<u8>, dtype: String, shape: Vec<usize>) -> Result<Self, String> {
+        let nbits = data.len().checked_mul(8).ok_or("physical extent overflow")?;
+        let s = Self { data, nbits, format: SourceFormat::Tensor { dtype, shape } };
+        s.validate()?; Ok(s)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.nbits.checked_add(7).ok_or("physical extent overflow")? / 8 != self.data.len() {
+            return Err("invalid raw bit extent".into());
+        }
+        if self.nbits % 8 != 0 {
+            if self.format != SourceFormat::Bits {
+                return Err("non-bit format needs whole bytes".into());
+            }
+            let mask = (1u8 << (8 - self.nbits % 8)) - 1;
+            if self.data.last().copied().unwrap_or(0) & mask != 0 {
+                return Err("nonzero raw bit padding".into());
+            }
+        }
+        if let SourceFormat::Tensor { dtype, shape } = &self.format {
+            let width = match dtype.as_str() {
+                "uint8" | "int8" | "bool" => 1,
+                "int16" | "float16" => 2,
+                "int32" | "float32" => 4,
+                "int64" | "float64" => 8,
+                _ => return Err("unsupported finite source dtype".into()),
+            };
+            let count = shape.iter().try_fold(1usize, |a, b| a.checked_mul(*b)).ok_or("tensor extent overflow")?;
+            if count.checked_mul(width) != Some(self.data.len()) {
+                return Err("incorrect physical sample count".into());
+            }
+            let finite = match dtype.as_str() {
+                "float16" => self.data.chunks_exact(2).all(|b| u16::from_le_bytes([b[0],b[1]]) & 0x7c00 != 0x7c00),
+                "float32" => self.data.chunks_exact(4).all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite()),
+                "float64" => self.data.chunks_exact(8).all(|b| f64::from_le_bytes(b.try_into().unwrap()).is_finite()),
+                "bool" => self.data.iter().all(|&b| b <= 1),
+                _ => true,
+            };
+            if !finite { return Err("nonfinite/invalid physical source".into()); }
+        }
+        Ok(())
+    }
+    pub fn strict_text(&self) -> Result<String,String> {
+        if self.format != SourceFormat::Utf8 {return Err("source is not UTF-8".into());}
+        std::str::from_utf8(&self.data).map(str::to_owned).map_err(|e|e.to_string())
+    }
+}
+
+/// Number of physical real components, including mechanical pair padding.
+pub fn physical_bit_length(nbits: usize, m: usize) -> Result<usize, String> {
+    if !(1..=4).contains(&m) { return Err("finite carrier width m must be 1..4".into()); }
+    nbits.checked_add(2*m-1).and_then(|n| (n/(2*m)).checked_mul(2)).ok_or_else(||"physical extent overflow".into())
+}
+pub fn physical_length(nbytes: usize,m:usize) -> Result<usize,String>{
+    physical_bit_length(nbytes.checked_mul(8).ok_or("physical extent overflow")?,m)
+}
+pub fn source_pack(s: &RawSource,m:usize) -> Result<Vec<i64>,String>{
+    s.validate()?;
+    let n=physical_bit_length(s.nbits,m)?;
+    let mut z=vec![0i64;n];
+    for (j,x) in z.iter_mut().enumerate(){
+        for k in 0..m{
+            let pos=j*m+k;
+            if pos<s.nbits {
+                *x|=i64::from((s.data[pos/8]>>(7-pos%8))&1)<<(m-1-k);
+            }
+        }
+    }
+    Ok(z)
+}
+pub fn source_unpack(z:&[i64],nbits:usize,m:usize,format:SourceFormat)->Result<RawSource,String>{
+    let n=physical_bit_length(nbits,m)?;
+    if n!=z.len() || z.iter().any(|&x|x<0||x>=(1<<m)) {
+        return Err("invalid exact source extent or grid".into());
+    }
+    let mut raw=vec![0u8;nbits.checked_add(7).ok_or("physical extent overflow")?/8];
+    for (j,x) in z.iter().enumerate(){
+        for k in 0..m{
+            let pos=j*m+k;
+            let bit=((x>>(m-1-k))&1) as u8;
+            if pos>=nbits{
+                if bit!=0{return Err("nonzero source padding".into());}
+            } else {raw[pos/8]|=bit<<(7-pos%8);}
+        }
+    }
+    let s=RawSource{data:raw,nbits,format};
+    s.validate()?;Ok(s)
+}
+
+pub struct PhysicalCodec {
+    pub m:usize,
+    pub n:usize,
+    pub version:u64,
+    pub eta_d:Tensor,
+    pub eta_cross:Tensor,
+    pub eta_c:Tensor,
+    pub eta_amplitude:Tensor,
+}
+fn finite(t:&Tensor)->bool{t.isfinite().all().int64_value(&[])!=0}
+impl PhysicalCodec{
+    pub fn new(m:usize,n:usize,version:u64,eta_d:Tensor,eta_cross:Tensor,eta_c:Tensor,eta_amplitude:Tensor)->Result<Self,String>{
+        if !(1..=4).contains(&m)||!(2..=65536).contains(&n){return Err("invalid physical grouping".into());}
+        if eta_d.size()!=[2,6]||eta_cross.size()!=[2,4]||eta_c.size()!=[4]||eta_amplitude.numel()!=1{
+            return Err("invalid codec coefficient shape".into());
+        }
+        let device=eta_c.device();
+        let kind=eta_c.kind();
+        if !matches!(kind,Kind::Float|Kind::Double) ||
+            [&eta_d,&eta_cross,&eta_amplitude].iter().any(|t|t.device()!=device||t.kind()!=kind) ||
+            [&eta_d,&eta_cross,&eta_c,&eta_amplitude].iter().any(|t|!finite(t)){
+            return Err("incompatible/nonfinite physical coefficients".into());
+        }
+        Ok(Self{m,n,version,eta_d,eta_cross,eta_c,eta_amplitude})
+    }
+    pub fn identity(m:usize,n:usize,device:Device,kind:Kind)->Result<Self,String>{
+        let zeros=|s:&[i64]|Tensor::zeros(s,(kind,device));
+        Self::new(m,n,0,zeros(&[2,6]),zeros(&[2,4]),zeros(&[4]),Tensor::from(3.).to_kind(kind).to_device(device))
+    }
+    /// Deep immutable coefficient capture for an already committed block.
+    pub fn snapshot(&self)->Self{
+        Self{m:self.m,n:self.n,version:self.version,
+            eta_d:self.eta_d.detach().copy(),eta_cross:self.eta_cross.detach().copy(),
+            eta_c:self.eta_c.detach().copy(),eta_amplitude:self.eta_amplitude.detach().copy()}
+    }
+    pub fn q(&self)->i64{1<<self.m}
+    pub fn amplitude(&self)->Tensor{(self.eta_amplitude.reshape([]).sigmoid()*0.75+0.25)*GAMMA}
+    /// Exact integer reductions. The subsequent round is a discrete actuator;
+    /// its true law is evaluated rather than fabricating a smooth derivative.
+    pub fn lift(&self,z:&[i64],inverse:bool)->Result<Vec<i64>,String>{
+        if z.len()%2!=0 || z.iter().any(|&v|v<0||v>=self.q()){
+            return Err("incomplete/invalid lattice group".into());
+        }
+        if z.is_empty(){return Ok(Vec::new());}
+        let mut z=z.to_vec();
+        let q0=self.q()-1;
+        let n0=self.n as i64-1;
+        let layers=if inverse {[1usize,0]} else {[0usize,1]};
+        let kind=self.eta_d.kind();
+        let device=self.eta_d.device();
+        for layer in layers{
+            let target:Vec<usize>=((1-layer)..z.len()).step_by(2).collect();
+            if target.is_empty(){continue;}
+            let frames=(z.len()+self.n-1)/self.n;
+            let mut sums=vec![[0i64;4];frames];
+            let mut counts=vec![0i64;frames];
+            // The unchanged parity supplies the conditioning reduction.
+            for j in (layer..z.len()).step_by(2){
+                let u=2*z[j]-q0;
+                let p=2*(j%self.n) as i64-n0;
+                let f=j/self.n;
+                sums[f][0]+=u; sums[f][1]+=u*p; sums[f][2]+=u*p*p; sums[f][3]+=u*u;
+                counts[f]+=1;
+            }
+            let mut local_z=Vec::<i64>::with_capacity(target.len()*4);
+            let mut cross_z=Vec::<i64>::with_capacity(target.len()*4);
+            let mut count_vec=Vec::<i64>::with_capacity(target.len());
+            let mut local_mask=Vec::<i64>::with_capacity(target.len()*4);
+            for &j in &target{
+                for off in [-1isize,1,-3,3] {
+                    let k=j.checked_add_signed(off);
+                    if let Some(k)=k.filter(|&k|k<z.len()&&k/self.n==j/self.n){
+                        local_z.push(z[k]);local_mask.push(1);
+                    }else{local_z.push(0);local_mask.push(0);}
+                }
+                let f=j/self.n;
+                cross_z.extend(sums[f]);count_vec.push(counts[f].max(1));
+            }
+            // Apply the actual dtype tensor law (including round ties-to-even)
+            // to agree with previous physical carrier math, not a second model.
+            let t=|v:&[i64]|Tensor::from_slice(v).to_device(device).to_kind(kind);
+            let shape=[target.len() as i64,4];
+            let local=(t(&local_z).reshape(shape)*2./q0 as f64-1.)*t(&local_mask).reshape(shape);
+            let l=local.select(1,0);let r=local.select(1,1);
+            let l3=local.select(1,2);let r3=local.select(1,3);
+            let phi=Tensor::stack(&[Tensor::ones_like(&l),l.shallow_clone(),r.shallow_clone(),&l*&r,(&l+&r).tanh(),(&l3+&r3)*0.5],1);
+            let denom=t(&[q0,q0*n0,q0*n0*n0,q0*q0]);
+            let cross=t(&cross_z).reshape(shape)/(t(&count_vec).reshape([-1,1])*denom);
+            let shift=phi.matmul(&self.eta_d.select(0,layer as i64))+cross.matmul(&self.eta_cross.select(0,layer as i64));
+            if !finite(&shift) || shift.abs().max().double_value(&[])>=i64::MAX as f64/2.{
+                return Err("lattice integer shift outside exact range".into());
+            }
+            let shift=shift.round().to_kind(Kind::Int64).to_device(Device::Cpu);
+            let shifts=Vec::<i64>::try_from(&shift).map_err(|e|e.to_string())?;
+            for (&j,&s) in target.iter().zip(shifts.iter()){
+                // Reduce the shift before arithmetic to avoid i64 overflow.
+                let s=s.rem_euclid(self.q());
+                z[j]=(if inverse {z[j]-s}else{z[j]+s}).rem_euclid(self.q());
+            }
+        }
+        Ok(z)
+    }
+    /// Continuous carrier phase in global physical pair coordinates, not a
+    /// token/character index. For offset zero this is the old v28 carrier.
+    pub fn angles(&self,n:usize,pair_offset:u64)->Result<Tensor,String>{
+        let end=pair_offset.checked_add(n as u64).ok_or("physical position overflow")?;
+        if end>i64::MAX as u64{return Err("physical position overflow".into());}
+        let j=Tensor::arange_start(pair_offset as i64,end as i64,(self.eta_c.kind(),self.eta_c.device()));
+        let t=j.log1p();
+        Ok(Tensor::stack(&[Tensor::ones_like(&t),t.sin(),t.cos(),(&t*0.37).sin()],1).matmul(&self.eta_c))
+    }
+    pub fn carrier(&self,z:&[i64],pair_offset:u64)->Result<Tensor,String>{
+        if z.len()%2!=0||z.iter().any(|&v|v<0||v>=self.q()){return Err("incomplete/invalid carrier input".into());}
+        let v=(Tensor::from_slice(z).to_device(self.eta_c.device()).to_kind(self.eta_c.kind())*2./(self.q()-1) as f64-1.).reshape([-1,2]);
+        let angle=self.angles(z.len()/2,pair_offset)?;
+        let c=angle.cos();let s=angle.sin();
+        let x=v.select(1,0);let y=v.select(1,1);
+        Ok(self.amplitude()*Tensor::stack(&[&c*&x-&s*&y,&s*&x+&c*&y],1))
+    }
+    pub fn encode(&self,source:&RawSource,pair_offset:u64)->Result<PhysicalBlock,String>{
+        let z=source_pack(source,self.m)?;
+        let carrier=self.carrier(&self.lift(&z,false)?,pair_offset)?;
+        PhysicalBlock::new(carrier,source.format.clone(),source.nbits,pair_offset,self.version)
+    }
+    /// Pure inverse transport; no hidden brain state or language search.
+    pub fn decode(&self,block:&PhysicalBlock)->Result<RawSource,String>{
+        block.validate()?;
+        if block.version!=self.version{return Err("physical version mismatch; use committed original codec".into());}
+        if block.carrier.device()!=self.eta_c.device()||block.carrier.kind()!=self.eta_c.kind(){
+            return Err("physical carrier dtype/device mismatch".into());
+        }
+        if physical_bit_length(block.nbits,self.m)?!=block.pair_count()*2{
+            return Err("incomplete physical extent".into());
+        }
+        if block.pair_count()==0{return source_unpack(&[],block.nbits,self.m,block.format.clone());}
+        let x=&block.carrier;
+        if x.abs().max().double_value(&[])>1.+1e-6{return Err("invalid physical amplitude".into());}
+        let a=self.angles(block.pair_count(),block.pair_offset)?;
+        let c=a.cos();let s=a.sin();
+        let x0=x.select(1,0);let x1=x.select(1,1);
+        let v=Tensor::stack(&[&c*&x0+&s*&x1,-&s*&x0+&c*&x1],1)/self.amplitude();
+        let nearest=((&v+1.)*((self.q()-1) as f64/2.)).round();
+        if nearest.min().double_value(&[])<0.||nearest.max().double_value(&[])>=self.q() as f64{
+            return Err("physical grid out of range".into());
+        }
+        let qv=&nearest*2./(self.q()-1) as f64-1.;
+        let diff=&v-qv;
+        let norm=(&diff*&diff).sum_dim_intlist(&[1i64][..],false,v.kind()).sqrt();
+        if norm.max().double_value(&[])>=1./(self.q()-1) as f64{
+            return Err("physical grid recovery margin exceeded".into());
+        }
+        let z=Vec::<i64>::try_from(&nearest.reshape([-1]).to_kind(Kind::Int64).to_device(Device::Cpu)).map_err(|e|e.to_string())?;
+        source_unpack(&self.lift(&z,true)?,block.nbits,self.m,block.format.clone())
+    }
+}
+
+pub struct PhysicalBlock{
+    pub carrier:Tensor, // compact [physical pair,2], no padded sparse rows
+    pub format:SourceFormat,
+    pub nbits:usize,
+    pub pair_offset:u64,
+    pub version:u64,
+}
+impl PhysicalBlock{
+    pub fn new(carrier:Tensor,format:SourceFormat,nbits:usize,pair_offset:u64,version:u64)->Result<Self,String>{
+        let block=Self{carrier,format,nbits,pair_offset,version};
+        block.validate()?;Ok(block)
+    }
+    pub fn validate(&self)->Result<(),String>{
+        let s=self.carrier.size();
+        if s.len()!=2||s[1]!=2||!matches!(self.carrier.kind(),Kind::Float|Kind::Double)||!finite(&self.carrier){
+            return Err("invalid finite physical block".into());
+        }
+        if self.pair_offset.checked_add(s[0] as u64).is_none(){return Err("physical position overflow".into());}
+        if self.format!=SourceFormat::Bits&&self.nbits%8!=0{return Err("bad byte boundary".into());}
+        Ok(())
+    }
+    pub fn pair_count(&self)->usize{self.carrier.size()[0] as usize}
+    pub fn snapshot(&self)->Self{
+        Self{carrier:self.carrier.detach().copy(),format:self.format.clone(),nbits:self.nbits,pair_offset:self.pair_offset,version:self.version}
+    }
+    /// Device layout, not an extra brain representation. Exact mandatory
+    /// tail mask marks physical components that really exist.
+    pub fn packed(&self)->(Tensor,Tensor){
+        let len=self.pair_count()*2;
+        let leading=if len==0{0}else{2*(self.pair_offset%LANES as u64) as usize};
+        let rows=(leading+len+HARDWARE-1)/HARDWARE;
+        let cap=rows*HARDWARE;
+        let opts=(self.carrier.kind(),self.carrier.device());
+        let data=Tensor::cat(&[Tensor::zeros([leading as i64],opts),self.carrier.reshape([-1]),Tensor::zeros([(cap-leading-len) as i64],opts)],0).reshape([rows as i64,HARDWARE as i64]);
+        let ids=Tensor::arange(cap as i64,(Kind::Int64,self.carrier.device()));
+        let mask=ids.ge(leading as i64).logical_and(&ids.lt((leading+len) as i64)).reshape([rows as i64,HARDWARE as i64]);
+        (data,mask)
+    }
+}
+
+/// Actual visible measurement of selected physical coordinates only.
+pub struct Measurement{
+    pub mean:Tensor,
+    pub ordered_moment:Tensor,
+    pub position:Tensor,
+    pub region:Vec<usize>,
+    pub channel_valid:Tensor,
+    pub sample_cost:f64,
+    pub duration:f64,
+    /// Maximum absolute per-component quantization error along the measured
+    /// axis. Orthogonal components under a phase projection are unobserved.
+    pub quantization_bound:f64,
+    pub phase:Option<Tensor>,
+}
+/// Source handle owned by the real environment/runtime. Data stays private;
+/// callers may read public extent and acquire physically selected regions.
+pub struct PhysicalPacket{
+    carrier:Tensor,
+    pair_offset:u64,
+    blocks:Vec<(usize,usize,u64)>,
+}
+impl PhysicalPacket{
+    pub fn new(block:PhysicalBlock)->Result<Self,String>{
+        block.validate()?;
+        let count=block.pair_count();
+        Ok(Self{carrier:block.carrier.copy(),pair_offset:block.pair_offset,blocks:vec![(0,count,block.version)]})
+    }
+    pub fn pair_count(&self)->usize{self.carrier.size()[0] as usize}
+    pub fn pair_offset(&self)->u64{self.pair_offset}
+    pub fn append(&mut self,block:PhysicalBlock)->Result<(),String>{
+        block.validate()?;
+        let first=self.pair_count();
+        if block.pair_offset!=self.pair_offset.checked_add(first as u64).ok_or("physical offset overflow")?{
+            return Err("noncontiguous physical arrival".into());
+        }
+        if block.carrier.kind()!=self.carrier.kind()||block.carrier.device()!=self.carrier.device(){
+            return Err("physical source dtype/device changed".into());
+        }
+        let count=block.pair_count();
+        self.carrier=Tensor::cat(&[self.carrier.shallow_clone(),block.carrier],0);
+        self.blocks.push((first,count,block.version));
+        Ok(())
+    }
+    pub fn block_extents(&self)->&[(usize,usize,u64)]{&self.blocks}
+    /// Preserve actual arrived signals, while closing the consumed optimizer graph.
+    pub fn detach_for_epoch(&mut self){self.carrier=self.carrier.detach().copy();}
+    pub fn acquire(&self,center:usize,radius:usize,precision:f64,phase:Option<&Tensor>,duration:f64)->Result<Measurement,String>{
+        let p=Tensor::from(precision).to_device(self.carrier.device()).to_kind(self.carrier.kind());
+        self.acquire_tensor(center,radius,&p,phase,duration)
+    }
+    pub fn acquire_tensor(&self,center:usize,radius:usize,precision:&Tensor,phase:Option<&Tensor>,duration:f64)->Result<Measurement,String>{
+        if !duration.is_finite()||duration<=0.{return Err("zero/nonfinite physical time: no acquired measurement".into());}
+        let n=self.pair_count();
+        if center>=n{return Err("observation outside arrived physical extent".into());}
+        if precision.numel()!=1||precision.device()!=self.carrier.device()||precision.kind()!=self.carrier.kind(){
+            return Err("invalid physical precision".into());
+        }
+        let precision=precision.reshape([]);
+        let step=precision.double_value(&[]);
+        if step<0.||!step.is_finite(){return Err("invalid physical precision".into());}
+        // Gather only actual selected pair indices. No vectorized transform
+        // of unselected source data, no full-content summary to policy.
+        let lo=center.saturating_sub(radius);
+        let hi=center.saturating_add(radius).min(n-1);
+        let region:Vec<usize>=(lo..=hi).collect();
+        let ids:Vec<i64>=region.iter().map(|&j|j as i64).collect();
+        let lane:Vec<i64>=region.iter().map(|&j|((self.pair_offset+j as u64)%LANES as u64) as i64).collect();
+        let kind=self.carrier.kind();let dev=self.carrier.device();
+        let idx=Tensor::from_slice(&ids).to_device(dev);
+        let lanes=Tensor::from_slice(&lane).to_device(dev);
+        let mut pairs=self.carrier.index_select(0,&idx);
+        let phase_copy=if let Some(ph)=phase{
+            if ph.numel()!=LANES||ph.device()!=dev||ph.kind()!=kind||!finite(ph){
+                return Err("invalid physical observation angle".into());
+            }
+            let angle=ph.reshape([LANES as i64]).index_select(0,&lanes);
+            let axis=Tensor::stack(&[angle.cos(),angle.sin()],1);
+            pairs=(&pairs*&axis).sum_dim_intlist(&[1i64][..],true,kind)*axis;
+            Some(ph.copy())
+        }else{None};
+        // Actual finite quantization; unlike old STE this retains the real
+        // piecewise law. Positive precision gives a discrete read; true
+        // policy credit, rather than a fictitious round gradient, trains it.
+        let measured=if step>0.{(&pairs/&precision).round()*&precision}else{pairs};
+        let den=(n.saturating_sub(1)).max(1) as f64;
+        let pos=2.*center as f64/den-1.;
+        let relative:Vec<f64>=region.iter().map(|&j|2.*j as f64/den-1.-pos).collect();
+        let relative=Tensor::from_slice(&relative).to_device(dev).to_kind(kind).reshape([-1,1]);
+        let zeros=Tensor::zeros([LANES as i64,2],(kind,dev));
+        let count=Tensor::zeros([LANES as i64],(kind,dev)).index_add(0,&lanes,&Tensor::ones([region.len() as i64],(kind,dev))).clamp_min(1.).reshape([-1,1]);
+        let mean=(zeros.index_add(0,&lanes,&measured)/&count).reshape([1,HARDWARE as i64]);
+        let moment=(zeros.index_add(0,&lanes,&(&measured*relative))/count).reshape([1,HARDWARE as i64]);
+        let leading=(self.pair_offset%LANES as u64) as usize;
+        let frames=(leading+n+LANES-1)/LANES;
+        let mut mask=vec![0i64;frames*HARDWARE];
+        for &j in &region{let ix=(leading+j)*2;mask[ix]=1;mask[ix+1]=1;}
+        let channel_valid=Tensor::from_slice(&mask).to_device(dev).to_kind(Kind::Bool).reshape([1,frames as i64,HARDWARE as i64]);
+        let sample_cost=region.len() as f64/(1.+4.*step);
+        Ok(Measurement{mean,ordered_moment:moment,position:Tensor::from(pos).to_kind(kind).to_device(dev).reshape([1,1]),region,channel_valid,sample_cost,duration,quantization_bound:step*0.5,phase:phase_copy})
+    }
+}
+
+/// Mechanical incremental UTF-8 output. A complete reversible physical
+/// block can end in a legal partial Unicode sequence. The old sent prefix
+/// never changes; pending tail is only decoder state, not semantic memory.
+#[derive(Default)]
+pub struct Utf8Port{
+    tail:Vec<u8>,
+    next_pair:Option<u64>,
+    failed:bool,
+}
+impl Utf8Port{
+    pub fn new()->Self{Self::default()}
+    pub fn accept(&mut self,codec:&PhysicalCodec,block:&PhysicalBlock)->Result<String,String>{
+        if self.failed{return Err("physical output stream previously failed; explicit reset required".into());}
+        let result=self.accept_inner(codec,block);
+        if result.is_err(){self.failed=true;}
+        result
+    }
+    fn accept_inner(&mut self,codec:&PhysicalCodec,block:&PhysicalBlock)->Result<String,String>{
+        if let Some(expected)=self.next_pair{
+            if block.pair_offset!=expected{return Err("noncontiguous confirmed port block".into());}
+        }
+        let raw=codec.decode(block)?;
+        if raw.format!=SourceFormat::Utf8{return Err("non-UTF8 block on UTF8 port".into());}
+        let mut all=self.tail.clone();all.extend_from_slice(&raw.data);
+        let (prefix,tail)=match std::str::from_utf8(&all){
+            Ok(s)=>(s.to_owned(),Vec::new()),
+            Err(e) if e.error_len().is_none()=>{
+                let offset=e.valid_up_to();
+                (std::str::from_utf8(&all[..offset]).map_err(|e|e.to_string())?.to_owned(),all[offset..].to_vec())
+            }
+            Err(e)=>return Err(format!("invalid physical UTF8 stream: {e}")),
+        };
+        self.next_pair=Some(block.pair_offset.checked_add(block.pair_count() as u64).ok_or("port offset overflow")?);
+        self.tail=tail;
+        Ok(prefix)
+    }
+    pub fn finish(&self)->Result<(),String>{
+        if self.failed{Err("invalid physical stream at stop".into())}else if self.tail.is_empty(){Ok(())}else{Err("incomplete UTF8 tail at physical stop".into())}
+    }
+}
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn vec64(t:&Tensor)->Vec<f64>{Vec::<f64>::try_from(&t.reshape([-1]).to_kind(Kind::Double).to_device(Device::Cpu)).unwrap()}
+    fn close(a:&[f64],b:&[f64],tol:f64){assert_eq!(a.len(),b.len());for (&x,&y) in a.iter().zip(b){assert!((x-y).abs()<=tol,"{x} != {y}");}}
+    fn non_identity(m:usize,n:usize,kind:Kind)->PhysicalCodec{
+        let t=|s:&[f64]|Tensor::from_slice(s).to_kind(kind);
+        PhysicalCodec::new(m,n,17,
+            t(&[0.33,-0.45,0.7,0.11,0.28,0.09,-0.37,0.52,-0.11,0.71,0.22,-0.3]).reshape([2,6]),
+            t(&[1.2,-0.8,0.45,0.31,-0.8,0.7,-0.3,0.11]).reshape([2,4]),
+            t(&[0.29,-0.45,0.7,0.12]),t(&[2.1]).reshape([])).unwrap()
+    }
+    // Independent frozen fixture from v28 physical_relation_codec.py +
+    // PackedPhysicalObservationPacket with m=3,N=7, 21 actual source bits.
+    // Captured before this implementation; no parameter updates.
+    #[test]
+    fn old_28_float_carrier_and_observation_fixture(){
+        let codec=non_identity(3,7,Kind::Float);
+        let source=RawSource::bits(vec![0xa0,0x7f,0xa8],21).unwrap();
+        let z=source_pack(&source,3).unwrap();
+        assert_eq!(z,vec![5,0,0,7,7,6,5,0]);
+        assert_eq!(codec.lift(&z,false).unwrap(),vec![5,0,0,1,6,7,6,0]);
+        let block=codec.encode(&source,0).unwrap();
+        close(&vec64(&block.carrier),&[
+            0.6954622268676758,-0.12361253052949905,
+            -0.29533132910728455,-0.7411935925483704,
+            0.2849316895008087,0.7452532649040222,
+            0.48614999651908875,-0.6326505541801453],2e-6);
+        assert_eq!(codec.decode(&block).unwrap(),source);
+        let packet=PhysicalPacket::new(block).unwrap();
+        let phase=Tensor::full([1,24],0.381,(Kind::Float,Device::Cpu));
+        let m=packet.acquire(1,1,0.125,Some(&phase),1.).unwrap();
+        close(&vec64(&m.mean)[..8],&[0.5,0.25,-0.5,-0.25,0.5,0.25,0.,0.],1e-7);
+        close(&vec64(&m.ordered_moment)[..8],&[-1./3.,-1./6.,0.,0.,1./3.,1./6.,0.,0.],2e-7);
+        assert!((m.sample_cost-2.).abs()<1e-12);
+        assert_eq!(m.region,vec![0,1,2]);
+    }
+    #[test]
+    fn arbitrary_groups_support_tail_and_noise(){
+        let raw=vec![0,255,128,77,21,64,4,7,240,0,23,77,55,91,43,12,255,11,50,0,0,0,9];
+        for m in 1..=4{
+            for n in [2,3,7,48,97]{
+                let c=non_identity(m,n,Kind::Double);
+                for nbits in [0,1,7,8,9,15,18,21,37,127,raw.len()*8]{
+                    let mut bytes=raw[..(nbits+7)/8].to_vec();
+                    if nbits%8!=0{let last=bytes.last_mut().unwrap();*last&=0xff<<(8-nbits%8);}
+                    let src=RawSource::bits(bytes,nbits).unwrap();
+                    let b=c.encode(&src,123).unwrap();
+                    assert_eq!(b.pair_count()*2,physical_bit_length(nbits,m).unwrap());
+                    assert_eq!(c.decode(&b).unwrap(),src);
+                    if b.pair_count()>0{
+                        // Norm stays strictly within the quantitative v28
+                        // inverse-grid margin, so the exact source recovers.
+                        let eps=c.amplitude().double_value(&[])/(c.q()-1) as f64/8.;
+                        let noisy=PhysicalBlock::new(&b.carrier+eps,b.format.clone(),b.nbits,b.pair_offset,b.version).unwrap();
+                        assert_eq!(c.decode(&noisy).unwrap(),src);
+                        let (packed,mask)=b.packed();
+                        assert_eq!(mask.to_kind(Kind::Int64).sum(Kind::Int64).int64_value(&[]),b.pair_count() as i64*2);
+                        assert_eq!(packed.size(),mask.size());
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn selected_region_invariant_and_true_gradient(){
+        let dev=(Kind::Double,Device::Cpu);
+        let data=Tensor::arange(100,dev).reshape([50,2])/100.;
+        let data=data.set_requires_grad(true);
+        let original=PhysicalBlock::new(data.shallow_clone(),SourceFormat::Bits,200,0,1).unwrap();
+        let packet=PhysicalPacket::new(original).unwrap();
+        let phase=Tensor::full([24],0.41,dev).set_requires_grad(true);
+        let m=packet.acquire(24,1,0.,Some(&phase),0.2).unwrap();
+        assert_eq!(m.region,vec![23,24,25]);assert_eq!(m.channel_valid.size(),[1,3,48]);
+        m.mean.sum(Kind::Double).backward();
+        let g=vec64(&data.grad());
+        for j in 0..50{
+            if !(23..=25).contains(&j){assert_eq!(g[2*j],0.);assert_eq!(g[2*j+1],0.);}
+        }
+        assert!(g[46..52].iter().any(|&x|x!=0.));
+        assert!(phase.grad().abs().sum(Kind::Double).double_value(&[])>0.);
+        let altered=data.detach().copy();
+        let _=altered.narrow(0,0,23).fill_(0.91);
+        let _=altered.narrow(0,26,24).fill_(-0.91);
+        let changed=PhysicalPacket::new(PhysicalBlock::new(altered,SourceFormat::Bits,200,0,1).unwrap()).unwrap();
+        let other=changed.acquire(24,1,0.,Some(&phase),0.2).unwrap();
+        close(&vec64(&m.mean),&vec64(&other.mean),0.);
+        close(&vec64(&m.ordered_moment),&vec64(&other.ordered_moment),0.);
+        assert!(packet.acquire(24,1,0.,Some(&phase),0.).is_err());
+        assert!(packet.acquire(50,1,0.,None,1.).is_err());
+        // No straight-through approximation: actual finite grid provides a
+        // zero local phase derivative away from thresholds.
+        let phase2=Tensor::full([24],0.41,dev).set_requires_grad(true);
+        let detached=PhysicalPacket::new(PhysicalBlock::new(data.detach().copy(),SourceFormat::Bits,200,0,1).unwrap()).unwrap();
+        let q=detached.acquire(24,1,0.125,Some(&phase2),1.).unwrap();
+        q.mean.sum(Kind::Double).backward();
+        assert_eq!(phase2.grad().abs().sum(Kind::Double).double_value(&[]),0.);
+    }
+    #[test]
+    fn real_carrier_gradient_and_deep_version_snapshot(){
+        let mut c=non_identity(2,7,Kind::Double);
+        c.eta_c=c.eta_c.set_requires_grad(true);
+        c.eta_amplitude=c.eta_amplitude.set_requires_grad(true);
+        let source=RawSource::text("甲 A");
+        let block=c.encode(&source,0).unwrap();
+        block.carrier.sum(Kind::Double).backward();
+        assert!(c.eta_c.grad().abs().sum(Kind::Double).double_value(&[])>0.);
+        assert!(c.eta_amplitude.grad().abs().sum(Kind::Double).double_value(&[])>0.);
+        let old=c.snapshot();
+        let committed=block.snapshot();
+        let before=vec64(&committed.carrier);
+        tch::no_grad(||{let _=c.eta_c.fill_(1.2);let _=c.eta_amplitude.fill_(-1.);});
+        c.version+=1;
+        assert!(c.decode(&committed).is_err());
+        assert_eq!(old.decode(&committed).unwrap(),source);
+        close(&vec64(&committed.carrier),&before,0.);
+    }
+    #[test]
+    fn stream_has_mechanical_utf8_tail_and_no_backwrite(){
+        let c=non_identity(2,7,Kind::Double);
+        let all="A🐱乙".as_bytes();
+        let a=c.encode(&RawSource::utf8_chunk(all[..3].to_vec()),0).unwrap().snapshot();
+        let b=c.encode(&RawSource::utf8_chunk(all[3..].to_vec()),a.pair_count() as u64).unwrap().snapshot();
+        let a0=vec64(&a.carrier);
+        let changed=c.encode(&RawSource::text("later"),a.pair_count() as u64).unwrap();
+        close(&vec64(&a.carrier),&a0,0.);
+        assert_ne!(vec64(&changed.carrier),vec64(&b.carrier));
+        let mut port=Utf8Port::new();
+        assert_eq!(port.accept(&c,&a).unwrap(),"A");
+        assert!(port.finish().is_err());
+        assert_eq!(port.accept(&c,&b).unwrap(),"🐱乙");
+        assert!(port.finish().is_ok());
+        assert!(port.accept(&c,&a).is_err()); // actual committed prefix not repeated
+        let mut recv=PhysicalPacket::new(a.snapshot()).unwrap();
+        let first=recv.acquire(0,0,0.,None,1.).unwrap();
+        recv.append(changed).unwrap();
+        let again=recv.acquire(0,0,0.,None,1.).unwrap();
+        close(&vec64(&first.mean),&vec64(&again.mean),0.);
+    }
+    #[test]
+    fn real_source_tensor_and_invalid_port_are_not_synthesized(){
+        let c=non_identity(3,7,Kind::Double);
+        let src=RawSource::tensor([1.5f32.to_le_bytes(),(-3.25f32).to_le_bytes()].concat(),"float32".into(),vec![2]).unwrap();
+        let b=c.encode(&src,0).unwrap();
+        assert_eq!(c.decode(&b).unwrap(),src);
+        assert!(RawSource::tensor(f32::NAN.to_le_bytes().to_vec(),"float32".into(),vec![1]).is_err());
+        assert!(RawSource::bits(vec![0xff],3).is_err());
+        let invalid=c.encode(&RawSource::utf8_chunk(vec![0xff]),0).unwrap();
+        let mut port=Utf8Port::new();assert!(port.accept(&c,&invalid).is_err());
+        let later=c.encode(&RawSource::text("ok"),invalid.pair_count() as u64).unwrap();assert!(port.accept(&c,&later).is_err());assert!(port.finish().is_err());
+        let wrong=PhysicalBlock::new(Tensor::zeros([1,2],(Kind::Double,Device::Cpu)),SourceFormat::Bits,123,0,c.version).unwrap();
+        assert!(c.decode(&wrong).is_err());
+    }
+}
