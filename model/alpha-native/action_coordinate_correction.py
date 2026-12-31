@@ -543,7 +543,7 @@ class MultimodeGradientOptimizer:
     """
     tensor_axes={'tensor_feedback':3,'tensor_eye_input':3,'tensor_eye_feedback':3,
                  'tensor_eye_output':3,'tensor_target':1,'tensor_phase':2,
-                 'tensor_brain_read':3,'tensor_expression_effect':3,'tensor_world_intent':3}
+                 'tensor_brain_read':3,'tensor_expression_effect':3,'tensor_world_intent':3,'brain_motor':3,'brain_risk':3}
     def __init__(self,lr=.0003,beta1=.9,beta2=.98):
         self.lr=lr;self.beta1=beta1;self.beta2=beta2;self.steps=0;self.moments={}
 
@@ -551,14 +551,14 @@ class MultimodeGradientOptimizer:
 
     @torch.no_grad()
     def _direction(self,name,g,axes):
-        t=self.steps+1
         old=self.moments.get(name)
+        t=(old.get('t',self.steps) if old is not None else 0)+1
         m0=torch.zeros_like(g) if old is None else old['m']
         m=self.beta1*m0+(1-self.beta1)*g
         if not axes:
             v0=torch.zeros_like(g) if old is None else old['v']
             v=self.beta2*v0+(1-self.beta2)*g.square()
-            self.moments[name]=dict(m=m,v=v)
+            self.moments[name]=dict(m=m,v=v,t=t)
             return -(m/(1-self.beta1**t))/((v/(1-self.beta2**t)).sqrt()+1e-8)
         v0=g.new_zeros(()) if old is None else old['v']
         v=self.beta2*v0+(1-self.beta2)*g.square().mean()
@@ -574,7 +574,7 @@ class MultimodeGradientOptimizer:
             A=C/scale+torch.eye(C.shape[0],device=C.device,dtype=C.dtype)*.1
             eig,Q=torch.linalg.eigh(A);P=(Q*eig.clamp_min(.1).pow(-.5/axes))@Q.T
             direction=(direction.movedim(axis,-1)@P).movedim(-1,axis)
-        self.moments[name]=dict(m=m,v=v,C=covariances)
+        self.moments[name]=dict(m=m,v=v,C=covariances,t=t)
         direction=direction*(original_norm/direction.norm().clamp_min(1e-20))
         if float((direction*g).sum())<0:direction=g/(g.square().mean().sqrt()+1e-8)
         return -direction
@@ -593,3 +593,30 @@ class MultimodeGradientOptimizer:
         change=torch.cat(pieces)*self.lr
         c.write(change);self.steps+=1
         return dict(loss=float(loss.detach()),norm=float(change.norm()),tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))
+
+def cross_experience_loss(model,teach_loss,attempt_without_answer,score_after_attempt,virtual_update):
+    """Teaching-only Eq.35d. One set of weights; no deployed auxiliary model.
+    T is revealed to teach_loss; U is attempted BEFORE obtaining U feedback.
+    U then becomes teaching material. Never pass the final blind V here.
+    Caller supplies a differentiable, functional virtual update in the
+    intended metric. It must not mutate parameters or bypass the actual
+    update rule if this is to estimate a particular optimizer's reuse.
+    For discrete sampling use a valid score estimator in the callbacks.
+    """
+    class Call(torch.nn.Module):
+        def __init__(self,brain):
+            super().__init__();self.brain=brain
+        def forward(self,operation):
+            return operation(self.brain)
+    adapter=Call(model)
+    params=dict(model.named_parameters());train={k:v for k,v in params.items() if v.requires_grad}
+    loss_t=teach_loss(model)
+    gradients=torch.autograd.grad(loss_t,tuple(train.values()),create_graph=True,allow_unused=True)
+    updated=virtual_update(train,dict(zip(train,gradients)))
+    if set(updated)!=set(train):raise ValueError('virtual update must cover all trainable native coordinates')
+    virtual={'brain.'+n:updated.get(n,p) for n,p in params.items()}
+    virtual.update({'brain.'+n:b.detach().clone() for n,b in model.named_buffers()})
+    attempt=torch.func.functional_call(adapter,virtual,(attempt_without_answer,),strict=True)
+    # score_after_attempt accepts an already completed attempt, not live
+    # prospective trajectories or a chance to pick an answer retrospectively.
+    return score_after_attempt(attempt)

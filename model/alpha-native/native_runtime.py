@@ -218,20 +218,16 @@ def evolve_observation(model, state, packet, decisions):
 def express_from_state(model,h,ready,*,limit=40,return_state=False):
     """Actual brain expression from attained state; no semantic input to mouth."""
     if hasattr(model,'plan_expression'):
-        # Native unified brain forms an intended outcome before proposing
-        # external actions. No actual character is generated while the brain
-        # compares imagined plans; an independent internal thought is legal.
         result=[];attained=[]
         for i,available in enumerate(ready):
             if not available:
-                result.append(dict(answer='',stopped=False,ids=[],acquisition_finished=False))
+                result.append(dict(answer='',stopped=False,ids=[],acquisition_finished=False,interrupted=True))
                 attained.append(h[i:i+1]);continue
-            planned=model.plan_expression(h[i:i+1],prefix_legal,max_actions=limit,thought_budget=2)
-            # Only now does the passive transport codec emit the selected
-            # complete utterance. No greedy continuation or semantic decoder.
-            text=model.decode_bytes(planned['ids']).decode('utf8','replace')
-            result.append(dict(**planned,answer=text,acquisition_finished=True))
-            attained.append(model.execute_plan_state(h[i:i+1],planned) if return_state else h[i:i+1])
+            plan=model.plan_expression(h[i:i+1],max_actions=limit)
+            acted=plan.pop('_state');plan={k:v for k,v in plan.items() if not k.startswith('_')}
+            answer=plan.pop('text')
+            result.append(dict(**plan,answer=answer,acquisition_finished=True))
+            attained.append(acted)
         return (result,torch.cat(attained,0)) if return_state else result
     # Historical non-multimode implementations remain readable.
     # Resource exhaustion is not a brain decision to start speaking.
@@ -264,7 +260,7 @@ def express_from_state(model,h,ready,*,limit=40,return_state=False):
 def respond(model, state, questions, limit=40):
     if not questions or limit < 1:
         raise ValueError("need questions and positive generation limit")
-    if model.active_io:
+    if model.active_io and not hasattr(model,'form_expression_intent'):
         result=[]
         for text in questions:
             ids=torch.tensor([model.encode(text)],device=state.device,dtype=torch.long)
@@ -277,7 +273,7 @@ def respond(model, state, questions, limit=40):
     lengths = torch.tensor(list(map(len, seq)), device=state.device)
     ids = pad_sequence(seq, batch_first=True).to(state.device)
     h = state.expand(len(seq), *state.shape[1:])
-    if hasattr(model,'predict_expression_effect'):
+    if hasattr(model,'form_expression_intent'):
         acquisition=model.adaptive_observe(h,model.direction(ids),lengths)
         h=acquisition['state'];ready=acquisition['finished'].tolist()
         return express_from_state(model,h,ready,limit=limit)

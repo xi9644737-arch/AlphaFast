@@ -232,9 +232,14 @@ def bounded_relation_endpoint(q, displacement, radius2=1.-2e-5):
     a=displacement.square().sum(-1,keepdim=True)
     b=(q*displacement).sum(-1,keepdim=True)
     c=(radius2-q2).clamp_min(0.)
-    h=(b.square()+a*c).clamp_min(1e-30).sqrt()
-    positive=c/(h+b).clamp_min(1e-30)
-    negative=(h-b)/a.clamp_min(1e-30)
-    scale=torch.where(b>=0,positive,negative).clamp(0.,1.)
     crossing=(q2<radius2)&(endpoint.square().sum(-1,keepdim=True)>radius2)
-    return q+torch.where(crossing,scale,torch.ones_like(scale))*displacement
+    # Inactive roots must not produce Inf in backward (0*Inf is NaN).
+    one=torch.ones_like(a)
+    ac=torch.where(crossing,a,one);bc=torch.where(crossing,b,one)
+    cc=torch.where(crossing,c,one)
+    root=(bc.square()+ac*cc).clamp_min(torch.finfo(q.dtype).tiny).sqrt()
+    pos=crossing&(bc>=0);neg=crossing&~pos
+    posden=torch.where(pos,root+bc,one)
+    negden=torch.where(neg,ac,one)
+    scale=torch.where(pos,cc/posden,torch.where(neg,(root-bc)/negden,one))
+    return q+scale.clamp(0.,1.)*displacement

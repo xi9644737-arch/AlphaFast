@@ -119,7 +119,7 @@ def restore_course(a):
         pass
     elif previous['stage']=='02a imitate one sign' and not previous['passed']:
         pass
-    elif previous['stage'].startswith(('03a contextual expression','03b contextual direction','04a composite direction','04b partial consequence','04c modest sample growth','05a world goals and whole actions','05b causal action difference','05c counterfactual concept and frame','06a natural and intervened future','06b continuous outcome choice','06c nonverbal graduation trial','06d goal maintenance after feedback','07a participant intention and own goal','07b multiscale feedback and actual intervention gain','07c contingent long horizon','07d autonomous contingent returns','07e structured causal return','07f matched causal evolution','07g native internal time and compression','07h cross-context intention dialogue','07i diverse intent and information feedback','08a direct language interaction')):
+    elif previous['stage'].startswith(('03a contextual expression','03b contextual direction','04a composite direction','04b partial consequence','04c modest sample growth','05a world goals and whole actions','05b causal action difference','05c counterfactual concept and frame','06a natural and intervened future','06b continuous outcome choice','06c nonverbal graduation trial','06d goal maintenance after feedback','07a participant intention and own goal','07b multiscale feedback and actual intervention gain','07c contingent long horizon','07d autonomous contingent returns','07e structured causal return','07f matched causal evolution','07g native internal time and compression','07h cross-context intention dialogue','07i diverse intent and information feedback','08a direct language interaction' ,'09 native intent language')):
         pass
     else:raise ValueError('course transition is not appropriate')
     device='cuda' if torch.cuda.is_available() else 'cpu'
@@ -132,8 +132,13 @@ def restore_course(a):
         if key in state and state[key].shape[0]<m.state_dict()[key].shape[0]:
             fresh=torch.zeros_like(m.state_dict()[key]);n=state[key].shape[0]
             fresh[:n].copy_(state[key]);state[key]=fresh;expanded=True
+    # One-time explicit migration of new brain-native operators. Never
+    # tolerate missing existing weights or partial new-format checkpoints.
+    added={k for k in m.state_dict() if k.startswith(('brain_write.','view_uncertainty.','intent_drive.','brain_motor','brain_risk','brain_continue.','brain_duration.','motor_return.'))}
+    present=added.intersection(state)
+    if present and present!=added:raise ValueError('incomplete native intent operator checkpoint')
     incompat=m.load_state_dict(state,strict=False)
-    if set(incompat.missing_keys)-{'tensor_world_intent','world_intent_bias'} or incompat.unexpected_keys:
+    if set(incompat.missing_keys)!=(added-present) or incompat.unexpected_keys:
         raise ValueError(f'unexpected migration mismatch: {incompat}')
     h=torch.load(a.resume/'curriculum_initial.pt',map_location=device,weights_only=True)
     d=torch.load(a.resume/'curriculum_optimizer.pt',map_location=device,weights_only=True)

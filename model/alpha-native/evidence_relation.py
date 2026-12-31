@@ -730,7 +730,7 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
             angle=self.next_observation_phase(h)
             region=torch.zeros_like(valid)
             acquired_cost=h.new_zeros(B)
-            stepstate=h;gate=h.new_zeros((B,a))
+            stepstate=h;gate=h.new_zeros((B,a));measurement=[];wlp_sum=h.new_zeros(B)
             for j in range(3):
                 participating=looking&(stay>=j)
                 if not bool(participating.any()):break
@@ -741,7 +741,11 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
                 region=region|acquired.region;acquired_cost=acquired_cost+acquired.sample_cost
                 observation=acquired.mean+self.observation_moment(acquired.ordered_moment)
                 observation=observation+self.position_effect(torch.cat((acquired.position,lengths.to(h.dtype).log1p()[:,None]),1))
-                updated,g=self.advance_with_gate(stepstate,observation)
+                if hasattr(self,'observation_write'):
+                    updated,g,ev=self.observation_write(stepstate,observation,sample=sample)
+                    measurement.append(dict(**ev,active=participating))
+                    wlp_sum=wlp_sum+ev['write_logp']*participating
+                else:updated,g=self.advance_with_gate(stepstate,observation)
                 updated=self.with_observation_phase(updated,angle+self.observation_phase_feedback(observation))
                 mask=participating.reshape(B,*([1]*(h.ndim-1)))
                 stepstate=torch.where(mask,updated,stepstate)
@@ -754,9 +758,9 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
             cursor=torch.where(looking,(center+1).remainder(lengths.clamp_min(1)),cursor)
             physical=acquired_cost+thinking.to(h.dtype)*.5
             cost=cost+physical
-            logps.append((lp+looking.to(lp.dtype)*(loclp+wlp+plp+dlp)+thinking.to(lp.dtype)*dlp*int(h.ndim==5 and isinstance(self,MultimodeCoupledAlpha)))*alive)
+            logps.append((lp+wlp_sum+looking.to(lp.dtype)*(loclp+wlp+plp+dlp)+thinking.to(lp.dtype)*dlp*int(h.ndim==5 and isinstance(self,MultimodeCoupledAlpha)))*alive)
             gates.append(gate);trace.append(h)
-            actions.append(dict(mode=act,position=center,radius=radius,width=width,precision=prec,dwell=stay+1,features=features,region=region,phase=angle,physical_cost=physical,look=looking,alive=alive,mode_logits=mode,entropy=(ent+looking*(locent+we+pe+de))*alive))
+            actions.append(dict(measurements=measurement,mode=act,position=center,radius=radius,width=width,precision=prec,dwell=stay+1,features=features,region=region,phase=angle,physical_cost=physical,look=looking,alive=alive,mode_logits=mode,entropy=(ent+looking*(locent+we+pe+de))*alive))
             finished=finished|((act==2)&alive)
         states=torch.stack(trace,1) if trace else h[:,None][:,:0]
         return dict(state=h,trace=states,actions=actions,logp=logps,cost=cost,visits=visits,finished=finished,gates=gates)
@@ -923,6 +927,23 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         self.tensor_world_intent=tparam(6,2,360,2,2,2)
         self.world_intent_bias=nn.Parameter(torch.zeros(6,2))
 
+        # All plasticity here belongs to the brain. The peripheral transducer
+        # below has no parameters. It accepts an entire physical waveform.
+        self.brain_write=nn.Linear(r+a+1,1)
+        self.view_uncertainty=nn.Linear(r,a)
+        self.intent_drive=nn.Linear(r+6,a,bias=False)
+        self.brain_motor=tparam(22,360,2,2,2)
+        self.brain_motor_bias=nn.Parameter(torch.zeros(22))
+        self.brain_risk=tparam(1,360,2,2,2)
+        self.brain_risk_bias=nn.Parameter(torch.zeros(()))
+        self.brain_continue=nn.Linear(r,1)
+        # No prior evidence that extra unobserved computing improves the
+        # outcome; zero estimated advantage is not a mandatory depth.
+        nn.init.zeros_(self.brain_continue.weight);nn.init.zeros_(self.brain_continue.bias)
+        self.brain_duration=nn.Linear(r,1)
+        # Efference of the actual ordered signal, not words or semantic labels.
+        self.motor_return=nn.Linear(48,a,bias=False)
+
         self.tensor_exposure=nn.Linear(r,1)
         self.register_buffer('tensor_unit',torch.zeros(2,2,2))
         self.tensor_unit[0,0,0]=1
@@ -996,10 +1017,19 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         if self.residual_transport_strength:r=innovation_residual(q,r,self.residual_transport_strength)
         # Exposure from the full relation tensor is independent of phase norm.
         fraction=-torch.expm1(-rate.abs())
-        endpoint=bounded_relation_endpoint(q,fraction*r)
-        return rational_open_flow(X,endpoint_boost_coordinate(q,endpoint),b)
+        # The hyperbolic endpoint formula assumes an interior starting point.
+        # Exterior blocks may re-enter along the selected rank-one direction;
+        # no whole-field rescaling, and zero exposure is still identity.
+        interior=q.square().sum(-1,keepdim=True)<1.-2e-5
+        safe_q=torch.where(interior,q,torch.zeros_like(q))
+        displacement=torch.where(interior,fraction*r,torch.zeros_like(r))
+        endpoint=bounded_relation_endpoint(safe_q,displacement)
+        hyper=rational_open_flow(X,endpoint_boost_coordinate(safe_q,endpoint),b)
+        inward=target/torch.maximum(torch.ones_like(fraction),target.norm(dim=-1,keepdim=True)/math.sqrt(1.-4e-5))
+        repair=X+((inward-q)*fraction).unsqueeze(-1)*b.unsqueeze(-2)
+        return torch.where(interior.unsqueeze(-1),hyper,repair)
 
-    def couple_brain(self,h,transfer=None,*,internal=False,time_scale=1.):
+    def couple_brain(self,h,transfer=None,*,internal=False,time_scale=None,endogenous=None):
         eye=h[:,:120];b0=h[:,120:440];extra=h[:,440:]
         if transfer is None:transfer=self.transmission(h)
         else:
@@ -1011,17 +1041,25 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # The old learned conditional effect remains available at the scalar
         # embedding, while all tensor coordinates participate in common modes.
         scalar=self.brain_projection(h)
+        if endogenous is not None:
+            if not internal or endogenous.shape!=observed.shape:raise ValueError('invalid endogenous action')
+            observed=observed+endogenous
         z=self.interaction(scalar[:,120:440],observed+self.extra_transfer(scalar[:,440:]))
         z=z/(1+z.square().mean(-1,keepdim=True)).sqrt();ar,br=z.split((40,8),-1)
         active=h if not internal else torch.cat((torch.zeros_like(eye),h[:,120:]),1)
-        if not internal:active=torch.cat((eye*transfer.mean(-1,keepdim=True)[:,:,None,None,None],h[:,120:]),1)
+        if not internal:
+            # No mean-gate bypass: changing any blocked message coordinate or
+            # a private eye direction in the readout kernel cannot affect this
+            # brain step at fixed transmitted message and fixed brain state.
+            delivered_eye=torch.einsum('bo,ioxyz->bixyz',observed,self.tensor_eye_input)
+            active=torch.cat((delivered_eye,h[:,120:]),1)
         features=self.tensor_features(active)
         ar=torch.cat((ar,ar.new_zeros((ar.shape[0],5))),-1)
         left=ar[:,:,None]*self.tensor_unit[:,0,0]+torch.einsum('br,ira->bia',features,self.tensor_target)
         right=br[:,:,None,None]*self.tensor_unit[0]+torch.einsum('br,irxy->bixy',features,self.tensor_phase)
         phase=unit(right.tanh().reshape(-1,32));rate=self.tensor_exposure(features).sigmoid()*self.duration.tanh().abs()
-        if internal:
-            scale=torch.as_tensor(time_scale,device=h.device,dtype=h.dtype)
+        if internal or time_scale is not None:
+            scale=torch.as_tensor(1. if time_scale is None else time_scale,device=h.device,dtype=h.dtype)
             if scale.ndim==0:scale=scale.expand(len(h))
             scale=scale.reshape(len(h),1).clamp_min(0.)
             rate=rate*scale
@@ -1034,7 +1072,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # Existing coupled right action on the actual extended matrices, not
         # eight separate scalar slices. The extra relation shares all modes.
         pair=torch.stack(blocks[:2],1)
-        if internal:
+        if internal or time_scale is not None:
             # The closed right action also needs a zero-time identity.
             # Cayley generator of the existing polar rotation: the same
             # rotation at unit time, a norm-preserving varied-time action.
@@ -1049,8 +1087,35 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         out=torch.cat((eye,self.fold_tensor(closed[:,0],20),self.fold_tensor(closed[:,1],20),self.fold_tensor(blocks[2],5)),1)
         return out,transfer,result
 
+    def observation_write(self,h,o,*,transfer=None,sample=False):
+        # Forecast precedes observation. It is a learned next physical reading,
+        # not the internal projection mismatch in tensor_open.
+        predicted=self.predict_observation(h)
+        sigma=torch.nn.functional.softplus(self.view_uncertainty(self.brain_only_features(h)))+1e-4
+        innovation=o.detach()-predicted
+        surprise=(sigma.log()+.5*(innovation/sigma).square()).mean(-1,keepdim=True)
+        seen=self.receive_eye(h,o)
+        gate=self.transmission(seen) if transfer is None else torch.as_tensor(transfer,device=h.device,dtype=h.dtype)
+        message=self.eye_result(seen)*gate
+        # The message can be computed/received without a durable write. Only
+        # gated data (including its mismatch), never private raw eye content,
+        # is supplied to the brain's write decision.
+        delivered_error=(message-predicted*gate).square().mean(-1,keepdim=True)
+        logit=self.brain_write(torch.cat((self.brain_only_features(seen),message,delivered_error),-1))
+        write=torch.bernoulli(logit.sigmoid()).bool() if sample else logit>0
+        t=torch.nn.functional.softplus(logit)*write
+        updated=self.couple_brain(seen,gate,internal=False,time_scale=t)[0]
+        return updated,gate,dict(received=message,innovation=innovation,surprise=surprise,
+                                 write=write.squeeze(1),exposure=t.squeeze(1),
+                                 write_logp=torch.nn.functional.logsigmoid(torch.where(write,logit,-logit)).squeeze(1))
+
+    def observe_single(self,h,o):
+        # Even an externally supplied singleton is an available observation,
+        # never an instruction to read it. It can be skipped or revisited.
+        return self.adaptive_observe(h,o[:,None],torch.ones(len(h),device=h.device,dtype=torch.long))['state']
+
     def advance_with_gate(self,h,o,amplitude=None):
-        return self.couple_brain(self.receive_eye(h,o),amplitude)[:2]
+        return self.observation_write(h,o,transfer=amplitude)[:2]
 
     def think(self,h,amplitude=1.):
         # Internal time is independent of the eye-to-brain transfer gate.
@@ -1059,72 +1124,179 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
     def predict_observation(self,h):
         return self.future_readout(self.brain_projection(h)[:,120:])
 
-    def predict_expression_effect(self,h,utterance_ids):
-        """Predict consequences of a contemplated/emitted utterance by the
-        same internal state transition, before external feedback is revealed.
-        Selected output tokens become available as own observations; the
-        deterministic codec supplies text, not inferred meaning.
-        """
-        prospective=self.prospective_expression_state(h,utterance_ids)
-        return torch.einsum('bixyz,kixyz->bk',prospective[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
+    def brain_only_features(self,h):
+        return torch.einsum('bixyz,rixyz->br',h[:,120:],self.tensor_feedback[:,120:])
+
+    def form_expression_intent(self,h):
+        """Native prelinguistic act. No text, vocabulary, output limit,
+        listener response or word candidates are inputs to this transition."""
+        world,goal=self.world_intent_prediction(h)
+        other=self.predict_participant_intention(h)
+        f=self.brain_only_features(h)
+        # Eye's most recent selectively delivered result is available as a
+        # transient operand even if the earlier persistent write was declined.
+        delivered=self.transmission(h)*self.eye_result(h)
+        drive=self.intent_drive(torch.cat((f,world,goal,other),-1))+delivered
+        span=torch.nn.functional.softplus(self.brain_duration(f))
+        intent=self.couple_brain(h,internal=True,time_scale=span,endogenous=drive)[0]
+        return intent,world,goal,other
+
+    def motor_signal(self,intent,slots):
+        """Render the brain's intended outgoing field simultaneously at physical
+        offsets. Each carrier mixes two tensor components. No previous symbol,
+        token distribution or writable language state is visible here."""
+        if slots<1:raise ValueError('a positive physical capacity is required')
+        x=intent[:,120:].reshape(len(intent),1440,2)
+        w=self.brain_motor.reshape(22,1440,2)
+        j=torch.arange(1440,device=x.device,dtype=x.dtype)
+        freq=math.pi*torch.exp(-math.log(1024.)*(j/1439.))
+        phase=torch.arange(slots,device=x.device,dtype=x.dtype)[:,None]*freq
+        c,d=phase.cos(),phase.sin()
+        p=x[:,:,0,None]*w[:, :,0].T+x[:,:,1,None]*w[:,:,1].T
+        q=x[:,:,0,None]*w[:,:,1].T-x[:,:,1,None]*w[:,:,0].T
+        return torch.einsum('lk,bko->blo',c,p)+torch.einsum('lk,bko->blo',d,q)+self.brain_motor_bias
+
+    @staticmethod
+    def motor_target(text,like):
+        # One-to-one non-NUL Unicode scalar to canonical 21-bit physical word.
+        code=[ord(c)-1-(0x800 if ord(c)>0xDFFF else 0) for c in text]
+        if any(c=='\0' or 0xD800<=ord(c)<=0xDFFF for c in text):raise ValueError('invalid physical scalar')
+        n=torch.tensor(code,device=like.device,dtype=torch.long)
+        bits=((n[:,None]>>torch.arange(21,device=n.device))&1).to(like)
+        return bits
+
+    @staticmethod
+    def choose_motor_bits(signal,*,sample=False):
+        """Brain-side physical action selection; sampling is for on-policy
+        teaching. The mouth never receives probabilities or samples bits."""
+        if signal.ndim!=2 or signal.shape[1]!=22:raise ValueError('invalid motor field')
+        if not bool(torch.isfinite(signal).all()):raise FloatingPointError('nonfinite physical motor command')
+        return torch.bernoulli(signal.sigmoid()).bool() if sample else signal>0
+
+    @staticmethod
+    def transduce_motor(bits):
+        """Pure, deterministic fixed mouth. Its sole input is a physically
+        committed bit packet. Invalid words and resource cutoff are distinct."""
+        if bits.dtype!=torch.bool or bits.ndim!=2 or bits.shape[1]!=22:
+            raise ValueError('the physical mouth expects boolean drive lines only')
+        ends=(~bits[:,0]).nonzero().flatten()
+        n=int(ends[0]) if ends.numel() else len(bits)
+        packed=(bits[:n,1:].long()<<torch.arange(21,device=bits.device)).sum(-1).tolist()
+        valid=all(0<=i<0x110000-0x800-1 for i in packed)
+        text=''.join(chr(i+1+(0x800 if i+1>=0xD800 else 0)) if i<0x110000-0x800-1 else '\ufffd' for i in packed)
+        return text,bool(ends.numel()),valid,bits
+
+    def motor_efference(self,bits,n,ended,dtype):
+        """Order-sensitive physical corollary discharge; includes failed
+        codepoints and timeout separately. No real listener feedback here."""
+        x=bits[:n,1:].to(dtype)
+        j=torch.arange(n,device=bits.device,dtype=dtype)[:,None]
+        k=torch.arange(21,device=bits.device,dtype=dtype)[None,:]
+        phase=(j+1)*(k+1)*.61803398875
+        signed=2*x-1
+        values=torch.cat(((signed*phase.cos()).sum(0),(signed*phase.sin()).sum(0),
+                          x.new_tensor([math.log1p(n),int(ended),int(n>0),0.,0.,0.])))
+        return self.motor_return((values/math.sqrt(max(n,1)))[None])
+
+    def motor_branch(self,root,intent,bits,n,ended):
+        drive=self.motor_efference(bits,n,ended,root.dtype)
+        neutral=self.couple_brain(intent,internal=True,endogenous=torch.zeros_like(drive))[0]
+        acted=self.couple_brain(intent,internal=True,endogenous=drive)[0] if n else neutral
+        return acted,neutral
+
+    def whole_risk(self,commit,state):
+        # Original commitment is shared by all compared futures. Values
+        # estimate a common [0,1] measured failure, including downstream repair.
+        x=state[:,120:]*(1+commit[:,120:].tanh())
+        return torch.sigmoid(torch.einsum('bixyz,kixyz->bk',x,self.brain_risk)+self.brain_risk_bias)
+
+    def expression_candidate(self,h,slots,*,sample=False):
+        intent,world,goal,other=self.form_expression_intent(h)
+        signal=self.motor_signal(intent,slots)[0]
+        bits=self.choose_motor_bits(signal,sample=sample)
+        txt,ended,valid,bits=self.transduce_motor(bits)
+        acted,baseline=self.motor_branch(h,intent,bits,len(txt),ended)
+        rn=self.whole_risk(h,baseline);ra=self.whole_risk(h,acted)
+        cont=self.brain_continue(self.brain_only_features(h))
+        return dict(intent=intent,world=world,goal=goal,other=other,signal=signal,
+                    text=txt,ended=ended,valid=valid,bits=bits,acted=acted,
+                    baseline=baseline,natural_risk=rn,action_risk=ra,continue_value=cont)
 
     def prospective_action_state(self,h,action_directions):
-        """Common physical action preview, independent of language.
-        A caller supplies physical action directions, not semantic targets.
-        Internal thought may also advance without any external action.
-        """
         prospective=h
         for j in range(action_directions.shape[1]):
-            prospective=self.observe_single(prospective,action_directions[:,j])
+            prospective=self.couple_brain(prospective,internal=True,endogenous=action_directions[:,j])[0]
         return prospective
 
-    def prospective_expression_state(self,h,utterance_ids):
-        # Language is merely one external action interface to the same brain.
-        return self.prospective_action_state(h,self.direction(utterance_ids)+self.action_delta)
+    def expression_demonstration_loss(self,h,text,*,intent=None):
+        """Whole broadcast imitation. Teacher text supplies physical targets
+        AFTER the attempt; no teacher prefix or teacher-supplied meaning."""
+        if intent is None:intent=self.form_expression_intent(h)[0]
+        z=self.motor_signal(intent,len(text)+1)[0]
+        drive=self.motor_target(text,z)
+        target=torch.cat((torch.ones_like(z[:-1,:1]),drive),1)
+        cost=torch.nn.functional.binary_cross_entropy_with_logits
+        # Inactive data lines at the terminal instant have no target.
+        return (cost(z[:-1],target) if text else z.sum()*0.)+cost(z[-1,0],z.new_zeros(()))
 
-    def expression_path(self,h,ids,*,completed):
-        """Actual or teacher-demonstrated external action sequence.
-        Input ids are already chosen symbols, not a semantic decoder.
-        A nonterminated sequence never receives a fabricated end action.
-        """
-        events=list(ids)+([0] if completed else [])
-        current=h;decisions=[];effect_scores=[]
-        for event in events:
-            index=torch.tensor([event],device=h.device)
-            z=self.read(current).log_softmax(-1)
-            current=self.observe_single(current,self.direction(index)+self.action_delta)
-            effect=torch.einsum('bixyz,kixyz->bk',current[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
-            decisions.append(z[0,event]);effect_scores.append(effect)
-        final=torch.einsum('bixyz,kixyz->bk',current[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
-        return dict(logprob=torch.stack(decisions).mean() if decisions else None,
-                    final_effect=final,steps=effect_scores)
+    def measured_expression_loss(self,root,action_state,*,observed_loss):
+        # No hypothetical branch labels. Use one measured continuation at a
+        # time, including when the actual action was nonintervention.
+        y=torch.as_tensor(observed_loss,device=root.device,dtype=root.dtype).reshape(-1,1)
+        if not torch.isfinite(y).all() or bool(((y<0)|(y>1)).any()):raise ValueError('need actual loss in [0,1]')
+        return (self.whole_risk(root,action_state)-y).square().mean()
+
+    def learn_actual_expression(self,plan,observed_loss,*,prior_loss=None):
+        """Whole external outcome loss plus an on-policy score for a free
+        physical attempt, if sampled. Prior must be known before that draw.
+        A timeout is not silently given a fabricated learner feedback label."""
+        cost=torch.as_tensor(observed_loss,device=plan['_state'].device,dtype=plan['_state'].dtype)
+        pred=self.measured_expression_loss(plan['_decision'],plan['_state'],observed_loss=observed_loss)
+        score=plan['_policy']
+        if not score:return pred
+        if prior_loss is None:prior_loss=0.
+        advantage=(cost-cost.new_tensor(prior_loss)).detach()
+        return pred+advantage*torch.stack(score).sum()
+
+    def receive_actual_feedback(self,plan,text,*,sample=False,budget=None):
+        """No reset, no teacher action, no unobserved counterfactual. Even the
+        final reply of an episode can be sensed and returned to its caller."""
+        h=plan['_state']
+        if not text:return {'state':h,'finished':torch.zeros(1,device=h.device,dtype=torch.bool),'actions':[]}
+        ids=torch.tensor([self.encode(text)],device=h.device,dtype=torch.long)
+        return self.adaptive_observe(h,self.direction(ids),torch.tensor([ids.shape[1]],device=h.device),sample=sample,budget=budget)
+
+    def learn_from_paired_paths(self,short,long,*,short_loss,long_loss,
+                                short_work,long_work,same_visible_history,goal_unchanged):
+        """Eq.25/28/29 on matched real-world rollouts, not latent distillation.
+        Cases and comparison horizon are fixed by the caller BEFORE feedback.
+        No long path containing a later external reply can teach an earlier
+        path as if the latter already knew it. No penalty for speech itself."""
+        if not same_visible_history or not goal_unchanged or not 0<=short_work<long_work:
+            raise ValueError('unmatched histories/goals or no actual saving')
+        if short['interrupted'] or long['interrupted']:raise ValueError('not two completed paths')
+        k=short['thoughts']
+        if not (long['thoughts']>k and all(torch.equal(x.detach(),y.detach()) for x,y in zip(short['_trajectory'],long['_trajectory'][:k+1]))):
+            raise ValueError('the short decision must be an actual pre-continuation branch on the long path')
+        # Each path is supervised by its OWN actual downstream loss. A
+        # matched alternate outcome is only a baseline, never an invented
+        # target. Positive advantage for a short sampled action only if its
+        # measured behavior warrants it. Compare full task costs separately.
+        short_term=self.learn_actual_expression(short,short_loss,prior_loss=long_loss)
+        long_term=self.learn_actual_expression(long,long_loss,prior_loss=short_loss)
+        adv=self.measured_compute_loss(short['_decision'],immediate_loss=short_loss,
+                                       continued_loss=long_loss)
+        return short_term+long_term+adv
+
+    def measured_compute_loss(self,h,*,immediate_loss,continued_loss,actual_cost=0.):
+        # Eq.27: only paired, actually completed continuations of the same
+        # goal and evidence. Do not replace unavailable outcomes by zero.
+        c=self.brain_continue(self.brain_only_features(h))
+        y=c.new_tensor(immediate_loss)-c.new_tensor(continued_loss)-c.new_tensor(actual_cost)
+        return (c-y.reshape(-1,1)).square().mean()
 
     def learn_expression_loss(self,h,teacher_ids,actual_ids,*,semantic_success,actual_stopped,actual_effect_quality=None):
-        """Teacher imitation plus actual externally verified communication.
-        Completion is semantic success AND a deliberate end, never just EOS.
-        Real feedback changes the brain's shared action scores and predicted
-        consequences. The mouth has no trainable parameters.
-        """
-        teacher=self.expression_path(h,teacher_ids,completed=bool(teacher_ids))
-        actual=self.expression_path(h,actual_ids,completed=bool(actual_ids) and actual_stopped)
-        quality=semantic_success if actual_effect_quality is None else actual_effect_quality
-        target=h.new_tensor([[float(quality),float(semantic_success and actual_stopped)]])
-        bce=torch.nn.functional.binary_cross_entropy_with_logits
-        outcome=bce(actual['final_effect'],target)+bce(teacher['final_effect'],torch.ones_like(target))
-        # Every demonstrated prefix can be continued. Only the demonstrated
-        # finished utterance receives the positive completion supervision.
-        if len(teacher['steps'])>1:
-            early=torch.cat(teacher['steps'][:-1],0)[:,1]
-            outcome=outcome+bce(early,torch.zeros_like(early))
-        imitate=-teacher['logprob'] if teacher['logprob'] is not None else outcome.new_zeros(())
-        decision=imitate.new_zeros(())
-        if actual['logprob'] is not None:
-            if semantic_success and actual_stopped:decision=-actual['logprob']
-            else:
-                # Finite contrast of the actual failed expression against
-                # the teacher demonstration, rather than a reward for EOS.
-                decision=torch.nn.functional.softplus(actual['logprob']-teacher['logprob']) if teacher['logprob'] is not None else decision
-        return imitate+.35*outcome+.35*decision,dict(meaning=float(target[0,0]),complete=float(target[0,1]),predicted=actual['final_effect'].detach().sigmoid().tolist()[0],imitation=float(imitate.detach()),outcome=float(outcome.detach()),decision=float(decision.detach()))
+        raise RuntimeError('Use expression_demonstration_loss and measured_expression_loss with the actual committed action state; historical prefix scoring is disabled.')
 
     def world_intent_prediction(self,h):
         """The same brain predicts development and an intended effect.
@@ -1148,228 +1320,129 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         difference=prospective[:,120:]-baseline[:,120:]
         return 2*(0.5*(torch.einsum('bixyz,kixyz->bk',difference,self.tensor_world_intent[2])+self.world_intent_bias[2])).tanh()
 
-    def plan_score(self,prospective,baseline,natural,goal,affinity):
-        effect=self.predict_actual_action_outcome(prospective,baseline)
-        confidence=torch.einsum('bixyz,kixyz->bk',prospective[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
-        understood,completion=confidence.sigmoid().unbind(-1)
-        # All these readouts have COMMON external outcome coordinates.
-        # Prediction without intervention is not a desired outcome or an
-        # action effect. The causal intervention adds its predicted change.
-        final=natural+effect
-        mismatch=(final-goal).square().sum(-1)
-        # Compare actual expected goal attainment without penalizing
-        # intervention, speech, or the length of an action. Symbol affinity
-        # can propose candidates but does not decide between futures.
-        # The displacement is trained on observed outcomes, including
-        # ignored interventions. Multiplying it by response probability again
-        # would count failed responses twice. The response prediction remains
-        # separately learnable, but does not double-discount actual effects.
-        score=-mismatch
-        return score,effect,completion
+    def communicative_effect(self,state):
+        # Two separate externally verifiable questions. Neither "understood"
+        # nor "nothing remains to say" is inferred merely from a STOP pulse.
+        return torch.einsum('bixyz,kixyz->bk',state[:,120:],self.tensor_expression_effect)+self.expression_effect_bias
 
-    def plan_expression(self,h,legal_fn,*,max_actions,beam_width=5,proposal_width=16,thought_budget=1):
-        """Contemplate completed action paths before any external emission.
-        The physical action readout proposes possible actions. Whole-path
-        terminal consequences, NOT next-token probability, select a plan.
-        An independent internal-thought proposal may be chosen instead of
-        immediate action. Budget bounds resources, not expression length.
-        """
-        if h.shape[0]!=1 or max_actions<1:raise ValueError('one brain and positive planning budget')
-        world,goal=self.world_intent_prediction(h)
-        roots=[(h,0)];inner=h
-        for tick in range(thought_budget):
-            inner=self.think(inner);roots.append((inner,tick+1))
-        # Tuple contains attained prospective state, planned emitted symbols,
-        # action proposal affinity, and internal thought count.
-        live=[(state,[],0.,tick,state) for state,tick in roots]
-        # Genuine deliberate nonintervention: no synthetic end action and
-        # no mouth call; the world is predicted to continue naturally.
-        # No emission is evaluated by the same brain prediction of actual
-        # complete communication success (not by physical position error).
-        natural_quality=(torch.einsum('bixyz,kixyz->bk',h[:,120:],self.tensor_expression_effect)+self.expression_effect_bias).sigmoid()
-        natural_score=float(natural_quality[0,1])
-        terminal=[(natural_score,[],0,natural_score,[0.]*goal.shape[-1],0.)];considered=0
-        for depth in range(max_actions+1):
-            if not live:break
-            states=torch.cat([v[0] for v in live],0)
-            raw=self.read(states).log_softmax(-1)
-            parent=[];event=[];next_affinity=[];prefixes=[];ticks=[];is_end=[]
-            for i,(_,prefix,prior,thinks,_) in enumerate(live):
-                allowed,complete=legal_fn(self,prefix)
-                if complete and prefix:
-                    parent.append(i);event.append(0);next_affinity.append(prior+float(raw[i,0]));prefixes.append(prefix);ticks.append(thinks);is_end.append(True)
-                if depth<max_actions:
-                    ids=torch.tensor([int(x) for x in allowed if int(x)!=0],device=h.device)
-                    if len(ids):
-                        best=ids[raw[i,ids].topk(min(proposal_width,len(ids))).indices]
-                        for k in best.tolist():
-                            parent.append(i);event.append(k);next_affinity.append(prior+float(raw[i,k]));prefixes.append(prefix+[k]);ticks.append(thinks);is_end.append(False)
-            if not event:break
-            p=torch.tensor(parent,device=h.device);a=torch.tensor(event,device=h.device)
-            nextstate=self.observe_single(states.index_select(0,p),self.direction(a)+self.action_delta)
-            affinities=h.new_tensor([v/max(len(prefix)+int(end),1) for v,prefix,end in zip(next_affinity,prefixes,is_end)])
-            baselines=torch.cat([v[4] for v in live],0).index_select(0,p)
-            # Actual complete semantic outcome is a single joint event;
-            # do not multiply its probability again or reuse a position cost.
-            effects=(torch.einsum('bixyz,kixyz->bk',nextstate[:,120:],self.tensor_expression_effect)+self.expression_effect_bias).sigmoid()
-            completion=effects[:,1]
-            scores=completion
-            outcomes=self.predict_actual_action_outcome(nextstate,baselines)
-            considered+=len(event)
-            continuations=[]
-            for j in range(len(event)):
-                record=(float(scores[j]),prefixes[j],ticks[j],float(completion[j]),outcomes[j].tolist(),float(affinities[j]))
-                if is_end[j]:terminal.append(record)
-                else:continuations.append((float(affinities[j]),j))
-            # A resource-bounded proposal frontier; each completion remains
-            # in the whole-plan comparison. It is not emitted as a token.
-            continuations.sort(reverse=True)
-            live=[(nextstate[j:j+1],prefixes[j],next_affinity[j],ticks[j],baselines[j:j+1]) for _,j in continuations[:beam_width]]
-        if not terminal:
-            return dict(ids=[],stopped=False,goal=goal[0].tolist(),world=world[0].tolist(),forecast=None,thoughts=0,considered=considered,plans=0)
-        terminal.sort(key=lambda row:row[0],reverse=True)
-        score,ids,thoughts,complete,effect,affinity=terminal[0]
-        forecast=(world[0]+world.new_tensor(effect)).tolist()
-        return dict(ids=ids,stopped=True,intervened=bool(ids),goal=goal[0].tolist(),world=world[0].tolist(),forecast=forecast,effect=effect,thoughts=thoughts,considered=considered,plans=len(terminal),completion=complete if ids else None,score=score,alternatives=[dict(ids=x[1],forecast=(world[0]+world.new_tensor(x[4])).tolist(),effect=x[4],score=x[0],thoughts=x[2],stopped=True,intervened=bool(x[1])) for x in terminal[:4]])
+    def real_listener_loss(self,plan,feedback,*,understood=None,complete=None):
+        """Train only reported listener consequences, plus readings the eye
+        actually made. Missing/private outcomes do not become zero labels."""
+        z=self.communicative_effect(plan['_state']);terms=[]
+        for i,outcome in enumerate((understood,complete)):
+            if outcome is not None:
+                y=z.new_tensor(float(outcome))
+                if not 0<=float(y)<=1:raise ValueError('invalid listener report')
+                terms.append(torch.nn.functional.binary_cross_entropy_with_logits(z[0,i],y))
+        measurements=[]
+        for step in feedback['actions']:
+            for m in step['measurements']:
+                if bool(m['active'].any()):measurements.append(m['surprise'][m['active']].mean())
+        if measurements:terms.append(torch.stack(measurements).mean())
+        if not terms:raise ValueError('no verified or observed outcome; skip this loss')
+        return torch.stack(terms).sum()
 
-    def episode_action_difference(self,h,states):
-        # Same native evolution with zero actuator input is the matched
-        # counterfactual clock step. Do not learn the common autonomous
-        # drift of all actions as if it were a causal intervention effect.
-        neutral=self.prospective_action_state(h,h.new_zeros(len(h),1,self.m+self.k))
-        change=states[:,:,120:]-neutral[:,None,120:]
-        return torch.cat((torch.zeros_like(change[:,:1]),change[:,1:]),1)
+    def deliberate(self,h,*,compute_limit=16,sample=False):
+        if len(h)!=1 or compute_limit<0:raise ValueError('invalid deliberation request')
+        policy=[];clock=[];states=[]
+        for steps in range(compute_limit+1):
+            adv=self.brain_continue(self.brain_only_features(h)).squeeze()
+            go=bool(torch.bernoulli(adv.sigmoid()).item()) if sample else bool(adv.item()>0)
+            if sample:policy.append(torch.nn.functional.logsigmoid(adv if go else -adv))
+            clock.append(adv);states.append(h)
+            if not go or steps==compute_limit:return h,steps,go,policy,clock,states
+            span=torch.nn.functional.softplus(self.brain_duration(self.brain_only_features(h)))
+            h=self.think(h,span)
 
-    def preview_episode_actions(self,h,available):
-        # Stop commits no new physical action; every other choice uses
-        # the same native action evolution. Inquiry is one of those choices.
-        # Value is measured against actual no-further-intervention outcomes.
-        if available.ndim != 2 or available.shape[1] != self.m+self.k:
-            raise ValueError('invalid physical action interface')
-        b=len(h);k=len(available)
-        roots=h[:,None].expand(b,k,*h.shape[1:]).reshape(b*k,*h.shape[1:])
-        directions=available[None].expand(b,-1,-1).reshape(b*k,1,-1)
-        next_states=self.prospective_action_state(roots,directions).reshape(b,k,*h.shape[1:])
-        states=torch.cat((h[:,None],next_states),1)
-        change=self.episode_action_difference(h,states)
-        # Actual terminal displacement and its second moment share the
-        # external coordinates of the brain's natural and intended future.
-        # E[goal-distance improvement] = 2 E[(G-W)·D] - E[||D||²].
-        # The residual captures information-mediated correlation and any
-        # remaining discrepancy measured from actual full trajectories.
-        delta=torch.einsum('bnixyz,kixyz->bnk',change,self.tensor_world_intent[5])
-        extra=torch.einsum('bnixyz,kixyz->bnk',change,self.tensor_world_intent[4])
-        world,goal=self.world_intent_prediction(h)
-        energy=delta.square().sum(-1)+extra[:,:,1].clamp_min(0)
-        gain=2*((goal-world)[:,None]*delta).sum(-1)-energy+extra[:,:,0]
-        moments=torch.stack((gain,energy),dim=-1)
-        return states,moments
+    def forecast_future(self,h,*,compute_limit=16):
+        rows=[self.deliberate(row[None],compute_limit=compute_limit) for row in h]
+        state=torch.cat([r[0] for r in rows],0)
+        return dict(state=state,prediction=self.predict_observation(state),
+                    interrupted=[r[2] for r in rows],thoughts=[r[1] for r in rows])
 
-    def plan_episode_action(self,h,available):
-        state,moments=self.preview_episode_actions(h,available)
-        chosen=moments[:,:,0].argmax(1)
-        attained=state[torch.arange(len(h),device=h.device),chosen]
-        return chosen,attained,moments
+    def future_loss(self,h,actual,*,compute_limit=16):
+        result=self.forecast_future(h,compute_limit=compute_limit)
+        if any(result['interrupted']):raise ValueError('unfinished forecast; not an autonomous stop')
+        if actual.shape!=result['prediction'].shape:raise ValueError('incompatible physical outcome')
+        return (result['prediction']-actual.detach()).square().mean()
 
-    def plan_physical_actions(self,h,available,*,horizon=2,thought_budget=1,continuing_intent=None):
-        """Goal-directed nonverbal action through physical affordances.
-        Available directions are actual actuator interface inputs, not
-        known effects or target labels. The same brain previews native
-        action dynamics and compares complete external future outcomes.
-        No characters or language readout participate.
-        """
-        import itertools
-        if available.ndim!=2 or available.shape[1]!=(self.m+self.k) or horizon<1:
-            raise ValueError('invalid physical action interface')
-        world,goal=self.world_intent_prediction(h)
-        inferred_other=self.predict_participant_intention(h)
-        # A continuing intention is the brain's own previously formed goal
-        # for this same episode, not a teacher-supplied target. A new
-        # episode may independently form an intention.
-        if continuing_intent is not None:goal=continuing_intent
-        B=len(h);natural_score=-(world-goal).square().sum(-1)
-        best_score=natural_score.clone()
-        best_effect=torch.zeros_like(world);best_future=world.clone()
-        chosen=[[] for _ in range(B)];chosen_thought=[0]*B;count=1
-        inner=h
-        for tick in range(thought_budget+1):
-            if tick:inner=self.think(inner)
-            for length in range(1,horizon+1):
-                paths=list(itertools.product(range(len(available)),repeat=length))
-                ids=torch.tensor(paths,device=h.device,dtype=torch.long)
-                root=inner[:,None].expand(B,len(paths),*inner.shape[1:]).reshape(B*len(paths),*inner.shape[1:])
-                actions=available[ids][None].expand(B,-1,-1,-1).reshape(B*len(paths),length,available.shape[1])
-                after=self.prospective_action_state(root,actions)
-                base=world[:,None].expand(B,len(paths),-1).reshape(B*len(paths),-1)
-                target=goal[:,None].expand(B,len(paths),-1).reshape(B*len(paths),-1)
-                score,effect,_=self.plan_score(after,root,base,target,h.new_zeros(B*len(paths)))
-                score=score.reshape(B,len(paths))
-                effect=effect.reshape(B,len(paths),-1)
-                index=score.argmax(-1)
-                picked=score.gather(1,index[:,None])[:,0]
-                for j in range(B):
-                    if float(picked[j])>float(best_score[j]):
-                        best_score[j]=picked[j];best_effect[j]=effect[j,index[j]]
-                        best_future[j]=world[j]+best_effect[j]
-                        chosen[j]=list(paths[int(index[j])]);chosen_thought[j]=tick
-                count+=len(paths)
-        records=[dict(actions=chosen[i],thoughts=chosen_thought[i],world=world[i].tolist(),
-                      goal=goal[i].tolist(),other_intent=inferred_other[i].tolist(),effect=best_effect[i].tolist(),forecast=best_future[i].tolist(),
-                      intervened=bool(chosen[i]),score=float(best_score[i]),natural_score=float(natural_score[i]),expected_gain=float(best_score[i]-natural_score[i]),plans=count)
-                 for i in range(B)]
-        return records
+    def plan_expression(self,h,*,max_actions,compute_limit=16,sample=False):
+        """Self-selected latent computation, one whole motor command per
+        state, no language search. A safety interruption is not voluntary
+        silence or task completion. Counters distinguish actual native steps."""
+        if len(h)!=1 or max_actions<1 or compute_limit<0:raise ValueError('bad physical resource limit')
+        h,steps,wants_think,policy,clock,thought_states=self.deliberate(h,compute_limit=compute_limit,sample=sample)
+        if wants_think:
+            world,goal=self.world_intent_prediction(h)
+            return dict(ids=[],text='',stopped=False,intervened=False,transport_valid=True,interrupted=True,
+                        world=world[0].detach().tolist(),goal=goal[0].detach().tolist(),
+                        participant=self.predict_participant_intention(h)[0].detach().tolist(),
+                        forecast=world[0].detach().tolist(),thoughts=steps,score=None,_state=h,_decision=h,_policy=policy,_clock=clock,_trajectory=thought_states)
+        c=self.expression_candidate(h,max_actions,sample=sample)
+        gain=c['natural_risk']-c['action_risk']
+        interrupted=False
+        willing=bool(gain.item()>0)
+        if sample and not interrupted:
+            willing=bool(torch.bernoulli(torch.sigmoid(gain)).item())
+        if sample:
+            # Score exactly the physical bits actually used by the sampled
+            # whole command, never a teacher-forced character sequence.
+            n=len(c['text']);z=c['signal'];bits=c['bits']
+            cost=torch.nn.functional.binary_cross_entropy_with_logits
+            boundary=z[:n+int(c['ended']),0]
+            policy.append(-cost(boundary,bits[:len(boundary),0].to(z),reduction='sum'))
+            if n:policy.append(-cost(z[:n,1:],bits[:n,1:].to(z),reduction='sum'))
+            if n:policy.append(torch.nn.functional.logsigmoid(gain if willing else -gain).sum())
+        executes=(not interrupted) and willing and bool(c['text'])
+        if executes:
+            text=c['text'];finished=c['ended'];state=c['acted']
+            effect=self.predict_actual_action_outcome(state,c['baseline'])
+        else:
+            text='';finished=not interrupted;state=c['baseline'] if not interrupted else h
+            effect=torch.zeros_like(c['world'])
+        response=self.communicative_effect(state).sigmoid()[0]
+        return dict(ids=self.encode(text),text=text,stopped=finished,intervened=executes,
+                    understood_forecast=float(response[0].detach()),complete_forecast=float(response[1].detach()),
+                    transport_valid=c['valid'] if executes else True,
+                    interrupted=interrupted or (executes and not c['ended']),
+                    world=c['world'][0].detach().tolist(),goal=c['goal'][0].detach().tolist(),
+                    participant=c['other'][0].detach().tolist(),forecast=(c['world']+effect)[0].detach().tolist(),
+                    natural_risk=float(c['natural_risk'].detach()),action_risk=float(c['action_risk'].detach()),
+                    thoughts=steps,score=float(gain.detach()),_state=state,_decision=h,_policy=policy,_clock=clock,_trajectory=thought_states)
 
-    def execute_physical_plan(self,h,available,plan):
-        actual=h
-        for _ in range(int(plan.get('thoughts',0))):actual=self.think(actual)
-        if plan['actions']:
-            ids=torch.tensor(plan['actions'],device=h.device)
-            actual=self.prospective_action_state(actual,available[ids][None])
-        return actual
+    def propose_continuous_action(self,h):
+        """One unlabelled native physical action direction, not a teacher's
+        list of permitted semantic choices. Does not execute any device."""
+        intent,world,goal,other=self.form_expression_intent(h)
+        drive=self.intent_drive(torch.cat((self.brain_only_features(intent),world,goal,other),-1))
+        natural=self.couple_brain(intent,internal=True,endogenous=torch.zeros_like(drive))[0]
+        acted=self.couple_brain(intent,internal=True,endogenous=drive)[0]
+        r0=self.whole_risk(h,natural);ra=self.whole_risk(h,acted)
+        return dict(command=drive,natural_state=natural,prospective_state=acted,
+                    natural_risk=r0,action_risk=ra,gain=r0-ra)
+
+    def plan_episode_action(self,*args,**kwargs):
+        raise RuntimeError('Historical teacher-supplied action bank is not a current actuator. Use propose_continuous_action.')
 
     def execute_plan_state(self,h,plan):
-        """Commit only the chosen native actions, then receive real external
-        feedback on this attained state. Speculative branches never write it.
-        """
-        actual=h
-        for _ in range(int(plan.get('thoughts',0))):actual=self.think(actual)
-        if plan.get('intervened',bool(plan.get('ids'))):
-            ids=list(plan['ids'])+([0] if plan['stopped'] else [])
-            utterance=torch.tensor([ids],device=h.device,dtype=torch.long)
-            actual=self.prospective_expression_state(actual,utterance)
-        return actual
+        if '_state' not in plan:raise ValueError('pass the actual, unstripped decision record')
+        return plan['_state']
 
-    def choose_expression_batch(self,h,legal,log_prob=None):
-        """Same full physical action choice, batching independent previews.
+    def choose_expression_batch(self,*args,**kwargs):
+        raise RuntimeError('No next-character decision surface on the tensor brain')
 
-        Every transport-legal event is considered for the corresponding brain.
-        The chunk size is only a memory boundary; no semantic shortlist.
-        """
-        if any(not group for group in legal):raise ValueError('no physically legal expression')
-        if log_prob is None:log_prob=self.read(h).log_softmax(-1)
-        row=torch.repeat_interleave(torch.arange(len(legal),device=h.device),torch.tensor([len(g) for g in legal],device=h.device))
-        ids=torch.tensor([k for group in legal for k in group],dtype=torch.long,device=h.device)
-        parts=[]
-        for indices,block in zip(row.split(192),ids.split(192)):
-            consequence=self.predict_expression_effect(h.index_select(0,indices),block[:,None])
-            quality=torch.nn.functional.logsigmoid(consequence[:,0])
-            completion=torch.where(block==0,torch.nn.functional.logsigmoid(consequence[:,1]),torch.zeros_like(quality))
-            parts.append(log_prob[indices,block]+quality+completion)
-        scores=torch.cat(parts);result=[];offset=0
-        for group in legal:
-            j=int(scores[offset:offset+len(group)].argmax())
-            result.append(int(group[j]));offset+=len(group)
-        return result
-
-    def choose_expression(self,h,legal,log_prob=None):
-        if log_prob is not None:log_prob=log_prob.reshape(1,-1)
-        return self.choose_expression_batch(h,[legal],log_prob)[0]
+    def choose_expression(self,*args,**kwargs):
+        raise RuntimeError('No next-character decision surface on the tensor brain')
 
     def read(self,h):
-        # Brain chooses external symbols through the shared language action
-        # coordinates. The physical mouth itself has no persistent state.
-        if h.shape[-3:]==(2,2,2):h=self.brain_projection(h)
-        return super().read(h)
+        raise RuntimeError('A tensor brain state is not a next-token distribution. Use plan_expression or motor_signal after forming intent.')
+
+    def forward(self,x,h=None,details=False):
+        if x.ndim!=2 or x.shape[1]==0:raise ValueError('expected a physical input packet')
+        o=self.direction(x)
+        if h is None:h=self.tensorize(self.initial(o.new_zeros((len(x),320))))
+        acquired=self.adaptive_observe(h,o,torch.full((len(x),),x.shape[1],device=x.device,dtype=torch.long))
+        return acquired if details else acquired['state']
 
 
 def migrate_multimode(parent,initial_state):

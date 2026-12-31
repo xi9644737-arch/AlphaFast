@@ -121,11 +121,12 @@ def bounded_ridge(X,Y):
     # Minimum-norm regularized fit, lambda selected using analytic leave-one
     # achieved-row-out on teaching data only, never held-out exam scenes.
     x=X.double();y=Y.double();xm=x.mean(0,keepdim=True);ym=y.mean(0,keepdim=True);x=x-xm;y=y-ym
+    if len(x)<2:raise ValueError('leave-one-out with a free intercept needs at least two distinct rows')
     k=x@x.T;I=torch.eye(len(x),device=x.device,dtype=x.dtype);eig=torch.linalg.eigvalsh(k).clamp_min(0);scale=eig[-1].clamp_min(1e-12)
     best=None
     for factor in (.0001,.001,.01,.1,1.):
         l=scale*factor;inv=torch.linalg.solve(k+l*I,I)
-        err=((inv@y)/inv.diag()[:,None]).square().mean()
+        err=((l*(inv@y))/(l*inv.diag()[:,None]-1./len(x)).clamp_min(torch.finfo(x.dtype).eps)).square().mean()
         if best is None or float(err)<best[0]:best=(float(err),l,inv)
     w=x.T@best[2]@y;bias=ym-xm@w
     return w.to(X),bias[0].to(X),best[0],float(best[1])
