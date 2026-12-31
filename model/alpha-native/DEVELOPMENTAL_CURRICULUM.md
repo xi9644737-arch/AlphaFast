@@ -164,3 +164,10 @@ will produce the teacher's achieved returns. In the first held-out
 causal-family experiment, that mismatch and shared-state interference
 left graduation unsuccessful. Source is experimental; no formal
 checkpoint was replaced.
+
+The continuation experiment replaces teacher-selected continuation paths
+with actual autonomous continuation in each resettable branch. It jointly
+learns observed natural development, explicit/clarified intent, and new
+observation outcomes. The held-out saturated-coupling relation still
+exhibited stop collapse (23 of 24 first decisions), despite maintaining
+independent observation accuracy. No graduation or checkpoint promotion.
