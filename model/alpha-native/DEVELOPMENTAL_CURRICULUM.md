@@ -200,3 +200,14 @@ an exact general semigroup: phase/target/state and the coupled closed
 action change after successive steps. The initial real-world future
 prediction course failed to establish successful long-to-short transfer;
 do not compress inaccurate trajectories.
+
+The intent course shifts away from complex physical worlds: the eye
+receives actual simple utterances, and the same native brain chooses
+a physical offer, inquiry, wait or stop. The virtual participant's
+acceptance, rejection, clarification and changed intention are real
+simulated external feedback. A minimum-norm teaching-only readout fit
+reduces uncontrolled nullspace weights. Trial 07h improved local intent
+judgments, but the held-out set includes repeated utterances/contexts
+and the original observation ability regressed. The post-run indexed
+observation readout assignment bug is fixed in source, not credited
+as a successful rerun. Graduation remains unpassed.
