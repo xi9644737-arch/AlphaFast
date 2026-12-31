@@ -218,3 +218,13 @@ up/down) rather than the object-offer family. Numerical observation
 rehearsal writes the corrected coordinates with index_copy_. It restores
 the simple independent observation task, but the new intention/control
 task still fails; this is not graduation.
+
+Direct natural-language teaching supersedes the artificial nonverbal
+offer menu. The brain proposes legal codec sequences from its full
+language inventory and compares learned complete-expression success,
+including the possibility of genuinely remaining silent. A physical
+position error no longer scores language responses. Empty utterances
+do not fabricate an emitted stop symbol in feedback. Teacher language
+is demonstrated only after autonomous attempts; actual external meaning
+and observed correction both train the shared field. The first direct
+course did not learn reliable speech and showed too much stopping.

@@ -1105,8 +1105,8 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         Real feedback changes the brain's shared action scores and predicted
         consequences. The mouth has no trainable parameters.
         """
-        teacher=self.expression_path(h,teacher_ids,completed=True)
-        actual=self.expression_path(h,actual_ids,completed=actual_stopped)
+        teacher=self.expression_path(h,teacher_ids,completed=bool(teacher_ids))
+        actual=self.expression_path(h,actual_ids,completed=bool(actual_ids) and actual_stopped)
         quality=semantic_success if actual_effect_quality is None else actual_effect_quality
         target=h.new_tensor([[float(quality),float(semantic_success and actual_stopped)]])
         bce=torch.nn.functional.binary_cross_entropy_with_logits
@@ -1116,14 +1116,14 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         if len(teacher['steps'])>1:
             early=torch.cat(teacher['steps'][:-1],0)[:,1]
             outcome=outcome+bce(early,torch.zeros_like(early))
-        imitate=-teacher['logprob']
+        imitate=-teacher['logprob'] if teacher['logprob'] is not None else outcome.new_zeros(())
         decision=imitate.new_zeros(())
         if actual['logprob'] is not None:
             if semantic_success and actual_stopped:decision=-actual['logprob']
             else:
                 # Finite contrast of the actual failed expression against
                 # the teacher demonstration, rather than a reward for EOS.
-                decision=torch.nn.functional.softplus(actual['logprob']-teacher['logprob'])
+                decision=torch.nn.functional.softplus(actual['logprob']-teacher['logprob']) if teacher['logprob'] is not None else decision
         return imitate+.35*outcome+.35*decision,dict(meaning=float(target[0,0]),complete=float(target[0,1]),predicted=actual['final_effect'].detach().sigmoid().tolist()[0],imitation=float(imitate.detach()),outcome=float(outcome.detach()),decision=float(decision.detach()))
 
     def world_intent_prediction(self,h):
@@ -1184,8 +1184,11 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         live=[(state,[],0.,tick,state) for state,tick in roots]
         # Genuine deliberate nonintervention: no synthetic end action and
         # no mouth call; the world is predicted to continue naturally.
-        natural_score=-float((world-goal).square().sum())
-        terminal=[(natural_score,[],0,1.,[0.]*goal.shape[-1],0.)];considered=0
+        # No emission is evaluated by the same brain prediction of actual
+        # complete communication success (not by physical position error).
+        natural_quality=(torch.einsum('bixyz,kixyz->bk',h[:,120:],self.tensor_expression_effect)+self.expression_effect_bias).sigmoid()
+        natural_score=float(natural_quality[0,1])
+        terminal=[(natural_score,[],0,natural_score,[0.]*goal.shape[-1],0.)];considered=0
         for depth in range(max_actions+1):
             if not live:break
             states=torch.cat([v[0] for v in live],0)
@@ -1206,13 +1209,18 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
             nextstate=self.observe_single(states.index_select(0,p),self.direction(a)+self.action_delta)
             affinities=h.new_tensor([v/max(len(prefix)+int(end),1) for v,prefix,end in zip(next_affinity,prefixes,is_end)])
             baselines=torch.cat([v[4] for v in live],0).index_select(0,p)
-            scores,outcomes,completion=self.plan_score(nextstate,baselines,world.expand(len(event),-1),goal.expand(len(event),-1),affinities)
+            # Actual complete semantic outcome is a single joint event;
+            # do not multiply its probability again or reuse a position cost.
+            effects=(torch.einsum('bixyz,kixyz->bk',nextstate[:,120:],self.tensor_expression_effect)+self.expression_effect_bias).sigmoid()
+            completion=effects[:,1]
+            scores=completion
+            outcomes=self.predict_actual_action_outcome(nextstate,baselines)
             considered+=len(event)
             continuations=[]
             for j in range(len(event)):
                 record=(float(scores[j]),prefixes[j],ticks[j],float(completion[j]),outcomes[j].tolist(),float(affinities[j]))
                 if is_end[j]:terminal.append(record)
-                else:continuations.append((float(scores[j]),j))
+                else:continuations.append((float(affinities[j]),j))
             # A resource-bounded proposal frontier; each completion remains
             # in the whole-plan comparison. It is not emitted as a token.
             continuations.sort(reverse=True)
