@@ -531,9 +531,58 @@ fn correction_receipt_audit(session:&Session,attempt:&ActualAttempt,feedback:Id)
     }}
     json!({"feedback_source":feedback,"actual_requests":requests,"internal_proposals_awaiting_selected_feedback":held,"completed_measurements":measurements,"actual_unique_measured_pairs":all.len(),"before_first_actual_proposal_pairs":before_first.len(),"before_final_actual_proposal_pairs":before_final.len(),"actual_physically_captured_pairs":captured.len(),"before_first_actual_proposal_captured_pairs":captured_first.len(),"before_final_actual_proposal_captured_pairs":captured_final.len(),"first_actual_proposal_seq":first,"final_actual_proposal_seq":final_proposal})
 }
-fn actual_tick_tiles(rows:&mut [Session],times:&mut [f64],active:&[bool],tile:usize,slots:usize)->Result<(usize,usize,Vec<(usize,crate::runtime::PortDelivery)>),String>{
+/// Logical width is not a CUDA microbatch. One frozen theta and one actual
+/// joint transaction per width; full means the entire supplied task set.
+fn requested_logical_width(task_count:usize,gpu:bool)->Result<usize,String>{
+    if task_count==0{return Err("empty logical task set".into())}
+    match std::env::var("UNDEFINED_BATCH_SIZE"){
+        Ok(v) if v=="full"=>Ok(task_count),
+        Ok(v)=>{let n=v.parse::<usize>().map_err(|_|"UNDEFINED_BATCH_SIZE must be a positive logical width or full")?;
+            if n==0{return Err("logical width must be positive".into())}Ok(n.min(task_count))},
+        Err(std::env::VarError::NotPresent)=>Ok((if gpu{16}else{1}).min(task_count)),
+        Err(_)=>Err("invalid logical batch environment".into()),
+    }
+}
+fn event_tile_width(logical:usize,rows:usize)->usize{
+    std::env::var("UNDEFINED_EVENT_TILE").or_else(|_|std::env::var("UNDEFINED_GPU_TILE")).ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(logical.min(512)).clamp(1,rows.min(1024))
+}
+/// Conservative engineering planning envelope, not a physical or guaranteed
+/// memory bound. Actual tapes remain device-resident; monitor actual memory.
+fn admit_logical_window(device:tch::Device,rows:usize,logical:usize,dispatch:usize)->Result<serde_json::Value,String>{
+    let event=event_tile_width(logical,rows);
+    let grad=std::env::var("UNDEFINED_GRAD_TILE").or_else(|_|std::env::var("UNDEFINED_GPU_TILE")).ok().and_then(|x|x.parse::<usize>().ok()).unwrap_or(64).clamp(1,1024).min(logical);
+    let replay=std::env::var("UNDEFINED_REPLAY_TILE").ok().and_then(|x|x.parse::<usize>().ok()).unwrap_or(256).clamp(1,1024).min(logical);
+    if !device.is_cuda(){return Ok(json!({"status":"CPU explicit device; no GPU admission","logical_width":logical,"resident_contexts":rows,"event_tile":event,"gradient_tile":grad,"replay_tile":replay}))}
+    let Some(m)=crate::device::cuda_allocator_memory(device,0) else{
+        if logical>512{return Err("large logical window requires live CUDA allocator telemetry; no task exposed or hidden subdivision".into())}
+        return Ok(json!({"status":"allocator telemetry unavailable (ordinary width only)","logical_width":logical,"resident_contexts":rows,"event_tile":event,"gradient_tile":grad,"replay_tile":replay}));
+    };
+    let mib=1024u64*1024;let headroom=m.free.saturating_add(m.reserved.saturating_sub(m.allocated));
+    // Plan 4 MiB per live context at 32 resource dispatches, increase for
+    // longer declared work. Cycle17's actual 512-row whole graph peaked
+    // ~5.5 GB; plan another 12 MiB per temporary compute tile row.
+    let tape_per_row=4*mib*((dispatch.max(32) as u64).saturating_add(31)/32);
+    let tape=tape_per_row.saturating_mul(rows as u64);
+    let transient=(12*mib).saturating_mul(event.max(grad).max(replay) as u64);
+    let reserve=(m.total/8).max(1024*mib);
+    let required=tape.saturating_add(transient).saturating_add(reserve);
+    if required>headroom&&logical>512{
+        return Err(format!("logical window memory admission denied before task exposure: {logical} tasks, {rows} resident contexts, planned {required} bytes versus actual reusable+free {headroom}. Lower physical/replay tiles or choose smaller explicit logical width; no hidden parameter updates or host staging. Admission is an estimate, not a memory guarantee."));
+    }
+    Ok(json!({"status":if required<=headroom{"planning_envelope_admitted"}else{"ordinary_preexisting_width_legacy_budget; monitor actual memory"},"logical_width":logical,"resident_contexts":rows,"event_tile":event,"gradient_tile":grad,"replay_tile":replay,"gpu_allocated_bytes":m.allocated,"gpu_reserved_bytes":m.reserved,"gpu_free_bytes":m.free,"gpu_total_bytes":m.total,"gpu_reusable_plus_free_bytes":headroom,"estimated_retained_tape_bytes":tape,"estimated_temporary_tile_bytes":transient,"reserve_bytes":reserve,"planning_required_bytes":required,"host_staging":false,"guaranteed_upper_bound":false}))
+}
+fn check_actual_large_window_memory(rows:&[Session],logical:usize,stage:&str)->Result<(),String>{
+    if logical<=512{return Ok(())}
+    let device=rows[0].working().device();if !device.is_cuda(){return Ok(())}
+    let m=crate::device::cuda_allocator_memory(device,0).ok_or("large logical window lost CUDA allocator telemetry")?;
+    let headroom=m.free.saturating_add(m.reserved.saturating_sub(m.allocated));
+    let floor=(m.total/16).max(512*1024*1024);
+    if headroom<floor{return Err(format!("logical window actual CUDA tape guard at {stage}: reusable+free {headroom}, required reserve {floor}; no partial optimizer commit"))}
+    Ok(())
+}
+fn actual_tick_tiles(rows:&mut [Session],times:&mut [f64],active:&[bool],tile:usize,slots:usize,logical:usize)->Result<(usize,usize,Vec<(usize,crate::runtime::PortDelivery)>),String>{
     let mut thought=0;let mut intent=0;let mut deliveries=Vec::new();
-    for start in (0..rows.len()).step_by(tile){let end=(start+tile).min(rows.len());if !active[start..end].iter().any(|&v|v){continue}
+    for start in (0..rows.len()).step_by(tile){let end=(start+tile).min(rows.len());if !active[start..end].iter().any(|&v|v){continue}check_actual_large_window_memory(rows,logical,"physical event tile")?;
         let (a,b,d)=Session::event_tick_batch(&mut rows[start..end],&mut times[start..end],&active[start..end],5.,slots,0.,true)?;
         thought+=a;intent+=b;deliveries.extend(d.into_iter().map(|(i,r)|(start+i,r)));
     }
@@ -573,18 +622,23 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
     let base_h=main.working().detach().copy();let base_s=main.persistent().detach().copy();let epoch=main.epoch();
     let gpu=matches!(base_h.device(),tch::Device::Cuda(_));
     
-    let width=std::env::var("UNDEFINED_BATCH_SIZE").ok().and_then(|x|x.parse::<usize>().ok()).unwrap_or(if gpu{16}else{1}).clamp(1,1024).min(tasks.len());
+    let width=requested_logical_width(tasks.len(),gpu)?;
+    let planned_rows=(cp.contexts.len()+1).max(width);
+    let admission=admit_logical_window(base_h.device(),planned_rows,width,dispatch)?;
     let mut rows=vec![main];let mut names=vec!["main".to_string()];
     for (id,state) in std::mem::take(&mut cp.contexts){rows.push(Session::restore_shared(shared(),state,Some(codec_version),owned_verified_history)?);names.push(id);}
     while rows.len()<width{
         let id=format!("independent-{:04}",rows.len());if names.contains(&id){return Err("context id collision".into())}
         rows.push(Session::new_independent_shared(shared(),base_h.copy(),Some(base_s.copy()),epoch,Some(codec_version))?);names.push(id);
+        if rows.len()%128==0{check_actual_large_window_memory(&rows,width,"allocating independent context states")?;}
     }
     drop(validated_model);
+    check_actual_large_window_memory(&rows,width,"independent context allocation")?;
     for row in &mut rows{row.bind_event_frontier()?;}
     let restore_seconds=restore_start.elapsed().as_secs_f64();
     Session::enable_deferred_events(&mut rows);let raw_file=fs::OpenOptions::new().create_new(true).write(true).open(record_path).map_err(|e|e.to_string())?;let mut file=io::BufWriter::with_capacity(4*1024*1024,raw_file);
     writeln!(file,"{}",json!({"event":"actual_causal_event_frontier","protocol":"actual_causal_event_frontier_v21","external_time":"actual environment supplied; constant for memory-only events","historic_external_anchor":"preserve numeric parent origin without attributing old units to new events","resource_unit":"actual_processed_pairs / physical_frame_width_24","forecast_elapsed":0.0,"independent_contexts":rows.len()})).map_err(|e|e.to_string())?;
+    writeln!(file,"{}",json!({"event":"actual_logical_memory_admission","plan":admission})).map_err(|e|e.to_string())?;
     writeln!(file,"{}",json!({"event":"actual_shared_restore_profile","contexts":rows.len(),"immutable_old_ack_carriers":archive_count,"owned_verified_history":owned_verified_history,"shared_model_validations":1,"restore_seconds":restore_seconds})).map_err(|e|e.to_string())?;
     if transition{
         writeln!(file,"{}",json!({"event":"operator_transition","parent_manifest_sha256":cp.loaded_manifest_sha256,
@@ -596,7 +650,9 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
     while at<tasks.len(){
         // Use real independent tasks; a causal multi-turn task remains in its
         // own context. No duplicated question or averaged internal state.
-        let presentation_start=std::time::Instant::now();let k=width.min(tasks.len()-at);let total=rows.len();let tile=std::env::var("UNDEFINED_EVENT_TILE").or_else(|_|std::env::var("UNDEFINED_GPU_TILE")).ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(width.min(512)).clamp(1,total);
+        let presentation_start=std::time::Instant::now();let k=width.min(tasks.len()-at);let total=rows.len();let tile=event_tile_width(width,total);
+        let logical_steps_before=cp.optimizer.steps;
+        writeln!(file,"{}",json!({"event":"actual_logical_window_open","task_start":task_base+at,"task_end":task_base+at+k,"logical_width":k,"resident_contexts":total,"physical_event_tile":tile,"optimizer_steps_before":logical_steps_before,"single_shared_parameter_epoch":true})).map_err(|e|e.to_string())?;
         let mut assigned=vec![None;total];
         for i in 0..k{assigned[(round*width+i)%total]=Some(at+i);}
         // The denominator is the actual protocol's predetermined number
@@ -623,7 +679,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         let presentation_seconds=presentation_start.elapsed().as_secs_f64();let behavior_start=std::time::Instant::now();
         for _ in 0..dispatch{
             if !active.iter().any(|&v|v){break}
-            let (thought,intent,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut times,&active,tile,2))?;
+            let (thought,intent,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut times,&active,tile,2,k))?;
             writeln!(file,"{}",json!({"event":"actual_shared_ready_batch","active_contexts":active.iter().filter(|&&v|v).count(),"native_thought_width":thought,"native_intent_width":intent,"device":format!("{:?}",base_h.device()),"actual_deliveries":deliveries.len()})).map_err(|e|e.to_string())?;
             // Real physical completions are returned from the same event
             // frontiers; no runner-side forced jump to the eye or ACK.
@@ -711,7 +767,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         for _ in 0..dispatch{
             if !correction_active.iter().any(|&v|v){break}
             for i in 0..total{if correction_active[i]{correction_dispatches[i]+=1;}}
-            let (thought,intent,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut feedback_times,&correction_active,tile,2))?;
+            let (thought,intent,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut feedback_times,&correction_active,tile,2,k))?;
             writeln!(file,"{}",json!({"event":"actual_correction_ready_batch","active_contexts":correction_active.iter().filter(|&&v|v).count(),"native_thought_width":thought,"native_intent_width":intent,"actual_deliveries":deliveries.len()})).map_err(|e|e.to_string())?;
             for (i,r) in deliveries{let a=correction_attempts[i].as_mut().ok_or("device receipt for unassigned correction")?;a.action=Some(r.action);a.text.push_str(&r.text);
                 if r.valid==Some(false){a.valid=false}if r.state_fault.is_some(){a.interrupted=true;}}
@@ -778,7 +834,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         // forced yield or speculative observation.
         while remaining.iter().any(|&n|n>0){feedback_frontiers+=1;
             let active_feedback=remaining.iter().map(|&n|n>0).collect::<Vec<_>>();
-            let (_,_,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut feedback_times,&active_feedback,tile,0))?;
+            let (_,_,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut feedback_times,&active_feedback,tile,0,k))?;
             if !deliveries.is_empty(){return Err("feedback-only service attempted an unaccounted physical delivery".into())}
             for i in 0..total{if !active_feedback[i]{continue}remaining[i]-=1;feedback_events+=1;
                 let s=&rows[i];let count=s.feedback_yield_count_since(observed_after[i]);feedback_yield_events+=count;if count>0&&!feedback_seen_yield[i]{feedback_seen_yield[i]=true;feedback_yielded+=1;}observed_after[i]=s.event_count();}
@@ -833,6 +889,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         }}
         file.flush().map_err(|e|e.to_string())?;
         writeln!(file,"{}",json!({"event":"actual_system_stage","actual_contexts":k,"proposal_certificate_ownership":proposal_owner_window.json(),"actual_eye_work_completed_pairs":work_completed_pairs,"actual_eye_work_cancelled_or_failed_pairs":work_canceled_pairs,"actual_eye_work_completed_frame_cost":service_completed_frames,"actual_eye_work_cancelled_or_failed_frame_cost":service_canceled_frames,"actual_eye_work_completed_cost_receipts":service_cost_completed_count,"actual_eye_work_cancelled_or_failed_cost_receipts":service_cost_canceled_count,"actual_eye_work_information_credit_count":service_credit_count,"actual_eye_work_information_eta_mean":if service_credit_count>0{Some(service_eta_sum/service_credit_count as f64)}else{None},"cv_fixed_opportunities":cv_fixed_opportunities,"physical_event_tile":tile,"replay_tile":std::env::var("UNDEFINED_REPLAY_TILE").ok(),"gradient_tile":std::env::var("UNDEFINED_GRAD_TILE").ok(),"echo_feedback_mode":std::env::var("UNDEFINED_ECHO_FEEDBACK").unwrap_or_else(|_|"compact".into()),"presentation_seconds":presentation_seconds,"behavior_and_attempt_log_seconds":behavior_seconds,"actual_graded_feedback_publish_seconds":feedback_publish_seconds,"autonomous_feedback_dispatch_seconds":feedback_dispatch_seconds,"actual_expression_credit_seconds":expression_credit_seconds,"autonomous_feedback_yield_count":feedback_yielded,"actual_feedback_dispatch_count":feedback_events,"feedback_resource_boundary_remaining":feedback_resource_remaining,"accounting_seconds":accounting_start.elapsed().as_secs_f64(),"learning_mode":std::env::var("UNDEFINED_LEARNING_MODE").unwrap_or_else(|_|"joint".into())})).map_err(|e|e.to_string())?;file.flush().map_err(|e|e.to_string())?;let update_starts=rows.iter().map(|s|s.events().len()).collect::<Vec<_>>();let transaction_start=std::time::Instant::now();
+        check_actual_large_window_memory(&rows,k,"before actual joint parameter transaction")?;
         if receipts.iter().any(|v|!v.is_empty())||rows.iter().any(Session::has_unlearned_measurements){
             match Session::learn_contexts_with_motor_cv(&mut rows,&mut cp.optimizer,&receipts,cv_fixed_opportunities){
                 Ok(r)=>{
@@ -845,6 +902,9 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
             }
         }
         Session::flush_deferred_events(&mut rows)?;for i in 0..rows.len(){for event in &rows[i].events()[update_starts[i]..]{writeln!(file,"{}",json!({"event":"actual_runtime_event","context":names[i],"record":event})).map_err(|e|e.to_string())?;}}
+        let logical_steps_after=cp.optimizer.steps;
+        if logical_steps_after<logical_steps_before||logical_steps_after-logical_steps_before>1{return Err("one true logical window must commit at most one accepted shared parameter step".into())}
+        writeln!(file,"{}",json!({"event":"actual_logical_window_close","task_start":task_base+at,"task_end":task_base+at+k,"logical_width":k,"optimizer_steps_before":logical_steps_before,"optimizer_steps_after":logical_steps_after,"accepted_steps":logical_steps_after-logical_steps_before})).map_err(|e|e.to_string())?;
         file.flush().map_err(|e|e.to_string())?;at+=k;round+=1;
     }
     // Real external session boundary: separate causal transcripts, not a
@@ -924,15 +984,51 @@ fn verify_closed_ack_window(path:&Path,parent:&crate::checkpoint::Manifest,child
 
 /// Actual prior curvature is a line-search hint only. It is obtained from a
 /// closed, real accepted v3 transaction, never from an unaccepted forecast.
+struct ExpectedOperatorTransition{parent:String,from:u64,to:u64,semantics:String,steps:u64}
 fn real_window_info(path:&Path,start:usize,end:usize)->Result<(bool,Option<crate::checkpoint::AcceptedCovectorTrust>),String>{
+    real_window_info_with_transition(path,start,end,None)
+}
+fn real_window_info_with_transition(path:&Path,start:usize,end:usize,transition:Option<&ExpectedOperatorTransition>)->Result<(bool,Option<crate::checkpoint::AcceptedCovectorTrust>),String>{
     use std::io::BufRead;
     // Recoverability scans the actual event identity and task extent only;
     // serde validates every line but discards unrelated numeric arrays rather
     // than allocating an entire dynamic JSON tree for every real event.
-    #[derive(Deserialize)] struct ClosureReceipt<'a>{#[serde(borrow)]event:&'a str,task:Option<usize>,accepted:Option<bool>,optimizer_steps:Option<u64>,#[serde(borrow)]optimizer_coordinate_system:Option<&'a str>,joint_score_before:Option<f64>,joint_score_after:Option<f64>,accepted_update_norm:Option<f64>,slopes:Option<Vec<f64>>,#[serde(default)] bounded_score_reference:bool}
+    #[derive(Deserialize)] struct ClosureReceipt<'a>{#[serde(borrow)]event:&'a str,task:Option<usize>,accepted:Option<bool>,optimizer_steps:Option<u64>,#[serde(borrow)]optimizer_coordinate_system:Option<&'a str>,joint_score_before:Option<f64>,joint_score_after:Option<f64>,accepted_update_norm:Option<f64>,slopes:Option<Vec<f64>>,#[serde(default)] bounded_score_reference:bool,task_start:Option<usize>,task_end:Option<usize>,logical_width:Option<usize>,optimizer_steps_before:Option<u64>,optimizer_steps_after:Option<u64>,accepted_steps:Option<u64>,#[serde(borrow)]parent_manifest_sha256:Option<&'a str>,from_geometry:Option<u64>,to_geometry:Option<u64>,#[serde(borrow)]operator_semantics_id:Option<&'a str>,warm_start_retained_coordinates:Option<bool>,dynamics_equivalent:Option<bool>}
     let f=fs::File::open(path).map_err(|e|e.to_string())?;let mut attempts=std::collections::BTreeSet::new();let mut feedback=std::collections::BTreeSet::new();let mut closed=0usize;let mut trust=None;
+    // Old immutable logs lack these markers; new logical windows must prove
+    // exact adjacent coverage and at most one true joint optimizer transaction.
+    let mut logical_seen=false;let mut logical_cursor=start;let mut logical_last_step=None;
+    let mut logical_open:Option<(usize,usize,u64,usize,u64)>=None;
+    let mut before_actual=true;let mut transition_seen=false;
     let mut reader=io::BufReader::with_capacity(1024*1024,f);let mut line=String::new();loop{line.clear();if reader.read_line(&mut line).map_err(|e|e.to_string())?==0{break}let v:ClosureReceipt<'_>=serde_json::from_str(&line).map_err(|e|e.to_string())?;
-        match v.event{"actual_attempt_before_feedback"=>{if let Some(i)=v.task{if !attempts.insert(i){return Ok((false,None))}}},"actual_feedback"=>{if let Some(i)=v.task{if !feedback.insert(i){return Ok((false,None))}}},"actual_environment_closed"=>closed+=1,"actual_learning_transaction"=>{
+        // Strict pre-execution receipt: metadata headers are the only records
+        // that can precede an operator transition. Scan the whole actual tape
+        // once (together with closure) to reject duplicate or late receipts.
+        if let Some(t)=transition{
+            if v.event=="operator_transition"{
+                if !before_actual||transition_seen||t.from==t.to||v.parent_manifest_sha256!=Some(t.parent.as_str())||v.from_geometry!=Some(t.from)||v.to_geometry!=Some(t.to)||v.operator_semantics_id!=Some(t.semantics.as_str())||v.optimizer_steps!=Some(t.steps)||v.warm_start_retained_coordinates!=Some(true)||v.dynamics_equivalent!=Some(false){return Err("stream invalid, duplicate or late actual operator transition receipt".into())}
+                transition_seen=true;
+            }else if !matches!(v.event,"actual_causal_event_frontier"|"actual_shared_restore_profile"|"actual_logical_memory_admission"){
+                before_actual=false;
+            }
+        }
+        match v.event{
+        "actual_logical_window_open"=>{
+            let (Some(a),Some(b),Some(k),Some(step))=(v.task_start,v.task_end,v.logical_width,v.optimizer_steps_before)else{return Ok((false,None))};
+            if logical_open.is_some()||a!=logical_cursor||b<=a||b>end||k!=b-a||logical_last_step.is_some_and(|old|old!=step){return Ok((false,None))}
+            logical_seen=true;logical_open=Some((a,b,step,0,0));
+        },
+        "actual_logical_window_close"=>{
+            let Some((a,b,step,transactions,accepted))=logical_open.take()else{return Ok((false,None))};
+            if v.task_start!=Some(a)||v.task_end!=Some(b)||v.logical_width!=Some(b-a)||v.optimizer_steps_before!=Some(step)||v.optimizer_steps_after!=step.checked_add(accepted)||v.accepted_steps!=Some(accepted)||transactions>1{return Ok((false,None))}
+            logical_cursor=b;logical_last_step=v.optimizer_steps_after;
+        },
+        "actual_attempt_before_feedback"=>{if let Some(i)=v.task{if !attempts.insert(i){return Ok((false,None))}}},"actual_feedback"=>{if let Some(i)=v.task{if !feedback.insert(i){return Ok((false,None))}}},"actual_environment_closed"=>closed+=1,"actual_learning_transaction"=>{
+            if let Some((_,_,step,transactions,accepted))=logical_open.as_mut(){
+                *transactions+=1;if *transactions>1{return Ok((false,None))}
+                if v.accepted==Some(true){*accepted+=1}
+                if v.optimizer_steps!=step.checked_add(*accepted){return Ok((false,None))}
+            }else if logical_seen{return Ok((false,None))}
             if v.accepted==Some(true)&&v.optimizer_coordinate_system==Some(crate::learn::NATIVE_COVECTOR_SYSTEM){
                 if let (Some(step),Some(before),Some(after),Some(delta_norm),Some(s))=(v.optimizer_steps,v.joint_score_before,v.joint_score_after,v.accepted_update_norm,v.slopes){
                     if s.len()==1&&before.is_finite()&&after.is_finite()&&after<before&&delta_norm.is_finite()&&delta_norm>0.&&s[0].is_finite()&&s[0]<0.{trust=Some(crate::checkpoint::AcceptedCovectorTrust{step,before,after,slope:s[0],delta_norm,bounded_score_reference:v.bounded_score_reference});}
@@ -940,7 +1036,7 @@ fn real_window_info(path:&Path,start:usize,end:usize)->Result<(bool,Option<crate
             }
         },_=>{}}
     }
-    let expected=(start..end).collect::<std::collections::BTreeSet<_>>();let good=closed>0&&attempts==expected&&feedback==expected;Ok((good,if good{trust}else{None}))
+    if transition.is_some_and(|t|t.from!=t.to&&!transition_seen){return Err("stream lost actual pre-event operator transition receipt".into())}let expected=(start..end).collect::<std::collections::BTreeSet<_>>();let good=closed>0&&attempts==expected&&feedback==expected&&(!logical_seen||(logical_open.is_none()&&logical_cursor==end));Ok((good,if good{trust}else{None}))
 }
 /// Across a genuinely completed stream/cycle, an older v3 checkpoint may
 /// lack the new serialized hint. Its previous closed committed log may be
@@ -963,7 +1059,8 @@ pub fn execute_learning_stream(root:&Path,initial_parent:&str,task_path:&Path,st
     let root=root.canonicalize().map_err(|e|e.to_string())?;let initial=root.join(initial_parent).canonicalize().map_err(|e|e.to_string())?;
     if initial.parent()!=Some(root.as_path()){return Err("stream parent must remain in model root".into())}
     let raw=fs::read(task_path).map_err(|e|e.to_string())?;let digest=hash_bytes(&raw);let tasks:Vec<RealTask>=serde_json::from_slice(&raw).map_err(|e|e.to_string())?;if tasks.is_empty(){return Err("empty real task stream".into())}
-    let width=std::env::var("UNDEFINED_BATCH_SIZE").ok().and_then(|x|x.parse::<usize>().ok()).unwrap_or(if device.is_cuda(){16}else{1}).clamp(1,1024);
+    let width=requested_logical_width(tasks.len(),device.is_cuda())?;
+    if width>1024&&save_windows!=1{return Err("large logical batch requires one immutable checkpoint per logical window; set checkpoint batches to 1".into())}
     let span=width.checked_mul(save_windows).ok_or("stream window overflow")?;
     fs::create_dir_all(records).map_err(|e|e.to_string())?;
     let initial_hash=hash_bytes(&fs::read(initial.join("manifest.json")).map_err(|e|e.to_string())?);
@@ -981,30 +1078,24 @@ pub fn execute_learning_stream(root:&Path,initial_parent:&str,task_path:&Path,st
             let dest=root.join(generation);if !dest.exists(){if attempt.join("commit.json").exists(){return Err("committed stream child missing immutable checkpoint".into())}continue}
             if found.is_some(){return Err("two immutable child checkpoints exist for the same stream window".into())}
             let manifest_raw=fs::read(dest.join("manifest.json")).map_err(|e|e.to_string())?;let mh=hash_bytes(&manifest_raw);let manifest:serde_json::Value=serde_json::from_slice(&manifest_raw).map_err(|e|e.to_string())?;
-            let (closed,trust)=real_window_info(&attempt.join("actual.jsonl"),cursor,end)?;
+            // Validate against the immutable actual parent, never a guessed
+            // historical step or the current executable's operator version.
+            let prior_bytes=fs::read(root.join(&parent).join("manifest.json")).map_err(|e|e.to_string())?;
+            if hash_bytes(&prior_bytes)!=parent_hash{return Err("stream actual parent manifest hash mismatch".into())}
+            let prior:serde_json::Value=serde_json::from_slice(&prior_bytes).map_err(|e|e.to_string())?;
+            let expected_transition=if let Some(to)=start["to_geometry"].as_u64(){
+                let from=start["from_geometry"].as_u64().ok_or("stream operator source geometry missing")?;
+                let semantics=start["operator_semantics_id"].as_str().ok_or("stream operator semantics missing")?;
+                if prior["native_geometry_version"].as_u64()!=Some(from)||manifest["native_geometry_version"].as_u64()!=Some(to)||manifest["operator_semantics_id"].as_str()!=Some(semantics){return Err("stream operator version receipt mismatch".into())}
+                Some(ExpectedOperatorTransition{parent:parent_hash.clone(),from,to,semantics:semantics.into(),steps:prior["optimizer"]["steps"].as_u64().ok_or("stream actual parent optimizer step missing")?})
+            }else{None};
+            let (closed,trust)=real_window_info_with_transition(&attempt.join("actual.jsonl"),cursor,end,expected_transition.as_ref())?;
             if manifest["checkpoint_parent_sha256"].as_str()!=Some(parent_hash.as_str())||!closed{return Err("stream durable child lacks matching actual closed window".into())}
             if manifest["runtime"]["retired_ack_sha256"].is_string()||manifest["contexts"].as_object().is_some_and(|m|m.values().any(|r|r["retired_ack_sha256"].is_string())){
-                let previous:crate::checkpoint::Manifest=serde_json::from_slice(&fs::read(root.join(&parent).join("manifest.json")).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+                let previous:crate::checkpoint::Manifest=serde_json::from_slice(&prior_bytes).map_err(|e|e.to_string())?;
                 let child:crate::checkpoint::Manifest=serde_json::from_slice(&manifest_raw).map_err(|e|e.to_string())?;
                 verify_closed_ack_window(&attempt.join("actual.jsonl"),&previous,&child)?;
             }
-            // Historical v13 windows have no version fields; new windows
-            // carry an explicit operator transition before any real event.
-            if let Some(to)=start["to_geometry"].as_u64(){
-                if manifest["native_geometry_version"].as_u64()!=Some(to)
-                    ||manifest["operator_semantics_id"]!=start["operator_semantics_id"]{return Err("stream operator version receipt mismatch".into())}
-                if start["from_geometry"].as_u64().is_some_and(|from|from!=to){
-                    use std::io::BufRead;
-                    let mut first=String::new();
-                    io::BufReader::new(fs::File::open(attempt.join("actual.jsonl")).map_err(|e|e.to_string())?).read_line(&mut first).map_err(|e|e.to_string())?;
-                    let receipt:serde_json::Value=serde_json::from_str(&first).map_err(|e|e.to_string())?;
-                    if receipt["event"].as_str()!=Some("operator_transition")||receipt["parent_manifest_sha256"].as_str()!=Some(parent_hash.as_str())
-                        ||receipt["from_geometry"]!=start["from_geometry"]||receipt["to_geometry"]!=start["to_geometry"]||receipt["operator_semantics_id"]!=start["operator_semantics_id"]{
-                        return Err("stream lost actual pre-event operator transition receipt".into())
-                    }
-                }
-            }
-
             let commit=json!({"generation":generation,"manifest_sha256":mh,"start":cursor,"end":end,"optimizer_steps":manifest["optimizer"]["steps"],"payload_sha256":manifest["payload_sha256"]});
             let commit_path=attempt.join("commit.json");if commit_path.exists(){if stream_json(&commit_path)?!=commit{return Err("stream immutable commit does not match child".into())}}else{commit_stream_json(&commit_path,&commit)?;}
             found=Some((generation.to_owned(),mh,trust,manifest["optimizer"]["steps"].as_u64().ok_or("stream optimizer cursor missing")?));
@@ -1021,11 +1112,11 @@ pub fn execute_learning_stream(root:&Path,initial_parent:&str,task_path:&Path,st
         if inherited_trust.is_none()&&current.optimizer.coordinate_system==crate::learn::NATIVE_COVECTOR_SYSTEM{current.optimizer.trust=prior_actual_trust.filter(|t|t.step==current.optimizer.steps);if current.optimizer.trust.is_none()&&cursor==0{if let Some(log)=std::env::var_os("UNDEFINED_TRUST_RECEIPT"){current.optimizer.trust=verified_prior_trust(&current,&std::path::PathBuf::from(log))?;prior_actual_trust=current.optimizer.trust;}}}
         let index=attempts.last().map_or(1,|(n,_)|n+1);let attempt=dir.join(format!("attempt-{index:04}"));fs::create_dir(&attempt).map_err(|e|e.to_string())?;
         let generation=format!("{stem}-w{end:08}-a{index:04}");let revisit=attempts.iter().any(|(_,p)|p.join("actual.jsonl").exists());
-        let target=learning_geometry(current.optimizer.native_geometry_version)?;
+        let target=learning_geometry(current.optimizer.native_geometry_version)?;let expected_transition=ExpectedOperatorTransition{parent:parent_hash.clone(),from:current.optimizer.native_geometry_version,to:target,semantics:operator_semantics(target).into(),steps:inherited_steps};
         let begin=json!({"generation":generation,"parent":parent,"parent_hash":parent_hash,"start":cursor,"end":end,"revisit_due_to_recovery":revisit,"from_geometry":current.optimizer.native_geometry_version,"to_geometry":target,"operator_semantics_id":operator_semantics(target)});
         commit_stream_json(&attempt.join("start.json"),&begin)?;
         current=execute_continuous_tasks_at(current,tasks[cursor..end].to_vec(),Path::new(env!("CARGO_MANIFEST_DIR")),&attempt.join("actual.jsonl"),32,cursor,revisit,target,true)?;
-        let (closed,trust)=real_window_info(&attempt.join("actual.jsonl"),cursor,end)?;if !closed{return Err("actual window log did not close before checkpoint".into())}
+        let (closed,trust)=real_window_info_with_transition(&attempt.join("actual.jsonl"),cursor,end,Some(&expected_transition))?;if !closed{return Err("actual window log did not close before checkpoint".into())}
         if current.optimizer.steps==inherited_steps{current.optimizer.trust=inherited_trust;}else if let Some(t)=trust.filter(|t|t.step==current.optimizer.steps){prior_actual_trust=Some(t);}
         let save_start=std::time::Instant::now();let dest=root.join(&generation);let manifest=crate::checkpoint::save_checkpoint(&current,&dest).map_err(|e|e.to_string())?;verify_closed_ack_window(&attempt.join("actual.jsonl"),&current.manifest,&manifest)?;let checkpoint_seconds=save_start.elapsed().as_secs_f64();
         let mh=hash_bytes(&fs::read(dest.join("manifest.json")).map_err(|e|e.to_string())?);

@@ -59,7 +59,7 @@ pub struct IntentReadBasis{pub read:NativeReadBasis,world:Tensor,goal:Tensor,par
 impl IntentReadBasis{
     pub fn select(&self,indices:&Tensor)->Self{Self{read:self.read.select(indices),world:self.world.index_select(0,indices),goal:self.goal.index_select(0,indices),participant:self.participant.index_select(0,indices),drive:self.drive.index_select(0,indices),duration:self.duration.index_select(0,indices)}}
 }
-struct QueryProjectionBundle{ac:Tensor,bd:Tensor,targets:Tensor}
+pub(crate) struct QueryProjectionBundle{ac:Tensor,bd:Tensor,targets:Tensor}
 struct QueryRead {raw_axes:Tensor,units:Tensor,matrices:Vec<Tensor>,raw_reads:Vec<Tensor>,reads:Vec<Tensor>,q:Tensor}
 fn sum_last(t:&Tensor)->Tensor{t.sum_dim_intlist(&[-1i64][..],true,t.kind())}
 fn mv(x:&Tensor,b:&Tensor)->Tensor{x.matmul(&b.unsqueeze(-1)).squeeze_dim(-1)}
@@ -454,7 +454,7 @@ impl Model {
     /// Ephemeral within a single native ready-sequence and one parameter
     /// epoch. Concats retain the actual autograd links to each parameter,
     /// are never cached on Model, and are amortized across actual steps.
-    fn query_projection_bundle(&self)->QueryProjectionBundle{
+    pub(crate) fn query_projection_bundle(&self)->QueryProjectionBundle{
         QueryProjectionBundle{ac:Tensor::cat(&[self.p("query_A"),self.p("query_C")],0),bd:Tensor::cat(&[self.p("query_B"),self.p("query_D")],0),
             targets:Tensor::cat(&[self.p("query_V1"),self.p("query_V2"),self.p("query_V3"),self.p("query_w")],0)}
     }
@@ -1160,7 +1160,7 @@ impl Model {
     /// This is one causal observation receipt, not compulsory thought ticks;
     /// no data outside the chosen actual region is accessed. Drift of the eye
     /// due solely to its old state/brain feedback is not counted as evidence.
-    fn information_observation_batch(&self,working:&Tensor,persistent:&Tensor,measurements:&[&Measurement],source_lengths:&[usize],sample:bool)->FieldResult<Vec<ObservationUpdate>>{
+    fn information_observation_batch(&self,working:&Tensor,persistent:&Tensor,measurements:&[&Measurement],source_lengths:&[usize],sample:bool,projection:Option<&QueryProjectionBundle>)->FieldResult<Vec<ObservationUpdate>>{
         let n=measurements.len();let device=working.device();let kind=working.kind();
         // Each row contributes only its actual acquired groups in original order.
         // Prepare all physical contractions together; no future state coefficient
@@ -1210,7 +1210,7 @@ impl Model {
         let phase_change=self.lin(&obs,"observation_phase_feedback")*span;
         let mut rows=(0..n).map(|i|working.narrow(0,i as i64,1)).collect::<Vec<_>>();let mut totals=(0..n).map(|_|zero(working,&[1,48])).collect::<Vec<_>>();
         let depth=groups.iter().map(|g|g.len()).max().unwrap_or(0);
-        let bundle=if self.operator_version>=16&&depth>1{Some(self.query_projection_bundle())}else{None};
+        let owned_bundle=if self.operator_version>=16&&depth>1&&projection.is_none(){Some(self.query_projection_bundle())}else{None};let bundle=if self.operator_version>=16&&depth>1{projection.or(owned_bundle.as_ref())}else{None};
         for step in 0..depth{
             let ready=(0..n).filter(|&i|step<groups[i].len()).collect::<Vec<_>>();
             let gi=Tensor::from_slice(&ready.iter().map(|&i|(groups[i].start+step) as i64).collect::<Vec<_>>()).to_device(device);
@@ -1223,7 +1223,7 @@ impl Model {
             let context_view=Tensor::cat(&[context.narrow(1,0,120),view.narrow(1,120,view.size()[1]-120)],1);
             let gate=self.lin(&ein("bixyz,rixyz->br",&[&context_view,self.p("tensor_feedback")]),"feedback_gate").sigmoid();
             let signal=(self.eye_result(&context)-self.eye_result(&base))*gate;
-            let progressed=self.apply_message_with_bundle(&context,&signal,bundle.as_ref())?;
+            let progressed=self.apply_message_with_bundle(&context,&signal,bundle)?;
             let next=self.with_phase(&progressed,&phase);
             for (r,&i) in ready.iter().enumerate(){rows[i]=next.narrow(0,r as i64,1);phases[i]=phase.narrow(0,r as i64,1);totals[i]=&totals[i]+signal.narrow(0,r as i64,1);}
         }
@@ -1238,8 +1238,13 @@ impl Model {
         Ok((0..n).map(|i|{let state=rows[i].shallow_clone();let aggregate=totals[i].shallow_clone();let (durable,write,lp)=self.commit(&state,&persistent.narrow(0,i as i64,1),&aggregate,sample);ObservationUpdate{working:state,persistent:durable,message:aggregate,write,logp:lp,prediction:predictions.narrow(0,i as i64,1)}}).collect())
     }
     pub fn observation_batch(&self,working:&Tensor,persistent:&Tensor,measurements:&[&Measurement],source_lengths:&[usize],sample:bool)->FieldResult<Vec<ObservationUpdate>>{
+        self.observation_batch_with_projection(working,persistent,measurements,source_lengths,sample,None)
+    }
+    /// A projection bundle belongs to this exact parameter epoch and graph.
+    /// All real context frontiers can share it; no hidden-state value is cached.
+    pub(crate) fn observation_batch_with_projection(&self,working:&Tensor,persistent:&Tensor,measurements:&[&Measurement],source_lengths:&[usize],sample:bool,projection:Option<&QueryProjectionBundle>)->FieldResult<Vec<ObservationUpdate>>{
         let n=measurements.len();if n==0||source_lengths.len()!=n||working.size()!=[n as i64,self.state_positions(),2,2,2]||persistent.size()!=working.size(){return Err("invalid independent observation batch".into())}
-        if self.operator_version>=12{return self.information_observation_batch(working,persistent,measurements,source_lengths,sample)}
+        if self.operator_version>=12{return self.information_observation_batch(working,persistent,measurements,source_lengths,sample,projection)}
         let mut contexts=Vec::new();let mut phases=Vec::new();
         for i in 0..n{let (c,p)=self.eye_context(&working.narrow(0,i as i64,1),measurements[i],source_lengths[i])?;contexts.push(c);phases.push(p);}
         let context=Tensor::cat(&contexts,0);let phase=Tensor::cat(&phases,0);
@@ -1887,23 +1892,26 @@ impl Model {
         (&forecast.natural_risk_logit-&forecast.action_risk_logit).squeeze()*sensitivity
     }
     pub fn forecast_action_batch(&self,before:&Tensor,intents:&[&Intent],drives:&[&Drive],elapsed:&[f64])->FieldResult<Vec<Forecast>>{
+        self.forecast_action_batch_with_projection(before,intents,drives,elapsed,None)
+    }
+    pub(crate) fn forecast_action_batch_with_projection(&self,before:&Tensor,intents:&[&Intent],drives:&[&Drive],elapsed:&[f64],projection:Option<&QueryProjectionBundle>)->FieldResult<Vec<Forecast>>{
         let n=intents.len();if n==0{return Ok(vec![])}
         if before.size()[0]!=n as i64||drives.len()!=n||elapsed.len()!=n||elapsed.iter().any(|e|*e<0.||!e.is_finite()){return Err("invalid independent forecast time".into())}
         let states=Tensor::cat(&intents.iter().map(|i|&i.state).collect::<Vec<_>>(),0);
         let clock=Tensor::from_slice(&elapsed.iter().flat_map(|v|[0.,v.ln_1p()]).collect::<Vec<_>>()).to_kind(before.kind()).to_device(before.device()).reshape([n as i64,2]);
         let td=self.lin(&clock,"position_effect");let iv=self.read_view(&states);let pv=self.read_view(before);
         let scratch=self.lin(&self.brain_features_view(&iv),"brain_duration").softplus().reshape([n as i64,1]);
-        let bundle=if self.operator_version>=16{Some(self.query_projection_bundle())}else{None};
-        let natural=if self.operator_version>=11{self.query_event_record(&states,&td,&scratch,false,false,None,bundle.as_ref())?}else{self.native_exposure(&states,&td,&scratch)?};
+        let owned_bundle=if self.operator_version>=16&&projection.is_none(){Some(self.query_projection_bundle())}else{None};let bundle=if self.operator_version>=16{projection.or(owned_bundle.as_ref())}else{None};
+        let natural=if self.operator_version>=11{self.query_event_record(&states,&td,&scratch,false,false,None,bundle)?}else{self.native_exposure(&states,&td,&scratch)?};
         let mut packed=Vec::new();
         for d in drives{packed.push(self.forecast_drive_frames(before,d)?);}
         let mut acted=states.shallow_clone();
         for depth in 0..packed.iter().map(|p|p.size()[0]).max().unwrap(){
             let rows=packed.iter().enumerate().filter(|(_,p)|depth<p.size()[0]).map(|(i,_)|i as i64).collect::<Vec<_>>();
             let ix=Tensor::from_slice(&rows).to_device(before.device());let frame=Tensor::stack(&rows.iter().map(|&i|packed[i as usize].get(depth)).collect::<Vec<_>>(),0);
-            let next=self.actuate_batch_with_bundle(&acted.index_select(0,&ix),&frame,bundle.as_ref())?;acted=acted.index_copy(0,&ix,&next);
+            let next=self.actuate_batch_with_bundle(&acted.index_select(0,&ix),&frame,bundle)?;acted=acted.index_copy(0,&ix,&next);
         }
-        acted=if self.operator_version>=11{self.query_event_record(&acted,&td,&scratch,false,false,None,bundle.as_ref())?}else{self.native_exposure(&acted,&td,&scratch)?};
+        acted=if self.operator_version>=11{self.query_event_record(&acted,&td,&scratch,false,false,None,bundle)?}else{self.native_exposure(&acted,&td,&scratch)?};
         let nv=self.read_view(&natural);let av=self.read_view(&acted);let ne=self.world_intent_view(&nv).0;let ae=self.world_intent_view(&av).0;
         let nf=self.risk_features_views(&pv,&nv);let af=self.risk_features_views(&pv,&av);let nr=self.risk_logit_features(&nf);let ar=self.risk_logit_features(&af);let ns=nr.sigmoid();let asig=ar.sigmoid();
         Ok((0..n as i64).map(|i|Forecast{natural:natural.narrow(0,i,1),acted:acted.narrow(0,i,1),natural_risk:ns.narrow(0,i,1),action_risk:asig.narrow(0,i,1),natural_risk_logit:nr.narrow(0,i,1),action_risk_logit:ar.narrow(0,i,1),natural_risk_features:nf.narrow(0,i,1),action_risk_features:af.narrow(0,i,1),natural_external:ne.narrow(0,i,1),external_prediction:ae.narrow(0,i,1),intent_view:iv.narrow(0,i,1),natural_view:nv.narrow(0,i,1),acted_view:av.narrow(0,i,1)}).collect())
