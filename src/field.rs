@@ -99,8 +99,8 @@ fn normal_logp(loc:&Tensor,scale:&Tensor,raw:&Tensor)->Tensor{
 }
 fn bernoulli_logp(logit:&Tensor,y:bool)->Tensor{(if y{logit.log_sigmoid()}else{(-logit).log_sigmoid()}).sum(logit.kind())}
 fn categorical_logp(logits:&Tensor,index:usize)->Tensor{
-    let z=logits.flatten(0,-1);let u=&z-z.mean(z.kind());let scores=&u/(u.square().mean(u.kind())+1.).sqrt();
-    scores.log_softmax(-1,z.kind()).get(index as i64)
+    let z=logits.flatten(0,-1);
+    z.log_softmax(-1,z.kind()).get(index as i64)
 }
 fn sampled_normal(loc:&Tensor,scale:&Tensor,sample:bool)->(Tensor,Tensor){
     if !sample{return (loc.shallow_clone(),loc.sum(loc.kind())*0.)}
@@ -115,9 +115,8 @@ fn sampled_bernoulli(logit:&Tensor,sample:bool)->(bool,Tensor){
 }
 fn categorical(logits:&Tensor,sample:bool)->(usize,Tensor){
     let z=logits.flatten(0,-1);
-    // Real exploration distribution, not the deterministic likelihood.
-    let scores=if sample{let u=&z-z.mean(z.kind());&u/(u.square().mean(u.kind())+1.).sqrt()}else{z.shallow_clone()};
-    let lp=scores.log_softmax(-1,z.kind());
+    // Same identifiable score coordinates for actual sampling and its mode.
+    let lp=z.log_softmax(-1,z.kind());
     let v=if sample{lp.exp().multinomial(1,true).int64_value(&[0])}else{z.argmax(-1,false).int64_value(&[])};
     (v as usize,if sample{lp.get(v)}else{z.sum(z.kind())*0.})
 }
@@ -264,11 +263,28 @@ impl Model {
         let loc=self.lin(&f,"brain_duration").squeeze();let scale=(&loc*0.+1.).softplus();
         let (raw,dp)=sampled_normal(&loc,&scale,sample);(yes,scalar(&raw.softplus()),lp+if yes{dp}else{raw.sum(raw.kind())*0.})
     }
-    pub fn observation_control(&self,h:&Tensor,source_len:usize,coverage:f64,cost:f64,sample:bool)->FieldResult<Control>{
-        if source_len==0{return Err("no available physical positions".into())}
+    /// A native decision to finish the interaction, distinct from a momentary silence.
+    pub fn terminal_control(&self,h:&Tensor,sample:bool)->(bool,Tensor){
+        let z=self.lin(&self.brain_features(h),"brain_continue").squeeze();
+        sampled_bernoulli(&(-z),sample)
+    }
+    pub fn terminal_logp_at(&self,h:&Tensor,done:bool)->Tensor{
+        let z=self.lin(&self.brain_features(h),"brain_continue").squeeze();bernoulli_logp(&(-z),done)
+    }
+    /// Physical source metadata passes through existing native eye maps in scratch.
+    /// Neither future content nor source identity is provided to the model.
+    fn source_features(&self,h:&Tensor,source_len:usize,coverage:f64,cost:f64,age:f64,causal_relation:f64)->FieldResult<Tensor>{
+        if source_len==0||!coverage.is_finite()||!(0. ..=1.).contains(&coverage)||!cost.is_finite()||cost<0.||!age.is_finite()||age<0.||!causal_relation.is_finite(){return Err("invalid publicly available physical source coordinates".into())}
         let metadata=Tensor::from_slice(&[coverage,cost.ln_1p(),(source_len as f64).ln_1p()/8.]).to_kind(h.kind()).to_device(h.device()).reshape([1,3]);
-        let features=Tensor::cat(&[self.features(h),metadata],1);
-        let raw=self.lin(&features,"observation_action").flatten(0,-1);
+        let event=Tensor::from_slice(&[age.ln_1p(),causal_relation]).to_kind(h.kind()).to_device(h.device()).reshape([1,2]);
+        let physical=linear(&event,self.p("position_effect.weight"),None);
+        let eye=ein("bo,ioxyz->bixyz",&[&physical,self.p("tensor_eye_input")]);
+        let causal=ein("bixyz,rixyz->br",&[&eye,&self.p("tensor_feedback").narrow(1,0,120)]);
+        Ok(Tensor::cat(&[self.features(h)+causal,metadata],1))
+    }
+    pub fn observation_control(&self,h:&Tensor,source_len:usize,coverage:f64,cost:f64,sample:bool)->FieldResult<Control>{self.observation_control_at(h,source_len,coverage,cost,0.,0.,sample)}
+    pub fn observation_control_at(&self,h:&Tensor,source_len:usize,coverage:f64,cost:f64,age:f64,causal_relation:f64,sample:bool)->FieldResult<Control>{
+        let raw=self.lin(&self.source_features(h,source_len,coverage,cost,age,causal_relation)?,"observation_action").flatten(0,-1);
         // Only actual three physical operations. No third unused Q alongside
         // each range/precision/time distribution.
         let logits=raw.narrow(0,0,3);let (mode,mut logp)=categorical(&logits,sample);
@@ -294,10 +310,10 @@ impl Model {
     }
     /// Evaluate the exact actual latent sampling density on a candidate
     /// model. Rounded physical radius is never inverse-guessed.
-    pub fn observation_logp_at(&self,h:&Tensor,source_len:usize,coverage:f64,cost:f64,actual:&Control)->FieldResult<Tensor>{
+    pub fn observation_logp_at(&self,h:&Tensor,source_len:usize,coverage:f64,cost:f64,actual:&Control)->FieldResult<Tensor>{self.observation_logp_at_context(h,source_len,coverage,cost,0.,0.,actual)}
+    pub fn observation_logp_at_context(&self,h:&Tensor,source_len:usize,coverage:f64,cost:f64,age:f64,causal_relation:f64,actual:&Control)->FieldResult<Tensor>{
         let Some(l)=actual.latent.as_ref()else{return Ok(h.sum(h.kind())*0.)};
-        let metadata=Tensor::from_slice(&[coverage,cost.ln_1p(),(source_len as f64).ln_1p()/8.]).to_kind(h.kind()).to_device(h.device()).reshape([1,3]);
-        let raw=self.lin(&Tensor::cat(&[self.features(h),metadata],1),"observation_action").flatten(0,-1);
+        let raw=self.lin(&self.source_features(h,source_len,coverage,cost,age,causal_relation)?,"observation_action").flatten(0,-1);
         let mut p=categorical_logp(&raw.narrow(0,0,3),actual.mode);
         if actual.mode==0{
             let ef=ein("bixyz,rixyz->br",&[&h.narrow(1,0,120),&self.p("tensor_feedback").narrow(1,0,120)]);
@@ -346,7 +362,13 @@ impl Model {
         let prediction=self.predict_observation(working);
         let f=self.features(working);
         let v=ein("bo,ioxyz->bixyz",&[&obs,self.p("tensor_eye_input")])+ein("br,irxyz->bixyz",&[&f,self.p("tensor_eye_feedback")]);
-        let alpha=-(-self.lin(&f,"eye_decay").softplus()*measurement.duration).expm1();
+        // A discrete physical memory device returns these actual selected
+        // pairs at its completion event. The delay cannot make a completed
+        // measurement disappear. Exposure is the acquired frame-equivalent
+        // sample mass, not a minimum dwell time or prescribed coverage.
+        if measurement.samples==0||measurement.samples!=measurement.region.len(){return Err("actual discrete measurement sample mass missing or inconsistent".into())}
+        let acquired=measurement.samples as f64/24.;
+        let alpha=-(-self.lin(&f,"eye_decay").softplus()*acquired).expm1();
         let alpha=alpha.reshape([-1,1,1,1,1]);
         let eye=working.narrow(1,0,120);
         let next_eye=&eye*(1.-&alpha)+2.*&alpha*v;
@@ -418,6 +440,23 @@ impl Model {
         let n=physical_length(k);let scale=self.p("motor_logscale").softplus()+1e-4;
         let (v,amp_lp)=sampled_normal(&loc.narrow(0,0,n as i64),&scale,sample);
         Ok(Drive{wave:v.tanh(),length:n,ended,nbits:k*8,logp:logp+amp_lp,pair_offset,raw:if sample{Some(v)}else{None},slots})
+    }
+    /// Physically witnessed continuation/terminal boundaries only. Neither
+    /// byte identity nor language target probabilities enter this objective.
+    pub fn demonstrated_boundary_loss(&self,intent:&Tensor,slots:usize,pair_offset:usize,observed_byte_boundaries:&[(usize,bool)])->FieldResult<Tensor>{
+        if observed_byte_boundaries.is_empty(){return Ok(zero(intent,&[]))}
+        let z=self.motor_signal(intent,slots,pair_offset/24)?.squeeze_dim(0);
+        let first=2*(pair_offset%24);let cap=slots*48-first;
+        let cont=z.narrow(1,0,48).flatten(0,-1).narrow(0,first as i64,cap as i64);
+        let m=self.p("physical_codec.geometry").int64_value(&[0]) as usize;
+        let mut terms=Vec::with_capacity(observed_byte_boundaries.len());let mut seen=std::collections::BTreeSet::new();
+        for &(i,go) in observed_byte_boundaries{
+            if i==0||!seen.insert(i){return Err("invalid/duplicate actual physical boundary".into())}
+            let n=8usize.checked_mul(i).ok_or("physical boundary overflow")?;let j=2*((n+2*m-1)/(2*m));
+            if j>cap{return Err("actual physical boundary beyond this proposed capacity".into())}
+            terms.push(-bernoulli_logp(&cont.get(j as i64-1),go));
+        }
+        Ok(Tensor::stack(&terms,0).mean(cont.kind()))
     }
     pub fn drive_logp_at(&self,intent:&Tensor,actual:&Drive,slots:usize)->FieldResult<Tensor>{
         let Some(raw)=actual.raw.as_ref() else{return Ok(intent.sum(intent.kind())*0.)};
@@ -521,6 +560,38 @@ mod tests{
         let grad=Tensor::run_backward(&[objective],&[m.p("tensor_eye_input"),m.p("tensor_target"),m.p("feedback_gate.weight")],false,false);
         assert!(grad.iter().all(|v|finite(v)&&scalar(&v.norm())>0.));
         println!("frozen real measurement gradients eye/target/transfer {:?}",grad.iter().map(|v|scalar(&v.norm())).collect::<Vec<_>>());
+    }
+    #[test]
+    fn actual30_memory_measurement_not_erased_by_dwell_time(){
+        tch::set_num_threads(1);let (m,h)=actual_model(Kind::Float);
+        let packet=PhysicalPacket::new_ended(m.codec().unwrap().encode(&RawSource::text("真"),0).unwrap()).unwrap();
+        let phi=Tensor::full([1,24],0.41,(Kind::Float,Device::Cpu));
+        let a=packet.acquire(1,1,0.125,Some(&phi),1e-12).unwrap();
+        let b=packet.acquire(1,1,0.125,Some(&phi),2.5).unwrap();
+        assert_eq!(a.samples,b.samples);
+        let x=m.observation_replay(&h,&h,&a,packet.pair_count(),false).unwrap();
+        let y=m.observation_replay(&h,&h,&b,packet.pair_count(),false).unwrap();
+        assert_eq!(maxdiff(&x.message,&y.message),0.);
+        assert_eq!(maxdiff(&x.working.narrow(1,120,360),&y.working.narrow(1,120,360)),0.);
+        let nonzero=scalar(&x.message.norm());assert!(nonzero>0.);
+        println!("actual memory acquisition same {} pairs, 1e-12 vs 2.5 sec: message norm {nonzero:e}, brain/message differences exactly zero",a.samples);
+    }
+    #[test]
+    fn actual30_source_time_density_and_witnessed_boundary(){
+        tch::set_num_threads(1);tch::manual_seed(30012);let(m,h)=actual_model(Kind::Float);
+        let a=m.observation_control_at(&h,40,0.,0.,0.,0.,false).unwrap();
+        let b=m.observation_control_at(&h,40,0.,0.,1.25,1.,false).unwrap();
+        let context=maxdiff(&a.mode_logits,&b.mode_logits);assert!(context>0.);
+        let sampled=m.observation_control_at(&h,40,0.,0.,1.25,1.,true).unwrap();
+        let replay=m.observation_logp_at_context(&h,40,0.,0.,1.25,1.,&sampled.snapshot()).unwrap();
+        assert!(maxdiff(&replay,&sampled.logp)<1e-4);
+        let intent=m.intent(&h).unwrap();
+        let missing=m.demonstrated_boundary_loss(&intent.state,2,0,&[]).unwrap();
+        assert_eq!(scalar(&missing),0.);assert!(!missing.requires_grad());
+        let observed=m.demonstrated_boundary_loss(&intent.state,2,0,&[(1,true),(2,false)]).unwrap();
+        let grads=Tensor::run_backward(&[observed],&[m.p("brain_motor"),m.p("brain_motor_bias")],false,false);
+        assert!(grads.iter().all(|g|finite(g)&&scalar(&g.norm())>0.));
+        println!("same-length source event distinction {context:e}; witnessed physical boundary grad native brain {:?}, unobserved zero/no gradient",grads.iter().map(|g|scalar(&g.norm())).collect::<Vec<_>>());
     }
     #[test]
     fn actual_sampled_control_and_physical_drive_density(){

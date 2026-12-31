@@ -323,15 +323,39 @@ impl PhysicalBlock{
     }
 }
 
+/// End-of-source fact declared by the external physical device only after
+/// the entire stream actually arrived and the device stopped. The exclusive
+/// end pair uses global physical coordinates. nbits is the actual aggregate
+/// original bit extent (physical block padding is not original data).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhysicalBoundary{
+    pub end_pair:u64,
+    pub nbits:usize,
+    pub version:u64,
+}
+
 /// Actual visible measurement of selected physical coordinates only.
+/// This is a discrete finite-memory device, not a simulated optical
+/// integrator. Completion obtains the actual selected pairs once, whatever
+/// the positive elapsed scheduling delay. Duration does not multiply the
+/// acquired values, their precision or their sample count a second time.
 pub struct Measurement{
     pub mean:Tensor,
     pub ordered_moment:Tensor,
     pub position:Tensor,
     pub region:Vec<usize>,
     pub channel_valid:Tensor,
+    /// Actual number of selected physical pair reads, not padded lanes.
+    pub samples:usize,
+    /// Actual representable quantization step (zero: device's finite dtype).
+    pub precision:f64,
+    /// Relative device work proxy, distinct from sample count and elapsed time.
     pub sample_cost:f64,
+    /// Actual positive completion delay supplied by the event scheduler.
     pub duration:f64,
+    /// Acquired terminal fact: present only when this measurement includes
+    /// the final actually arrived pair of a source already declared ended.
+    pub terminal_boundary:Option<PhysicalBoundary>,
     /// Maximum absolute per-component quantization error along the measured
     /// axis. Orthogonal components under a phase projection are unobserved.
     pub quantization_bound:f64,
@@ -343,16 +367,39 @@ pub struct PhysicalPacket{
     carrier:Tensor,
     pair_offset:u64,
     blocks:Vec<(usize,usize,u64)>,
+    received_bits:usize,
+    terminal:Option<PhysicalBoundary>,
 }
 impl PhysicalPacket{
     pub fn new(block:PhysicalBlock)->Result<Self,String>{
         block.validate()?;
         let count=block.pair_count();
-        Ok(Self{carrier:block.carrier.copy(),pair_offset:block.pair_offset,blocks:vec![(0,count,block.version)]})
+        Ok(Self{carrier:block.carrier.copy(),pair_offset:block.pair_offset,blocks:vec![(0,count,block.version)],received_bits:block.nbits,terminal:None})
+    }
+    /// Use only when the external event really delivered and ended the whole
+    /// source (e.g. a completed actual demonstration), not each full block.
+    pub fn new_ended(block:PhysicalBlock)->Result<Self,String>{
+        let mut p=Self::new(block)?;
+        p.mark_end()?;
+        Ok(p)
     }
     pub fn pair_count(&self)->usize{self.carrier.size()[0] as usize}
     pub fn pair_offset(&self)->u64{self.pair_offset}
+    /// Public device metadata; this is availability, not acquisition. A
+    /// caller can explicitly observe EOF, including an empty ended stream.
+    pub fn available_boundary(&self)->Option<PhysicalBoundary>{self.terminal}
+    /// Actual external EOF event. Never infer completion from having seen a
+    /// single complete transport block; a later block may still arrive.
+    pub fn mark_end(&mut self)->Result<PhysicalBoundary,String>{
+        if let Some(b)=self.terminal{return Ok(b);}
+        let end_pair=self.pair_offset.checked_add(self.pair_count() as u64).ok_or("physical offset overflow")?;
+        let version=self.blocks.last().ok_or("no actual physical source block")?.2;
+        let boundary=PhysicalBoundary{end_pair,nbits:self.received_bits,version};
+        self.terminal=Some(boundary);
+        Ok(boundary)
+    }
     pub fn append(&mut self,block:PhysicalBlock)->Result<(),String>{
+        if self.terminal.is_some(){return Err("physical source has already ended".into());}
         block.validate()?;
         let first=self.pair_count();
         if block.pair_offset!=self.pair_offset.checked_add(first as u64).ok_or("physical offset overflow")?{
@@ -362,8 +409,10 @@ impl PhysicalPacket{
             return Err("physical source dtype/device changed".into());
         }
         let count=block.pair_count();
+        let received_bits=self.received_bits.checked_add(block.nbits).ok_or("physical bit extent overflow")?;
         self.carrier=Tensor::cat(&[self.carrier.shallow_clone(),block.carrier],0);
         self.blocks.push((first,count,block.version));
+        self.received_bits=received_bits;
         Ok(())
     }
     pub fn block_extents(&self)->&[(usize,usize,u64)]{&self.blocks}
@@ -407,6 +456,7 @@ impl PhysicalPacket{
         // piecewise law. Positive precision gives a discrete read; true
         // policy credit, rather than a fictitious round gradient, trains it.
         let measured=if step>0.{(&pairs/&precision).round()*&precision}else{pairs};
+        if !finite(&measured){return Err("requested quantization is not representable by the device".into());}
         let den=(n.saturating_sub(1)).max(1) as f64;
         let pos=2.*center as f64/den-1.;
         let relative:Vec<f64>=region.iter().map(|&j|2.*j as f64/den-1.-pos).collect();
@@ -420,8 +470,11 @@ impl PhysicalPacket{
         let mut mask=vec![0i64;frames*HARDWARE];
         for &j in &region{let ix=(leading+j)*2;mask[ix]=1;mask[ix+1]=1;}
         let channel_valid=Tensor::from_slice(&mask).to_device(dev).to_kind(Kind::Bool).reshape([1,frames as i64,HARDWARE as i64]);
-        let sample_cost=region.len() as f64/(1.+4.*step);
-        Ok(Measurement{mean,ordered_moment:moment,position:Tensor::from(pos).to_kind(kind).to_device(dev).reshape([1,1]),region,channel_valid,sample_cost,duration,quantization_bound:step*0.5,phase:phase_copy})
+        if !finite(&mean)||!finite(&moment){return Err("finite device measurement overflow".into());}
+        let samples=region.len();
+        let sample_cost=samples as f64/(1.+4.*step);
+        let terminal_boundary=if hi==n-1{self.terminal}else{None};
+        Ok(Measurement{mean,ordered_moment:moment,position:Tensor::from(pos).to_kind(kind).to_device(dev).reshape([1,1]),region,channel_valid,samples,precision:step,sample_cost,duration,terminal_boundary,quantization_bound:step*0.5,phase:phase_copy})
     }
 }
 
@@ -620,4 +673,61 @@ mod tests{
         let wrong=PhysicalBlock::new(Tensor::zeros([1,2],(Kind::Double,Device::Cpu)),SourceFormat::Bits,123,0,c.version).unwrap();
         assert!(c.decode(&wrong).is_err());
     }
+
+    #[test]
+    fn discrete_memory_completion_delay_is_not_fake_exposure(){
+        let c=non_identity(2,7,Kind::Double);
+        let a=c.encode(&RawSource::text("甲 A"),0).unwrap();
+        let p=PhysicalPacket::new_ended(a).unwrap();
+        let phase=Tensor::full([1,24],0.381,(Kind::Double,Device::Cpu));
+        let fast=p.acquire(1,1,0.125,Some(&phase),1e-12).unwrap();
+        let slow=p.acquire(1,1,0.125,Some(&phase),2.5).unwrap();
+        close(&vec64(&fast.mean),&vec64(&slow.mean),0.);
+        close(&vec64(&fast.ordered_moment),&vec64(&slow.ordered_moment),0.);
+        assert_eq!(fast.samples,3);
+        assert_eq!(slow.samples,3);
+        assert_eq!(fast.region,slow.region);
+        assert_eq!(fast.precision,0.125);
+        assert_eq!(fast.quantization_bound,0.0625);
+        assert_eq!(fast.sample_cost,slow.sample_cost);
+        assert_eq!(fast.duration,1e-12);
+        assert_eq!(slow.duration,2.5);
+        assert_eq!(fast.terminal_boundary,None);
+        let tail=p.acquire(p.pair_count()-1,0,0.,None,1e-10).unwrap();
+        assert_eq!(tail.samples,1);
+        assert_eq!(tail.terminal_boundary,p.available_boundary());
+        assert_eq!(tail.precision,0.);
+        assert!(p.acquire(1,1,0.125,Some(&phase),0.).is_err());
+    }
+    #[test]
+    fn eof_is_actual_declared_end_not_current_arrived_tail(){
+        let c=non_identity(3,7,Kind::Double);
+        let a=c.encode(&RawSource::bits(vec![0xe0],3).unwrap(),41).unwrap();
+        let a_count=a.pair_count();
+        let mut p=PhysicalPacket::new(a).unwrap();
+        assert_eq!(p.available_boundary(),None);
+        let acquired=p.acquire(a_count-1,0,0.,None,0.000001).unwrap();
+        assert_eq!(acquired.terminal_boundary,None);
+        let b=c.encode(&RawSource::bits(vec![0xf0],4).unwrap(),41+a_count as u64).unwrap();
+        let b_count=b.pair_count();
+        p.append(b).unwrap();
+        assert_eq!(p.available_boundary(),None);
+        let end=p.mark_end().unwrap();
+        assert_eq!(end,PhysicalBoundary{end_pair:41+(a_count+b_count) as u64,nbits:7,version:c.version});
+        assert_eq!(p.available_boundary(),Some(end));
+        // Knowing a complete source is available is not reading its terminal
+        // boundary. Re-observe the old arrived tail, now an interior pair.
+        assert_eq!(p.acquire(a_count-1,0,0.,None,0.25).unwrap().terminal_boundary,None);
+        assert_eq!(p.acquire(p.pair_count()-1,0,0.,None,0.25).unwrap().terminal_boundary,Some(end));
+        let late=c.encode(&RawSource::bits(vec![0x80],1).unwrap(),end.end_pair).unwrap();
+        assert!(p.append(late).is_err());
+        // A truly ended empty physical source has an EOF event but no
+        // fabricated pair to acquire (the caller must actually observe EOF).
+        let empty=c.encode(&RawSource::text(""),7).unwrap();
+        let empty=PhysicalPacket::new_ended(empty).unwrap();
+        assert_eq!(empty.pair_count(),0);
+        assert_eq!(empty.available_boundary().unwrap().end_pair,7);
+        assert!(empty.acquire(0,0,0.,None,1.).is_err());
+    }
+
 }

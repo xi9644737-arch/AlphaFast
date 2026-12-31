@@ -78,13 +78,44 @@ if($Backend -eq 'gpu-installed'){
     $s=$old.Replace('torch::cholesky(*self, (bool)upper)','torch::linalg_cholesky(*self, (bool)upper)').Replace('torch::cholesky_out(*out, *self, (bool)upper)','torch::linalg_cholesky_out(*out, *self, (bool)upper)')
     if($s -cne $old){[IO.File]::WriteAllText($f,$s,[Text.UTF8Encoding]::new($false))}
 }
-$config='patch.crates-io.torch-sys.path="private/rust_backend/'+$localName+'"'
+# Use an actual ignored TOML file to preserve quotes in Windows PowerShell 5
+# and pwsh 7 alike. The absolute directory avoids Cargo config-relative path ambiguity.
+$config=Join-Path $backendRoot ($localName+'-config.toml')
+$tomlPath=$local.Replace('\','/')
+[IO.File]::WriteAllText($config,"[patch.crates-io]`ntorch-sys = { path = `"$tomlPath`" }`n",[Text.UTF8Encoding]::new($false))
 $env:UNDEFINED_29_IMPORT=Join-Path $private 'native29_import'
 $env:UNDEFINED_29_REFERENCE=Join-Path $private 'native29_reference\legacy_f64.json'
+$numericLib=Join-Path $env:LIBTORCH 'lib'
+# DevShell and Cargo can prepend another DLL directory. Launch the exact
+# artifact directly, with the requested physical backend first in PATH.
+$env:PATH="$numericLib;$env:PATH"
+function Restore-NumericPath { $env:PATH="$numericLib;$env:PATH" }
 switch($Action){
     build { & cargo --config $config build --release --bin undefined @Arguments }
-    test { if($Backend -eq 'cpu'){ & cargo --config $config test --release --bin undefined -- --include-ignored --nocapture --skip cuda_actual --skip cuda_batch_parallel_audit @Arguments }else{ & cargo --config $config test --release --bin undefined -- --include-ignored --nocapture --test-threads=1 @Arguments } }
+    test {
+        $report=& cargo --config $config test --release --bin undefined --no-run --message-format=json
+        if($LASTEXITCODE){exit $LASTEXITCODE}
+        $artifact=$report | ForEach-Object {
+            try{$_|ConvertFrom-Json -ErrorAction Stop}catch{}
+        } | Where-Object {$_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'undefined' -and $_.profile.test -and $_.executable} | Select-Object -Last 1
+        if(!$artifact -or !(Test-Path -LiteralPath $artifact.executable)){throw 'Actual Rust test artifact not found'}
+        Restore-NumericPath
+        if($Backend -eq 'cpu'){
+            & $artifact.executable --include-ignored --nocapture --test-threads=1 --skip cuda_actual --skip cuda_batch_parallel_audit @Arguments
+        }else{
+            & $artifact.executable --include-ignored --nocapture --test-threads=1 @Arguments
+        }
+    }
     check { & cargo --config $config check --bin undefined @Arguments }
-    default { & cargo --config $config run --release --bin undefined -- $Action @Arguments }
+    default {
+        $report=& cargo --config $config build --release --bin undefined --message-format=json
+        if($LASTEXITCODE){exit $LASTEXITCODE}
+        $artifact=$report | ForEach-Object {
+            try{$_|ConvertFrom-Json -ErrorAction Stop}catch{}
+        } | Where-Object {$_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'undefined' -and $_.executable} | Select-Object -Last 1
+        if(!$artifact -or !(Test-Path -LiteralPath $artifact.executable)){throw 'Actual Rust application artifact not found'}
+        Restore-NumericPath
+        & $artifact.executable $Action @Arguments
+    }
 }
 if($LASTEXITCODE){exit $LASTEXITCODE}

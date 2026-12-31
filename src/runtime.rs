@@ -35,12 +35,15 @@ pub enum EventKind {
     SourceRetired { source:Id },
     DemonstrationAvailable { source:Id, action:Id, original_source:Id, aligned_for_learning:bool },
     ObserveRequested { decision:Id, source:Id, center:usize, radius:usize, precision:f64, duration:f64 },
-    Measured { decision:Id, source:Id, pairs:Vec<usize>, cost:f64, duration:f64, persisted:bool },
+    Measured { decision:Id, source:Id, pairs:Vec<usize>, cost:f64, duration:f64, persisted:bool, phase:Vec<f64>, received_norm:f64, samples:usize, precision:f64, terminal_boundary:Option<u64> },
     Think { decision:Id, duration:f64, persisted:bool },
     IntentComputed { duration:f64 },
     Wait { decision:Id, source:Option<Id> },
     Proposed { action:Id, nbits:usize, pairs:usize, ended:bool, natural_risk:f64, action_risk:f64 },
     NoIntervention { action:Id },
+    BehaviorDensity { decision:Id, logp:f64 },
+    ObservationChoice { source:Id, mode:usize, age:f64, relation:f64, center:usize, radius:usize, precision:f64, duration:f64, sampled:bool, raw_latents:Vec<f64> },
+    AutonomousTerminal { action:Id, decision:Id },
     Revision { discarded:Id },
     Committed { action:Id, nbits:usize, pairs:usize, version:u64 },
     OutputPolled { ticket:Id, action:Id, pairs:usize },
@@ -60,7 +63,7 @@ pub struct Event { pub seq:u64, pub clock:Clocks, pub epoch:u64, pub kind:EventK
 /// No packet/values exposed through this metadata. The model sees source extent,
 /// previous actual coverage and cost, never the not-yet-acquired waveform.
 #[derive(Debug, Clone)]
-pub struct Available { pub id:Id, pub pairs:usize, pub arrival:f64, pub cause:Option<Id>, pub covered:usize, pub cost:f64 }
+pub struct Available { pub id:Id, pub pairs:usize, pub arrival:f64, pub cause:Option<Id>, pub covered:usize, pub cost:f64, pub age:f64, pub relation:f64 }
 struct Source { packet:PhysicalPacket, arrival:f64, cause:Option<Id>, forecast_cause:Option<Id>, demonstration:Option<Id>, visited:BTreeSet<usize>, cost:f64, raw:Option<RawSource>, pair_offset:u64, epoch:u64 }
 struct Looking { id:Id, source:Id, control:Control, start:f64, ready:f64, prediction:Tensor, prediction_seq:u64, prediction_epoch:u64, originating_forecast:Option<(Id,u64,Tensor)> }
 struct Proposed { action:Id, block:PhysicalBlock, codec:PhysicalCodec, ended:bool }
@@ -83,7 +86,7 @@ pub struct Prediction {
     pub natural_risk:Tensor, pub action_risk:Tensor, pub external:Tensor, pub selected_external:Tensor, pub intervenes:bool, pub forecast_state:Tensor, pub motor_intent:Tensor, pub drive_slots:usize, pub drive_pair_offset:u64,
 }
 struct Actual { first_seq:u64, last_seq:u64, credit_end:usize, nonintervention:bool, complete:bool, ended:bool, interrupted:bool }
-pub struct ActualOutcome { pub action:Id, pub event_seq:u64, pub loss:f64, pub credit_receipts:Vec<OutcomeReceipt>, pub prediction_receipt:OutcomeReceipt, pub observed:Option<Tensor>, pub matched_complete_prediction:bool }
+pub struct ActualOutcome { pub action:Id, pub event_seq:u64, pub loss:f64, pub credit_receipts:Vec<OutcomeReceipt>, pub prediction_receipt:OutcomeReceipt, pub epoch:u64, pub baseline:Option<f64>, pub observed:Option<Tensor>, pub matched_complete_prediction:bool }
 /// The physical target really acquired is preserved with the prediction made
 /// at request time and the actual resulting message/field prediction. Nothing
 /// in this struct can stand in for an unobserved part of the source.
@@ -98,8 +101,10 @@ pub struct ObservationTrace {
 struct ObservationPolicy { source:Id, available:Vec<Available>, control:Control, source_sampled:bool }
 enum WorkPolicy { Explicit, NativeThought{sampled:bool}, Observation(ObservationPolicy) }
 enum ReplayOp {
+    EpochBoundary{working:Tensor,persistent:Tensor},
+    Terminal{decision:Id,sampled:bool,done:bool},
     SensorRequest{decision:Id,policy:Option<ObservationPolicy>,control:Control,source_len:usize,pair_offset:u64,cause:Option<Id>},
-    SensorComplete{decision:Id,write_id:Id,measurement:Measurement,source_len:usize,control:Control,pair_offset:u64,write:bool,sampled:bool,presentation:Option<Presentation>,demonstration:Option<Id>},
+    SensorComplete{epoch:u64,decision:Id,write_id:Id,measurement:Measurement,source_len:usize,control:Control,pair_offset:u64,write:bool,sampled:bool,presentation:Option<Presentation>,demonstration:Option<Id>},
     Think{decision:Id,duration:f64,origin:WorkPolicy,write:bool,sampled:bool},
     ObservationWait{decision:Id,policy:ObservationPolicy},
     ThoughtWait{decision:Id,duration:f64,sampled:bool},
@@ -109,9 +114,9 @@ enum ReplayOp {
 }
 struct Presentation { raw:RawSource,pair_offset:u64,center:usize,radius:usize,precision:f64 }
 struct ReplayPrediction { risk:Tensor, external:Tensor, forecast_state:Tensor, motor_intent:Tensor, drive_slots:usize, drive_pair_offset:u64 }
-struct ReplayMeasure { decision:Id, predicted:Option<Tensor>, actual:Tensor, valid:Tensor, post_prediction:Tensor, originating_forecast:Option<Tensor>, demo_projection:Option<Tensor>, quantization_bound:f64 }
+struct ReplayMeasure { epoch:u64, decision:Id, predicted:Option<Tensor>, actual:Tensor, valid:Tensor, post_prediction:Tensor, originating_forecast:Option<Tensor>, demo_projection:Option<Tensor>, boundary_loss:Option<Tensor>, quantization_bound:f64 }
 pub struct FixedReplay { pub working:Tensor,pub persistent:Tensor, credits:BTreeMap<Id,Tensor>, sampled:BTreeSet<Id>, predictions:BTreeMap<Id,ReplayPrediction>, measurements:Vec<ReplayMeasure> }
-fn snapshot_measurement(m:&Measurement)->Measurement {Measurement{mean:snapshot(&m.mean),ordered_moment:snapshot(&m.ordered_moment),position:snapshot(&m.position),region:m.region.clone(),channel_valid:snapshot(&m.channel_valid),sample_cost:m.sample_cost,duration:m.duration,quantization_bound:m.quantization_bound,phase:m.phase.as_ref().map(snapshot)}}
+fn snapshot_measurement(m:&Measurement)->Measurement {Measurement{mean:snapshot(&m.mean),ordered_moment:snapshot(&m.ordered_moment),position:snapshot(&m.position),region:m.region.clone(),channel_valid:snapshot(&m.channel_valid),sample_cost:m.sample_cost,duration:m.duration,quantization_bound:m.quantization_bound,phase:m.phase.as_ref().map(snapshot),samples:m.samples,precision:m.precision,terminal_boundary:m.terminal_boundary}}
 fn physical_error(pred:&Tensor,actual:&Tensor,mask:&Tensor)->R<Tensor>{
     if pred.size()!=actual.size()||mask.size()!=actual.size()||mask.any().int64_value(&[])==0{return Err("no real matching physical measurement coordinates".into());}
     let m=mask.to_kind(pred.kind());Ok(((pred-actual.detach()).square()*&m).sum(pred.kind())/m.sum(pred.kind()))
@@ -137,6 +142,7 @@ pub struct Session {
     events:Vec<Event>,
     next_id:Id, epoch:u64, next_input_pair:u64,
     event_base:u64, history_sha256:String, closed_actual_ids:BTreeSet<Id>, port_open:bool,
+    terminal:Option<Id>,trial_start:Option<(u64,Option<f64>)>,
     replay_initial_working:Tensor, replay_initial_persistent:Tensor, replay_ops:Vec<ReplayOp>,
 }
 
@@ -157,11 +163,11 @@ fn physical_len(nbits:usize,m:usize)->R<usize> {
 
 fn replay_policy(model:&Model,h:&Tensor,p:&ObservationPolicy)->R<Tensor>{
     let selected=p.available.iter().find(|x|x.id==p.source).ok_or("actual source metadata missing")?;
-    let n=selected.pairs;let mut lp=model.observation_logp_at(h,n,selected.covered as f64/n as f64,selected.cost,&p.control)?;
+    let n=selected.pairs;let mut lp=model.observation_logp_at_context(h,n,selected.covered as f64/n as f64,selected.cost,selected.age,selected.relation,&p.control)?;
     if p.source_sampled {
         let mut ids=Vec::new();let mut logits=Vec::new();
         for v in &p.available {
-            if v.pairs==0{continue;} let c=model.observation_control(h,v.pairs,v.covered as f64/v.pairs as f64,v.cost,false)?;
+            if v.pairs==0{continue;} let c=model.observation_control_at(h,v.pairs,v.covered as f64/v.pairs as f64,v.cost,v.age,v.relation,false)?;
             let raw=c.mode_logits.flatten(0,-1);ids.push(v.id);logits.push(raw.get(0)-raw.get(2));
         }
         let i=ids.iter().position(|x|*x==p.source).ok_or("actual sampled source missing")?;
@@ -173,11 +179,20 @@ fn zero_lp(h:&Tensor)->Tensor{h.sum(h.kind())*0.}
 /// the later actually observed demonstration coordinates. The demonstration
 /// is not a next-character label; the actual quantization interval is respected
 /// without pretending that a hard device round has a smooth derivative.
+fn acquired_query_slots(p:&ReplayPrediction,m:&Measurement,pair_offset:u64)->Option<usize>{
+    if p.drive_pair_offset!=pair_offset{return None;}
+    let last=*m.region.iter().max()?;
+    let pairs=(pair_offset as usize%DEVICE_PAIRS).checked_add(last)?.checked_add(1)?;
+    let slots=pairs.checked_add(DEVICE_PAIRS-1)?/DEVICE_PAIRS;
+    let slots=slots.max(p.drive_slots);
+    if slots>4096{None}else{Some(slots)}
+}
 fn project_demonstration(model:&Model,p:&ReplayPrediction,m:&Measurement,control:&Control,source_len:usize,pair_offset:u64)->R<Option<Tensor>>{
-    if p.drive_pair_offset!=pair_offset||m.region.is_empty(){return Ok(None);}
-    let first=2*(pair_offset as usize%DEVICE_PAIRS);let capacity=p.drive_slots*48-first;
-    if m.region.iter().any(|&j|j>=capacity/2){return Ok(None);}
-    let z=model.motor_signal(&p.motor_intent,p.drive_slots,pair_offset as usize/DEVICE_PAIRS)?.squeeze_dim(0);
+    // Query the same brain motor field at actual acquired teacher coordinates.
+    // This does not enlarge the former actual drive or its policy likelihood.
+    let Some(slots)=acquired_query_slots(p,m,pair_offset)else{return Ok(None)};
+    let first=2*(pair_offset as usize%DEVICE_PAIRS);let capacity=slots*48-first;
+    let z=model.motor_signal(&p.motor_intent,slots,pair_offset as usize/DEVICE_PAIRS)?.squeeze_dim(0);
     let predicted=z.narrow(1,48,48).flatten(0,-1).narrow(0,first as i64,capacity as i64).tanh();
     let n=(source_len*2).min(capacity);
     let active=predicted.narrow(0,0,n as i64);
@@ -196,12 +211,14 @@ fn replay_history(model:&Model,initial:&Tensor,persistent_initial:&Tensor,ops:&[
     let mut last_intent:Option<(Tensor,Intent)>=None;
     for op in ops {
         match op {
+            ReplayOp::EpochBoundary{working:w,persistent:p}=>{working=w.shallow_clone();persistent=p.shallow_clone();last_intent=None;}
+            ReplayOp::Terminal{decision,sampled,done}=>{credits.insert(*decision,if *sampled{model.terminal_logp_at(&working,*done)}else{zero_lp(&working)});if *sampled{sampled_ids.insert(*decision);}}
             ReplayOp::SensorRequest{decision,policy,control,source_len,pair_offset,cause}=>{
                 let prior=model.predict_measurement(&working,control,*source_len,*pair_offset)?;
                 let earlier=if let Some(id)=cause {if let Some(pred)=predictions.get(id){Some(model.predict_measurement(&pred.forecast_state,control,*source_len,*pair_offset)?)}else{None}}else{None};
                 sensor_prior.insert(*decision,(prior,earlier));let lp=match policy{Some(p)=>{if p.source_sampled||p.control.latent.is_some(){sampled_ids.insert(*decision);}replay_policy(model,&working,p)?},None=>zero_lp(&working)};credits.insert(*decision,lp);
             }
-            ReplayOp::SensorComplete{decision,write_id,measurement,source_len,control,pair_offset,write,sampled,presentation,demonstration}=>{
+            ReplayOp::SensorComplete{epoch,decision,write_id,measurement,source_len,control,pair_offset,write,sampled,presentation,demonstration}=>{
                 // Historical fixed replay uses the exact actual measurement.
                 // Representation verification may re-present the same actually
                 // available raw source through the candidate physical codec,
@@ -221,7 +238,23 @@ fn replay_history(model:&Model,initial:&Tensor,persistent_initial:&Tensor,ops:&[
                 credits.insert(*write_id,lp);if *sampled{sampled_ids.insert(*write_id);}
                 let (prior,earlier)=sensor_prior.remove(decision).map(|(p,e)|(Some(p),e)).unwrap_or((None,None));
                 let demo_projection=if let Some(action)=demonstration {if let Some(p)=predictions.get(action){project_demonstration(model,p,m,control,*source_len,*pair_offset)?}else{None}}else{None};
-                measures.push(ReplayMeasure{decision:*decision,predicted:prior,actual:m.mean.detach(),valid:m.channel_valid.any_dim(1,false),post_prediction:model.predict_measurement(&working,control,*source_len,*pair_offset)?,originating_forecast:earlier,demo_projection,quantization_bound:m.quantization_bound});
+                let boundary_loss=if let (Some(action),Some(edge))=(demonstration,measurement.terminal_boundary) {
+                    if let Some(p)=predictions.get(action) {
+                        let k=edge.nbits/8;
+                        let m=model.codec()?.m;
+                        let slots=acquired_query_slots(p,measurement,*pair_offset).unwrap_or(0);
+                        let cap=slots.saturating_mul(48).saturating_sub(2*(p.drive_pair_offset as usize%DEVICE_PAIRS));
+                        let mut observed=Vec::new();
+                        if slots>0&&edge.nbits%8==0&&p.drive_pair_offset==*pair_offset {
+                            for i in 1..=k.min(cap*m/8) {
+                                let pair=(8*i+2*m-1)/(2*m)-1;
+                                if 2*(pair+1)<=cap&&measurement.region.contains(&pair){observed.push((i,i<k));}
+                            }
+                        }
+                        if observed.is_empty(){None}else{Some(model.demonstrated_boundary_loss(&p.motor_intent,slots,*pair_offset as usize,&observed)?)}
+                    }else{None}
+                }else{None};
+                measures.push(ReplayMeasure{epoch:*epoch,decision:*decision,predicted:prior,actual:m.mean.detach(),valid:m.channel_valid.any_dim(1,false),post_prediction:model.predict_measurement(&working,control,*source_len,*pair_offset)?,originating_forecast:earlier,demo_projection,boundary_loss,quantization_bound:m.quantization_bound});
             }
             ReplayOp::Think{decision,duration,origin,write,sampled}=>{
                 let lp=match origin {WorkPolicy::Explicit=>zero_lp(&working),WorkPolicy::NativeThought{sampled:true}=>model.thought_logp_at(&working,true,*duration),WorkPolicy::NativeThought{sampled:false}=>zero_lp(&working),WorkPolicy::Observation(p)=>replay_policy(model,&working,p)?};
@@ -259,11 +292,11 @@ fn replay_history(model:&Model,initial:&Tensor,persistent_initial:&Tensor,ops:&[
     Ok(FixedReplay{working,persistent,credits,sampled:sampled_ids,predictions,measurements:measures})
 }
 fn loss_groups(replay:&FixedReplay,outcomes:&[&ActualOutcome],actual_credits:&[DecisionCredit],measured:&[ObservationTrace],epoch:u64)->R<Vec<LossGroup>>{
-    let mut before=Vec::new();let mut after=Vec::new();let mut info=Vec::new();let mut risks=Vec::new();let mut external=Vec::new();let mut policy=Vec::new();let mut future_physical=Vec::new();let mut demonstration=Vec::new();
+    let mut before=Vec::new();let mut after=Vec::new();let mut info=Vec::new();let mut risks=Vec::new();let mut external=Vec::new();let mut policy=Vec::new();let mut future_physical=Vec::new();let mut demonstration=Vec::new();let mut boundary=Vec::new();
     // These are actually acquired physical channels only, and the prior
     // comparison is frozen at the real request occurrence. It is not a full
     // external answer nor a fabricated observation of unread content.
-    for m in &replay.measurements {
+    for m in replay.measurements.iter().filter(|m|m.epoch==epoch) {
         let post=physical_error(&m.post_prediction,&m.actual,&m.valid)?;
         if let Some(pred)=m.predicted.as_ref(){
             let pre=physical_error(pred,&m.actual,&m.valid)?;
@@ -280,6 +313,7 @@ fn loss_groups(replay:&FixedReplay,outcomes:&[&ActualOutcome],actual_credits:&[D
             before.push(pre);
         }
         if let Some(origin)=m.originating_forecast.as_ref(){future_physical.push(physical_error(origin,&m.actual,&m.valid)?);}
+        if let Some(loss)=m.boundary_loss.as_ref(){boundary.push(loss.shallow_clone());}
         if let Some(pred)=m.demo_projection.as_ref(){
             let mask=m.valid.to_kind(pred.kind());let err=((pred-&m.actual).abs()-m.quantization_bound).clamp_min(0.).square();
             demonstration.push((err*&mask).sum(pred.kind())/mask.sum(pred.kind()));
@@ -296,16 +330,18 @@ fn loss_groups(replay:&FixedReplay,outcomes:&[&ActualOutcome],actual_credits:&[D
                 }
             }
         }
+        let mut trial_policy=Vec::new();
         for receipt in &o.credit_receipts {
             if let Some(lp)=replay.credits.get(&receipt.decision_id).filter(|_|replay.sampled.contains(&receipt.decision_id)){
                 let original=actual_credits.iter().find(|c|c.decision_id==receipt.decision_id).ok_or("actual control credit missing")?;
                 let credit=DecisionCredit{decision_id:original.decision_id,event_seq:original.event_seq,log_prob:lp.shallow_clone()};
-                policy.push(causal_score_loss(&credit,receipt,0.)?);
+                if let Some(b)=o.baseline.filter(|b|o.epoch==epoch&&(o.loss-b).abs()>1e-12){trial_policy.push(causal_score_loss(&credit,receipt,b)?);}
             }
         }
+        if !trial_policy.is_empty(){policy.push(Tensor::stack(&trial_policy,0).sum(Kind::Float));}
     }
     let mut groups=Vec::new();
-    for (name,terms) in [("actual_prior_measurement",before),("actual_condition_measurement",after),("actual_information_credit",info),("actual_action_risk",risks),("actual_world_prediction",external),("actual_future_physical_feedback",future_physical),("actual_demonstrated_physical_drive",demonstration),("actual_task_credit",policy)] {
+    for (name,terms) in [("actual_prior_measurement",before),("actual_condition_measurement",after),("actual_information_credit",info),("actual_action_risk",risks),("actual_world_prediction",external),("actual_future_physical_feedback",future_physical),("actual_demonstrated_physical_drive",demonstration),("actual_demonstrated_boundary",boundary),("actual_task_credit",policy)] {
         if let Some(loss)=mean_losses(terms){groups.push(LossGroup{name:name.into(),loss});}
     }
     if groups.is_empty(){return Err("no matching real current-epoch prediction/decision/measurement objectives".into());}
@@ -316,7 +352,7 @@ impl Session {
         let persistent=persistent.unwrap_or_else(||working.shallow_clone());
         if !state_ok(&working)||!state_ok(&persistent)||working.device()!=persistent.device()||working.kind()!=persistent.kind(){return Err("invalid native relationship session state".into());}
         let replay_initial_working=snapshot(&working);let replay_initial_persistent=snapshot(&persistent);
-        let mut s=Self{model,working,persistent,clocks:Clocks::default(),sources:BTreeMap::new(),looking:None,proposal:None,committed:None,flight:None,sent:Vec::new(),port:Utf8Port::new(),actuals:BTreeMap::new(),predictions:BTreeMap::new(),credits:Vec::new(),credit_epoch:Vec::new(),outcomes:Vec::new(),measurements:Vec::new(),learned_outcomes:BTreeSet::new(),events:Vec::new(),next_id:1,epoch:0,next_input_pair:0,event_base:0,history_sha256:format!("{:x}",Sha256::digest([])),closed_actual_ids:BTreeSet::new(),port_open:false,replay_initial_working,replay_initial_persistent,replay_ops:Vec::new()};
+        let mut s=Self{model,working,persistent,clocks:Clocks::default(),sources:BTreeMap::new(),looking:None,proposal:None,committed:None,flight:None,sent:Vec::new(),port:Utf8Port::new(),actuals:BTreeMap::new(),predictions:BTreeMap::new(),credits:Vec::new(),credit_epoch:Vec::new(),outcomes:Vec::new(),measurements:Vec::new(),learned_outcomes:BTreeSet::new(),events:Vec::new(),next_id:1,epoch:0,next_input_pair:0,event_base:0,history_sha256:format!("{:x}",Sha256::digest([])),closed_actual_ids:BTreeSet::new(),port_open:false,terminal:None,trial_start:None,replay_initial_working,replay_initial_persistent,replay_ops:Vec::new()};
         s.record(EventKind::SessionBegin); Ok(s)
     }
     fn id(&mut self)->R<Id> { let id=self.next_id;self.next_id=self.next_id.checked_add(1).ok_or("runtime id exhausted")?;Ok(id) }
@@ -325,7 +361,7 @@ impl Session {
         if !finite_time(t)||t<self.clocks.external {return Err("external event must be monotone actual time".into());}
         self.clocks.external=t;Ok(())
     }
-    fn credit(&mut self,id:Id,seq:u64,logp:Tensor) { self.credits.push(DecisionCredit{decision_id:id,event_seq:seq,log_prob:logp});self.credit_epoch.push(self.epoch); }
+    fn credit(&mut self,id:Id,seq:u64,logp:Tensor) { let value=logp.detach().double_value(&[]);if value.is_finite(){self.record(EventKind::BehaviorDensity{decision:id,logp:value});}else{self.record(EventKind::Fault{context:"actual behavior density".into(),reason:"nonfinite log probability".into()});}self.credits.push(DecisionCredit{decision_id:id,event_seq:seq,log_prob:logp});self.credit_epoch.push(self.epoch); }
     pub fn working(&self)->&Tensor { &self.working }
     pub fn persistent(&self)->&Tensor { &self.persistent }
     pub fn events(&self)->&[Event] { &self.events }
@@ -334,7 +370,17 @@ impl Session {
     pub fn measurements(&self)->&[ObservationTrace] {&self.measurements}
     pub fn current_credits(&self)->impl Iterator<Item=&DecisionCredit> { self.credits.iter().zip(&self.credit_epoch).filter_map(move |(c,&e)|if e==self.epoch{Some(c)}else{None}) }
     pub fn epoch(&self)->u64 { self.epoch }
-    pub fn available(&self)->Vec<Available> { self.sources.iter().map(|(&id,s)|Available{id,pairs:s.packet.pair_count(),arrival:s.arrival,cause:s.cause,covered:s.visited.len(),cost:s.cost}).collect() }
+    pub fn available(&self)->Vec<Available> { self.sources.iter().map(|(&id,s)|Available{id,pairs:s.packet.pair_count(),arrival:s.arrival,cause:s.cause,covered:s.visited.len(),cost:s.cost,age:(self.clocks.external-s.arrival).max(0.),relation:if s.cause.is_some(){1.}else{0.}}).collect() }
+    /// The external task opportunity starts with the next actual event. Its
+    /// baseline is fixed before any of its sampled choices. Old feedback
+    /// remains physically available; this does not reset H or eye state.
+    pub fn begin_task(&mut self,time:f64)->R<()> {
+        self.time(time)?;
+        if self.terminal.is_some()||self.wire_open()||self.proposal.is_some(){return Err("previous actual task not yet closed".into());}
+        let baseline=if self.outcomes.is_empty(){None}else{Some(self.outcomes.iter().map(|o|o.loss).sum::<f64>()/self.outcomes.len() as f64)};
+        self.trial_start=Some((self.event_base+self.events.len() as u64,baseline));Ok(())
+    }
+    pub fn terminal_action(&self)->Option<Id>{self.terminal}
     pub fn pending_action(&self)->Option<Id> { self.proposal.as_ref().map(|p|p.action) }
     pub fn committed_action(&self)->Option<Id> { self.committed.as_ref().map(|p|p.proposal.action) }
     pub fn look_pending(&self)->Option<Id> { self.looking.as_ref().map(|p|p.id) }
@@ -348,14 +394,16 @@ impl Session {
         let codec=self.model.codec()?;
         let pair_offset=self.next_input_pair;let block=codec.encode(source,pair_offset)?;
         let pairs=block.pair_count();
-        let packet=PhysicalPacket::new(block)?;
+        let packet=PhysicalPacket::new_ended(block)?;
         self.next_input_pair=self.next_input_pair.checked_add(pairs as u64).ok_or("input position overflow")?;
         let id=self.id()?;
         // A full predicted block is valid for a later real complete-block
         // response, not for feedback caused by only its partially sent prefix.
         let forecast_cause=cause.filter(|id|self.actuals.get(id).is_some_and(|a|a.complete&&!a.interrupted));
         self.sources.insert(id,Source{packet,arrival:time,cause,forecast_cause,demonstration:None,visited:BTreeSet::new(),cost:0.,raw:Some(source.clone()),pair_offset,epoch:self.epoch});
-        self.record(EventKind::Available{source:id,pairs,cause});Ok(id)
+        let seq=self.record(EventKind::Available{source:id,pairs,cause});
+        if cause.is_none()&&self.trial_start.is_none(){self.trial_start=Some((seq,if self.outcomes.is_empty(){None}else{Some(self.outcomes.iter().map(|o|o.loss).sum::<f64>()/self.outcomes.len() as f64)}));}
+        Ok(id)
     }
     /// For a real external physical device already using the declared codec,
     /// the source is the immutable received physical block, not decoded text.
@@ -365,7 +413,9 @@ impl Session {
         let packet=PhysicalPacket::new(block)?;let id=self.id()?;
         let forecast_cause=cause.filter(|id|self.actuals.get(id).is_some_and(|a|a.complete&&!a.interrupted));
         self.sources.insert(id,Source{packet,arrival:time,cause,forecast_cause,demonstration:None,visited:BTreeSet::new(),cost:0.,raw:None,pair_offset,epoch:self.epoch});
-        self.record(EventKind::Available{source:id,pairs,cause});Ok(id)
+        let seq=self.record(EventKind::Available{source:id,pairs,cause});
+        if cause.is_none()&&self.trial_start.is_none(){self.trial_start=Some((seq,if self.outcomes.is_empty(){None}else{Some(self.outcomes.iter().map(|o|o.loss).sum::<f64>()/self.outcomes.len() as f64)}));}
+        Ok(id)
     }
     pub fn arrive_feedback(&mut self,action:Id,source:&RawSource,time:f64)->R<Id> { self.publish_available(source,time,Some(action)) }
     /// A genuine externally supplied example after an independent attempt and
@@ -376,14 +426,14 @@ impl Session {
     pub fn publish_demonstration(&mut self,action:Id,original_source:Id,example:&RawSource,time:f64)->R<Id>{
         if !self.actuals.contains_key(&action)||!self.outcomes.iter().any(|x|x.action==action){return Err("demonstration requires independent actual attempt and real outcome first".into());}
         let pred=self.predictions.get(&action).ok_or("missing actual prior physical intent")?;
-        let eligible=pred.epoch==self.epoch&&self.measurements.iter().any(|m|m.source==original_source&&m.measured_seq<pred.seq&&m.valid.any().int64_value(&[])!=0);
+        let eligible=self.measurements.iter().any(|m|m.source==original_source&&m.measured_seq<pred.seq&&m.valid.any().int64_value(&[])!=0);
         let pair_offset=pred.drive_pair_offset;
         self.time(time)?;let codec=self.model.codec()?;
         // This actual teacher physical device presents the example aligned to
         // the actual preceding output coordinate space. It uses exactly the
         // same reversible transform and same sensor, not a semantic label.
         let block=codec.encode(example,pair_offset)?;let pairs=block.pair_count();
-        let packet=PhysicalPacket::new(block)?;let id=self.id()?;
+        let packet=PhysicalPacket::new_ended(block)?;let id=self.id()?;
         self.sources.insert(id,Source{packet,arrival:time,cause:Some(action),forecast_cause:None,demonstration:if eligible{Some(action)}else{None},visited:BTreeSet::new(),cost:0.,raw:Some(example.clone()),pair_offset,epoch:self.epoch});
         self.record(EventKind::Available{source:id,pairs,cause:Some(action)});
         self.record(EventKind::DemonstrationAvailable{source:id,action,original_source,aligned_for_learning:eligible});Ok(id)
@@ -402,7 +452,7 @@ impl Session {
         let mut ids=Vec::new();let mut scores=Vec::new();
         for (&id,s) in &self.sources {
             let len=s.packet.pair_count();if len==0 {continue;}
-            let control=self.model.observation_control(&self.working,len,s.visited.len() as f64/len as f64,s.cost,false)?;
+            let control=self.model.observation_control_at(&self.working,len,s.visited.len() as f64/len as f64,s.cost,(self.clocks.external-s.arrival).max(0.),if s.cause.is_some(){1.}else{0.},false)?;
             let mode=control.mode_logits.flatten(0,-1);
             if mode.numel()<3{return Err("native observation mode shape".into());}
             ids.push(id);scores.push(mode.get(0)-mode.get(2));
@@ -427,8 +477,16 @@ impl Session {
         let Some((source,source_logp))=self.select_source(sample)? else {return Ok(None)};
         let available=self.available();
         let s=&self.sources[&source];let len=s.packet.pair_count();
-        let mut control=self.model.observation_control(&self.working,len,s.visited.len() as f64/len as f64,s.cost,sample)?;
+        let mut control=self.model.observation_control_at(&self.working,len,s.visited.len() as f64/len as f64,s.cost,(self.clocks.external-s.arrival).max(0.),if s.cause.is_some(){1.}else{0.},sample)?;
         control.logp=&control.logp+source_logp;
+        let metadata=available.iter().find(|x|x.id==source).ok_or("actual selected source disappeared")?;
+        let mut raw_latents=Vec::new();
+        if let Some(l)=&control.latent {
+            for t in [&l.extent,&l.resolution,&l.span,&l.phase] {
+                raw_latents.extend(Vec::<f64>::try_from(t.detach().to_device(tch::Device::Cpu).to_kind(Kind::Double).flatten(0,-1)).map_err(|e|e.to_string())?);
+            }
+        }
+        self.record(EventKind::ObservationChoice{source,mode:control.mode,age:metadata.age,relation:metadata.relation,center:control.center,radius:control.radius,precision:control.precision,duration:control.duration,sampled:sample,raw_latents});
         let policy=ObservationPolicy{source,available,control:control.snapshot(),source_sampled:sample};
         match control.mode {
             0=>self.start_observation_inner(source,control,time,Some(policy)).map(Some),
@@ -462,7 +520,7 @@ impl Session {
         // If its parameter epoch is obsolete, retain archival evidence but do
         // not fabricate a current-epoch prior prediction by reinterpreting it.
         let originating_forecast=if let Some(id)=cause {
-            if let Some(p)=self.predictions.get(&id).filter(|p|p.epoch==self.epoch){Some((id,p.seq,self.model.predict_measurement(&p.forecast_state,&control,source_len,pair_offset)?))}else{None}
+            if let Some(p)=self.predictions.get(&id){Some((id,p.seq,self.model.predict_measurement(&p.forecast_state,&control,source_len,pair_offset)?))}else{None}
         }else{None};
         self.credit(id,seq,control.logp.shallow_clone());self.replay_ops.push(ReplayOp::SensorRequest{decision:id,policy,control:control.snapshot(),source_len,pair_offset,cause});
         self.looking=Some(Looking{id,source,control,start:time,ready,prediction,prediction_seq:seq,prediction_epoch:self.epoch,originating_forecast});Ok(id)
@@ -482,15 +540,15 @@ impl Session {
             Ok(up)=>{
                 if !state_ok(&up.working)||!state_ok(&up.persistent){self.record(EventKind::Fault{context:"measurement".into(),reason:"invalid resulting relation state".into()});return Err("measurement update produced invalid state".into());}
                 self.working=up.working;self.persistent=up.persistent;
-                let seq=self.record(EventKind::Measured{decision,source:l.source,pairs:measurement.region.clone(),cost:measurement.sample_cost,duration:l.control.duration,persisted:up.write});
+                let seq=self.record(EventKind::Measured{decision,source:l.source,pairs:measurement.region.clone(),cost:measurement.sample_cost,duration:l.control.duration,persisted:up.write,phase:Vec::<f64>::try_from(l.control.phase.detach().to_device(tch::Device::Cpu).to_kind(Kind::Double).flatten(0,-1)).map_err(|e|e.to_string())?,received_norm:up.message.square().sum(Kind::Float).sqrt().double_value(&[]),samples:measurement.samples,precision:measurement.precision,terminal_boundary:measurement.terminal_boundary.map(|x|x.end_pair)});
                 // The durable choice was made after the actual measurement and
                 // uses its own decision occurrence. It never gates temporary F.
-                let write_id=self.id()?;self.credit(write_id,seq,up.logp);self.replay_ops.push(ReplayOp::SensorComplete{decision,write_id,measurement:snapshot_measurement(&measurement),source_len:len,control:l.control.snapshot(),pair_offset,write:up.write,sampled:sample,presentation,demonstration});
+                let write_id=self.id()?;self.credit(write_id,seq,up.logp);self.replay_ops.push(ReplayOp::SensorComplete{epoch:self.epoch,decision,write_id,measurement:snapshot_measurement(&measurement),source_len:len,control:l.control.snapshot(),pair_offset,write:up.write,sampled:sample,presentation,demonstration});
                 let post_prediction=self.model.predict_measurement(&self.working,&l.control,len,pair_offset)?;
                 let valid=measurement.channel_valid.any_dim(1,false);
                 self.measurements.push(ObservationTrace{decision,source:l.source,prediction_seq:l.prediction_seq,measured_seq:seq,epoch:self.epoch,prediction_epoch:l.prediction_epoch,predicted:l.prediction,actual:measurement.mean.detach(),valid,received:up.message,post_prediction,originating_forecast:l.originating_forecast});
             }
-            Err(reason)=>{self.record(EventKind::Measured{decision,source:l.source,pairs:measurement.region.clone(),cost:measurement.sample_cost,duration:l.control.duration,persisted:false});self.record(EventKind::Fault{context:"actual measurement update".into(),reason:reason.clone()});return Err(reason)}
+            Err(reason)=>{self.record(EventKind::Measured{decision,source:l.source,pairs:measurement.region.clone(),cost:measurement.sample_cost,duration:l.control.duration,persisted:false,phase:vec![],received_norm:0.,samples:measurement.samples,precision:measurement.precision,terminal_boundary:measurement.terminal_boundary.map(|x|x.end_pair)});self.record(EventKind::Fault{context:"actual measurement update".into(),reason:reason.clone()});return Err(reason)}
         }
         Ok(measurement)
     }
@@ -565,8 +623,8 @@ impl Session {
         self.credit(action,seq,&drive.logp+logp);
         if let Some(old)=self.proposal.take(){self.record(EventKind::Revision{discarded:old.action});}
         if !wanted||pairs==0 {
-            let done=self.record(EventKind::NoIntervention{action});self.actuals.insert(action,Actual{first_seq:done,last_seq:done,credit_end:self.credits.len(),nonintervention:true,complete:true,ended:true,interrupted:false});
-            if self.committed.is_none()&&self.port_open {let valid=self.port.finish().is_ok();self.record(EventKind::PortClosed{valid});self.port=Utf8Port::new();self.port_open=false;}
+            let done=self.record(EventKind::NoIntervention{action});self.actuals.insert(action,Actual{first_seq:done,last_seq:done,credit_end:self.credits.len(),nonintervention:true,complete:true,ended:false,interrupted:false});
+            // Silence is a real local no-act decision, not terminal or port closure.
             return Ok(None);
         }
         let block=PhysicalBlock::new(drive.wave.flatten(0,-1).narrow(0,0,drive.length as i64).reshape([pairs as i64,2]),SourceFormat::Utf8,drive.nbits,pair_offset,codec.version)?;
@@ -657,6 +715,7 @@ impl Session {
             self.record(EventKind::PortResult{action,valid:valid.unwrap_or(false),stream_end});
             self.actuals.get_mut(&action).unwrap().ended=stream_end;self.actuals.get_mut(&action).unwrap().complete=true;
             self.port_open=!stream_end&&valid==Some(true);
+            if stream_end {self.choose_terminal(action,sample)?;}
             if stream_end||valid==Some(false) {self.port=Utf8Port::new();}
         }
         Ok(PortDelivery{action,accepted,complete,text,valid,stream_end,state_fault})
@@ -684,34 +743,45 @@ impl Session {
         let first=a.first_seq;let last=a.last_seq;let end=a.credit_end;let matched=a.complete&&!a.interrupted;
         let pred=self.predictions.get(&action).ok_or("missing prior prediction for actual action")?;
         if pred.seq>=first{return Err("prediction is not pre-action".into());}
+        let baseline=self.trial_start.and_then(|(_,b)|b);let trial_start=self.trial_start.map_or(0,|(seq,_)|seq);
         let seq=self.record(EventKind::Outcome{action,loss});
         if seq<=last{return Err("outcome cannot precede actual action".into());}
         // A result cannot train choices occurring after the action that caused
         // it. Include causal prior choices only in the current parameter epoch.
         // Historical earlier-epoch log probabilities require actual replay.
-        let credit_receipts=self.credits.iter().zip(&self.credit_epoch).take(end).filter(|(c,e)|**e==self.epoch&&c.event_seq<seq).filter(|(c,_)|{
+        let credit_receipts=self.credits.iter().zip(&self.credit_epoch).take(end).filter(|(c,e)|**e==self.epoch&&c.event_seq<seq&&c.event_seq>=trial_start).filter(|(c,_)|{
             // No uncommitted/replaced proposal receives outcome credit as an
             // actual expression. Other preceding observations/think decisions
             // remain causal state dependencies for this outcome.
             !self.predictions.contains_key(&c.decision_id)||self.actuals.contains_key(&c.decision_id)
         }).map(|(c,_)|OutcomeReceipt{decision_id:c.decision_id,event_seq:seq,actual_loss:loss}).collect();
-        self.outcomes.push(ActualOutcome{action,event_seq:seq,loss,credit_receipts,prediction_receipt:OutcomeReceipt{decision_id:action,event_seq:seq,actual_loss:loss},observed:observed.map(|t|snapshot(&t)),matched_complete_prediction:matched});Ok(self.outcomes.len()-1)
+        self.outcomes.push(ActualOutcome{action,event_seq:seq,loss,epoch:self.epoch,baseline,credit_receipts,prediction_receipt:OutcomeReceipt{decision_id:action,event_seq:seq,actual_loss:loss},observed:observed.map(|t|snapshot(&t)),matched_complete_prediction:matched});Ok(self.outcomes.len()-1)
     }
     /// Finish one already verified learning transaction. Only the optimizer's
     /// accepted mutation can advance epoch; restart graph leaves without
     /// resetting either continuous field. Physical committed codec snapshots
     /// and actual sent history remain independent of parameter changes.
     fn learning_committed(&mut self,accepted:bool,outcome_indices:&[usize])->R<()> {
-        if outcome_indices.is_empty()||outcome_indices.iter().any(|&i|i>=self.outcomes.len()||self.learned_outcomes.contains(&i)){return Err("real outcome required for learning transaction".into());}
+        if (outcome_indices.is_empty()&&!self.has_unlearned_measurements())||outcome_indices.iter().any(|&i|i>=self.outcomes.len()||self.learned_outcomes.contains(&i)){return Err("fresh real outcome or acquired measurement required for learning transaction".into());}
         // Every parameter transaction uses in-place writes even when restored.
         // Snapshot the real numerical state without resetting its contents.
         self.working=self.working.detach();self.persistent=self.persistent.detach();
         for source in self.sources.values_mut(){source.packet.detach_for_epoch();}
-        if let Some(l)=self.looking.as_mut(){l.control.phase=l.control.phase.detach();l.control.logp=l.control.logp.detach();l.prediction=l.prediction.detach();l.originating_forecast=None;}
+        if let Some(l)=self.looking.as_mut(){l.control.phase=l.control.phase.detach();l.control.logp=l.control.logp.detach();l.prediction=l.prediction.detach();}
         if accepted {
             self.epoch=self.epoch.checked_add(1).ok_or("learning epoch overflow")?;
             for &i in outcome_indices {self.learned_outcomes.insert(i);}
-            self.replay_initial_working=snapshot(&self.working);self.replay_initial_persistent=snapshot(&self.persistent);self.replay_ops.clear();
+            self.replay_ops.push(ReplayOp::EpochBoundary{working:snapshot(&self.working),persistent:snapshot(&self.persistent)});
+            for c in &mut self.credits{c.log_prob=c.log_prob.detach();}
+            for op in &mut self.replay_ops{if let ReplayOp::SensorComplete{presentation,..}=op{*presentation=None;}}
+            for pred in self.predictions.values_mut(){
+                pred.world=pred.world.detach();pred.goal=pred.goal.detach();pred.participant=pred.participant.detach();
+                pred.natural_risk=pred.natural_risk.detach();pred.action_risk=pred.action_risk.detach();pred.external=pred.external.detach();
+                pred.selected_external=pred.selected_external.detach();pred.forecast_state=pred.forecast_state.detach();pred.motor_intent=pred.motor_intent.detach();
+            }
+            for m in &mut self.measurements{m.predicted=m.predicted.detach();m.received=m.received.detach();m.post_prediction=m.post_prediction.detach();
+                if let Some((_,_,t))=&mut m.originating_forecast{*t=t.detach();}
+            }
             if let Some(old)=self.proposal.take(){self.record(EventKind::Revision{discarded:old.action});}
         }
         self.record(EventKind::Learning{accepted,epoch:self.epoch});Ok(())
@@ -729,6 +799,9 @@ impl Session {
     /// choose the same physical trajectory. Actual sampled latents and durable
     /// choices are replayed, and each measured signal is exactly the actual one.
     pub fn fixed_replay(&self)->R<FixedReplay>{replay_history(&self.model,&self.replay_initial_working,&self.replay_initial_persistent,&self.replay_ops,false)}
+    /// Accepted epochs consume their actual measurements once; an unsuccessful
+    /// transaction leaves those real observations available for another attempt.
+    pub fn has_unlearned_measurements(&self)->bool{self.measurements.iter().any(|m|m.epoch==self.epoch&&m.valid.any().int64_value(&[])!=0)}
     pub fn actual_objectives(&self,outcome_indices:&[usize])->R<Vec<LossGroup>> {
         let outcomes=self.select_outcomes(outcome_indices)?;
         let replay=replay_history(&self.model,&self.replay_initial_working,&self.replay_initial_persistent,&self.replay_ops,true)?;
@@ -736,7 +809,7 @@ impl Session {
     }
     fn select_outcomes(&self,indices:&[usize])->R<Vec<&ActualOutcome>>{
         let unique:BTreeSet<_>=indices.iter().copied().collect();
-        if unique.len()!=indices.len()||indices.is_empty()||indices.iter().any(|i|*i>=self.outcomes.len()||self.learned_outcomes.contains(i)){return Err("fresh genuine actual outcomes required".into());}
+        if unique.len()!=indices.len()||(indices.is_empty()&&!self.has_unlearned_measurements())||indices.iter().any(|i|*i>=self.outcomes.len()||self.learned_outcomes.contains(i)){return Err("fresh genuine actual outcome or physical acquisition required".into());}
         Ok(indices.iter().map(|&i|&self.outcomes[i]).collect())
     }
     /// Learn from actual selected control densities, actual physical evidence
@@ -771,7 +844,17 @@ impl Session {
         let unique:BTreeSet<_>=actual_ids.iter().copied().collect();
         if unique.len()!=actual_ids.len()||!unique.contains(&final_action)||unique.iter().any(|id|self.actuals.get(id).is_none_or(|a|a.last_seq>=outcome_seq)){return Err("task closure may only resolve actual causal actions preceding the final result".into());}
         if self.committed.is_some()||self.flight.is_some()||self.proposal.is_some()||self.port_open{return Err("task still has pending real output or unfinished physical stream".into());}
-        self.closed_actual_ids.extend(unique.iter().copied());self.record(EventKind::TaskResolved{final_action,actual_ids:unique.into_iter().collect()});Ok(())
+        self.closed_actual_ids.extend(unique.iter().copied());self.terminal=None;self.trial_start=None;self.record(EventKind::TaskResolved{final_action,actual_ids:unique.into_iter().collect()});Ok(())
+    }
+    /// Explicit external boundary for an unscored resource interruption.
+    /// No actual outcome or autonomous terminal is invented.
+    pub fn finish_unscored_task(&mut self,actual_ids:&[Id],time:f64)->R<()> {
+        self.time(time)?;
+        if self.wire_open()||self.proposal.is_some(){return Err("unscored task has pending real output".into());}
+        if actual_ids.iter().any(|id|!self.actuals.contains_key(id)){return Err("unscored task contains unexecuted action".into());}
+        for id in actual_ids { self.closed_actual_ids.insert(*id); }
+        self.record(EventKind::Interrupted{action:None,reason:"external task boundary without scored outcome".into()});
+        self.terminal=None;self.trial_start=None;Ok(())
     }
     /// External resource/transport interruption is not an autonomous stop or a
     /// successful task. Use when there is no complete actuation, or an open
@@ -790,7 +873,7 @@ impl Session {
     /// wire operation merely to manufacture a restorable checkpoint.
     pub fn export_quiescent(&self)->R<RuntimeState>{
         if self.looking.is_some()||self.proposal.is_some()||self.committed.is_some()||self.flight.is_some()||self.port_open||self.port.finish().is_err()||!self.sources.is_empty(){return Err("runtime is not at a real quiescent physical boundary".into());}
-        if self.actuals.iter().any(|(&id,a)|!self.closed_actual_ids.contains(&id)&&!a.interrupted&&!self.outcomes.iter().any(|o|o.action==id)){return Err("actual external outcome is still unresolved".into());}
+        if self.actuals.iter().any(|(&id,a)|!self.closed_actual_ids.contains(&id)&&!a.interrupted){return Err("actual external outcome is still unresolved".into());}
         let ids:BTreeSet<_>=self.closed_actual_ids.iter().copied().chain(self.actuals.keys().copied()).collect();
         Ok(RuntimeState{working:snapshot(&self.working),persistent:snapshot(&self.persistent),clocks:RuntimeClocks{external:self.clocks.external,internal:self.clocks.internal,eye:self.clocks.eye,output_pairs:self.clocks.output_pairs,output_time:self.clocks.output_time},next_id:self.next_id,epoch:self.epoch,next_input_pair:self.next_input_pair,next_event_seq:self.event_base+self.events.len() as u64,history_sha256:self.history_sha256.clone(),sent:self.sent.iter().map(|s|SentState{action:s.action,offset:s.offset,version:s.version,carrier:snapshot(&s.carrier)}).collect(),closed_actual_ids:ids.into_iter().collect()})
     }
@@ -803,12 +886,30 @@ impl Session {
         if offset!=c.output_pairs||closed.iter().any(|i|*i==0||*i>=state.next_id){return Err("invalid restored physical causal boundary".into());}
         s.clocks=Clocks{external:c.external,internal:c.internal,eye:c.eye,output_pairs:c.output_pairs,output_time:c.output_time};s.next_id=state.next_id;s.epoch=state.epoch;s.next_input_pair=state.next_input_pair;s.event_base=state.next_event_seq;s.events.clear();s.history_sha256=state.history_sha256;s.closed_actual_ids=closed;Ok(s)
     }
+    /// Autonomous task continuation is independent of silence or a mouth
+    /// physical end boundary. Credit is a distinct actual brain decision.
+    fn choose_terminal(&mut self,action:Id,sample:bool)->R<()> {
+        if self.committed.is_some()||self.flight.is_some(){return Ok(());}
+        let (done,lp)=self.model.terminal_control(&self.working,sample);
+        let decision=self.id()?;
+        let seq=if done{self.record(EventKind::AutonomousTerminal{action,decision})}else{self.record(EventKind::Wait{decision,source:None})};
+        self.credit(decision,seq,lp);self.replay_ops.push(ReplayOp::Terminal{decision,sampled:sample,done});
+        let a=self.actuals.get_mut(&action).ok_or("terminal must refer to genuinely local action")?;
+        a.last_seq=seq;a.credit_end=self.credits.len();
+        if done{
+            self.terminal=Some(action);
+            if let Some(old)=self.proposal.take(){self.record(EventKind::Revision{discarded:old.action});}
+            if self.port_open{let valid=self.port.finish().is_ok();self.record(EventKind::PortClosed{valid});self.port=Utf8Port::new();self.port_open=false;}
+        }
+        Ok(())
+    }
+
     /// Nonblocking resource dispatch. It can complete a due sensor request,
     /// or start one, perform independent native thinking if available, and form
     /// a physical proposal without awaiting global thought/observation finish.
     /// A device caller separately polls and acknowledges actual output.
     pub fn tick(&mut self,time:f64,compute_budget:f64,proposal_slots:usize,forecast_elapsed:f64,sample:bool)->R<()> {
-        self.time(time)?;if !finite_time(compute_budget){return Err("invalid native work resource".into());}
+        self.time(time)?;if self.terminal.is_some(){return Ok(());}if !finite_time(compute_budget){return Err("invalid native work resource".into());}
         if let Some(l)=self.looking.as_ref(){if l.ready<=time {let id=l.id;let _=self.complete_observation(id,time,sample)?;}}
         let before_internal=self.clocks.internal;
         if self.looking.is_none(){let _=self.choose_observation_budget(time,sample,compute_budget)?;}
@@ -818,7 +919,13 @@ impl Session {
         let remaining=(compute_budget-(self.clocks.internal-before_internal)).max(0.);
         if proposal_slots>0 {
             let need=self.model.intent_duration(&self.working);
-            if finite_time(need)&&need<=remaining {self.stage_expression(time,proposal_slots,forecast_elapsed,sample)?;}
+            if finite_time(need)&&need<=remaining {
+                let next=self.stage_expression(time,proposal_slots,forecast_elapsed,sample)?;
+                if next.is_none()&&self.committed.is_none()&&self.flight.is_none(){
+                    let action=self.actuals.keys().next_back().copied().ok_or("missing actual silence")?;
+                    self.choose_terminal(action,sample)?;
+                }
+            }
             else{self.record(EventKind::Interrupted{action:None,reason:"prelinguistic native work resource unavailable".into()});}
         }
         if self.committed.is_none()&&self.proposal.is_some(){self.commit_next(time)?;}
@@ -832,6 +939,10 @@ mod tests {
     use std::path::PathBuf;
     use tch::{Device,no_grad};
     use crate::checkpoint::load_checkpoint;
+    fn prepare_test_backend()->R<()>{
+        if std::env::var("UNDEFINED_RUNTIME_GPU").ok().as_deref()==Some("1")&&!crate::device::cuda_available()?{return Err("requested actual CUDA runtime not available".into())}
+        Ok(())
+    }
     fn real_session()->R<Session>{
         let p=std::env::var_os("UNDEFINED_29_IMPORT").map(PathBuf::from).unwrap_or_else(||PathBuf::from("private/native29_import"));
         let gpu=std::env::var("UNDEFINED_RUNTIME_GPU").ok().as_deref()==Some("1");
@@ -865,6 +976,7 @@ mod tests {
     #[test]
     #[ignore = "requires actual frozen private 09g migration, no training"]
     fn actual_model_interleaved_physical_commitment_and_replay()->R<()> {
+        prepare_test_backend()?;
         if std::env::var("UNDEFINED_RUNTIME_GPU").ok().as_deref()==Some("1"){crate::device::cuda_available()?;}
         no_grad(||{
         tch::set_num_threads(1);
@@ -961,6 +1073,7 @@ mod tests {
     #[test]
     #[ignore = "requires actual frozen private 09g migration, no parameter update"]
     fn actual_sampled_control_density_and_conditional_gradient()->R<()> {
+        prepare_test_backend()?;
         if std::env::var("UNDEFINED_RUNTIME_GPU").ok().as_deref()==Some("1"){crate::device::cuda_available()?;tch::Cuda::manual_seed(29057);}
         tch::set_num_threads(1);tch::manual_seed(29057);
         let mut s=real_session()?;
@@ -989,6 +1102,185 @@ mod tests {
         let gn=gradients.iter().map(|g|if g.defined(){g.norm().double_value(&[])}else{0.}).collect::<Vec<_>>();
         assert!(gn.iter().all(|v|v.is_finite()));
         println!("actual sampled 09g fixture {:?}: attempts={attempts}, source={source}, actual region={:?}, latent replay error={max_lp}, field replay error={error}, real conditional gradient norms={:?}",s.working().device(),s.measurements().last().unwrap().valid.sum(Kind::Int64).int64_value(&[]),gn);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires actual frozen private 09g migration, no training"]
+    fn actual_silence_and_delayed_epoch_evidence()->R<()> {
+        prepare_test_backend()?;
+        no_grad(||{
+            tch::set_num_threads(1);tch::manual_seed(30107);
+            let mut s=real_session()?;
+            let source=s.publish_available(&RawSource::text("real request"),0.,None)?;
+            let n=s.available()[0].pairs;
+            let mut c=s.model.observation_control(s.working(),n,0.,0.,false)?;
+            c.mode=0;c.center=0;c.radius=1;c.duration=0.2;c.precision=0.;c.latent=None;c.logp=zero_lp(s.working());
+            let look=s.start_observation(source,c,0.,false)?;
+            let mut silence=None;
+            for _ in 0..32 {
+                if let Some(_)=s.stage_expression(0.01,1,0.1,true)?{s.discard_proposal(0.01)?;}
+                else{silence=s.actual_action_ids().last().copied();break;}
+            }
+            let silence=silence.ok_or("fixture obtained no autonomous sampled silence")?;
+            assert_eq!(s.terminal_action(),None);
+            assert_eq!(s.look_pending(),Some(look));
+            assert!(!s.actuals[&silence].ended);
+            s.complete_observation(look,0.21,false)?;
+            // Controlled physical fixture, not a claim of learned expression.
+            let action=stage_fixture(&mut s,RawSource::text("A"),true,0.22)?;
+            s.commit_next(0.22)?;
+            let packet=s.poll_output(24,0.23)?.unwrap();
+            let d=s.ack_output(packet.ticket,packet.carrier.size()[0] as usize,0.24,false)?;
+            assert!(d.complete&&d.valid==Some(true));
+            let first=s.record_outcome(action,0.4,0.25)?;
+            let demo=s.publish_demonstration(action,source,&RawSource::text("abcdefghijklmnop"),0.26)?;
+            assert!(!s.actual_objectives(&[first])?.iter().any(|g|g.name=="actual_demonstrated_boundary"));
+            // Explicitly exercise the lifecycle transition without updating
+            // any parameter or moment. No optimizer/training in this fixture.
+            s.learning_committed(true,&[first])?;
+            assert_eq!(s.epoch(),1);
+            let n=s.available().iter().find(|x|x.id==demo).unwrap().pairs;
+            let mut c=s.model.observation_control(s.working(),n,0.,0.,false)?;
+            c.mode=0;c.center=n-1;c.radius=0;c.duration=0.02;c.precision=0.;c.latent=None;c.logp=zero_lp(s.working());
+            let l=s.start_observation(demo,c,0.27,false)?;
+            let acquired=s.complete_observation(l,0.30,false)?;
+            assert!(acquired.terminal_boundary.is_some());
+            assert!(acquired.region[0]>=DEVICE_PAIRS,"actual acquired long demo must reach beyond original one-slot drive");
+            let feedback=s.arrive_feedback(action,&RawSource::text("real reply"),0.31)?;
+            let n=s.available().iter().find(|x|x.id==feedback).unwrap().pairs;
+            let mut c=s.model.observation_control(s.working(),n,0.,0.,false)?;
+            c.mode=0;c.center=0;c.radius=0;c.duration=0.02;c.precision=0.;c.latent=None;c.logp=zero_lp(s.working());
+            let l=s.start_observation(feedback,c,0.32,false)?;
+            s.complete_observation(l,0.35,false)?;
+            assert_eq!(s.measurements().last().unwrap().originating_forecast.as_ref().map(|x|x.0),Some(action));
+            let second=stage_fixture(&mut s,RawSource::text("B"),true,0.36)?;
+            s.commit_next(0.36)?;
+            let d=s.poll_output(24,0.37)?.unwrap();
+            s.ack_output(d.ticket,d.carrier.size()[0] as usize,0.38,false)?;
+            let result=s.record_outcome(second,0.2,0.39)?;
+            let groups=s.actual_objectives(&[result])?;
+            let names=groups.iter().map(|g|g.name.as_str()).collect::<Vec<_>>();
+            assert!(names.contains(&"actual_demonstrated_boundary")&&names.contains(&"actual_demonstrated_physical_drive")&&names.contains(&"actual_future_physical_feedback"));
+            println!("actual 30 causal fixture: silence {silence} did not cancel sensor; delayed source {demo} after epoch 1; actual boundary {:?}; fresh objectives {:?}",acquired.terminal_boundary,names);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires actual frozen private 09g migration, no training"]
+    fn actual_port_end_can_continue()->R<()> {
+        prepare_test_backend()?;
+        no_grad(||{
+            tch::set_num_threads(1);tch::manual_seed(30115);
+            let mut s=real_session()?;
+            let mut time=0.;
+            let source=s.publish_available(&RawSource::text("new available observation"),time,None)?;
+            for _ in 0..32{
+                time+=0.01;let action=stage_fixture(&mut s,RawSource::text("A"),true,time)?;
+                s.commit_next(time)?;
+                time+=0.01;let p=s.poll_output(24,time)?.unwrap();
+                time+=0.01;let delivery=s.ack_output(p.ticket,p.carrier.size()[0] as usize,time,true)?;
+                assert!(delivery.stream_end&&delivery.valid==Some(true));
+                if s.terminal_action().is_none(){
+                    assert!(!s.wire_open());
+                    let n=s.available().iter().find(|x|x.id==source).unwrap().pairs;
+                    let mut c=s.model.observation_control(s.working(),n,0.,0.,false)?;
+                    c.mode=0;c.center=0;c.radius=0;c.duration=0.02;c.precision=0.;c.latent=None;c.logp=zero_lp(s.working());
+                    let l=s.start_observation(source,c,time,false)?;
+                    s.complete_observation(l,time+0.03,false)?;
+                    assert_eq!(s.terminal_action(),None);
+                    let replay=s.fixed_replay()?;
+                    assert!((&replay.working-s.working()).abs().max().double_value(&[])<1e-5);
+                    println!("actual port end of action {action} retained native continuation and later physical observation");
+                    return Ok(());
+                }
+                time+=0.01;let index=s.record_outcome(action,1.,time)?;
+                s.finish_task(index,&[action],time)?;
+            }
+            Err("actual frozen native terminal control did not sample continuation in finite fixture".into())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires actual frozen private 09g migration, no training"]
+    fn actual_all_failure_history_has_no_false_task_credit()->R<()>{
+        prepare_test_backend()?;
+        no_grad(||{
+            tch::set_num_threads(1);tch::manual_seed(30126);
+            let mut s=real_session()?;
+            let mut time=0.;
+            for i in 0..2{
+                s.begin_task(time)?;
+                s.publish_available(&RawSource::text(if i==0{"actual task one"}else{"different physical task two"}),time,None)?;
+                time+=0.01;let a=stage_fixture(&mut s,RawSource::text("bad"),true,time)?;
+                s.commit_next(time)?;
+                time+=0.01;let p=s.poll_output(24,time)?.unwrap();
+                time+=0.01;s.ack_output(p.ticket,p.carrier.size()[0] as usize,time,true)?;
+                time+=0.01;let o=s.record_outcome(a,1.,time)?;
+                assert_eq!(s.outcomes()[o].baseline,if i==0{None}else{Some(1.)});
+                let groups=s.actual_objectives(&[o])?;
+                assert!(!groups.iter().any(|g|g.name=="actual_task_credit"));
+                assert!(groups.iter().any(|g|g.name=="actual_action_risk"));
+                s.finish_task(o,&[a],time)?;
+            }
+            println!("actual task history baseline first None, second 1; two actual losses 1, no task policy group; prediction remains learnable");
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "actual frozen 09h parent, in-memory mechanism diagnostic only"]
+    fn real_evidence_update_then_late_feedback_has_gradient()->R<()>{
+        prepare_test_backend()?;
+        tch::set_num_threads(1);tch::manual_seed(30901);
+        let gpu=std::env::var("UNDEFINED_RUNTIME_GPU").ok().as_deref()==Some("1");
+        let dev=if gpu {if !crate::device::cuda_available()?{return Err("actual CUDA unavailable".into())}Device::Cuda(0)}else{Device::Cpu};
+        let path=PathBuf::from("private/native29_course_09h");
+        let before_manifest=std::fs::read(path.join("manifest.json")).map_err(|e|e.to_string())?;
+        let before_payload=std::fs::read(path.join("tensors.bin")).map_err(|e|e.to_string())?;
+        let mut cp=load_checkpoint(&path,dev).map_err(|e|e.to_string())?;
+        crate::learn::migrate_native_v8(&mut cp.parameters,&mut cp.optimizer)?;
+        let before_steps=cp.optimizer.steps;
+        let model=Model::new(cp.parameters,cp.manifest.legacy_geometry.residual_transport_strength)?;
+        let mut s=match cp.runtime.take(){Some(q)=>Session::restore(model,q)?,None=>Session::new(model,cp.initial,None)?};
+        let t=s.clocks.external;
+        assert!(!s.has_unlearned_measurements());
+        assert!(s.actual_objectives(&[]).is_err());
+        let source=s.publish_available(&RawSource::text("actual optical calibration sample"),t,None)?;
+        let n=s.available().iter().find(|a|a.id==source).unwrap().pairs;
+        let mut c=s.model.observation_control(s.working(),n,0.,0.,false)?;
+        c.mode=0;c.center=1;c.radius=1;c.duration=0.02;c.precision=0.;c.latent=None;c.logp=zero_lp(s.working());
+        let l=s.start_observation(source,c,t,false)?;
+        s.complete_observation(l,t+0.03,false)?;
+        let action=stage_fixture(&mut s,RawSource::text("A"),true,t+0.04)?;
+        s.commit_next(t+0.04)?;
+        let p=s.poll_output(24,t+0.05)?.unwrap();
+        s.ack_output(p.ticket,p.carrier.size()[0] as usize,t+0.06,false)?;
+        // The exterior sends no score at this point. The actually acquired
+        // optical evidence alone must support a finite parameter transaction.
+        assert!(s.outcomes().is_empty()&&s.has_unlearned_measurements());
+        let report=s.learn_actual(&mut cp.optimizer,&[])?;
+        assert!(report.accepted,"real evidence-only finite transaction rejected: {}",report.reason);
+        assert_eq!(cp.optimizer.steps,before_steps+1);
+        assert!(report.accepted_update_norm>0.);
+        assert!(!s.has_unlearned_measurements());
+        assert!(s.actual_objectives(&[]).is_err());
+        // An actual new exterior reply arrives only after the optimizer commit.
+        let reply=s.arrive_feedback(action,&RawSource::text("measured reply after update"),t+0.07)?;
+        let n=s.available().iter().find(|a|a.id==reply).unwrap().pairs;
+        let mut c=s.model.observation_control(s.working(),n,0.,0.,false)?;
+        c.mode=0;c.center=0;c.radius=0;c.duration=0.02;c.precision=0.;c.latent=None;c.logp=zero_lp(s.working());
+        let l=s.start_observation(reply,c,t+0.08,false)?;
+        s.complete_observation(l,t+0.11,false)?;
+        let groups=s.actual_objectives(&[])?;
+        let future=groups.iter().find(|g|g.name=="actual_future_physical_feedback").ok_or("delayed causal forecast objective missing")?;
+        let g=Tensor::f_run_backward(&[&future.loss],&[&s.model.parameters["future_readout.weight"]],false,false).map_err(|e|e.to_string())?;
+        let norm=g[0].norm().double_value(&[]);
+        assert!(norm.is_finite()&&norm>0.);
+        assert_eq!(before_manifest,std::fs::read(path.join("manifest.json")).map_err(|e|e.to_string())?);
+        assert_eq!(before_payload,std::fs::read(path.join("tensors.bin")).map_err(|e|e.to_string())?);
+        println!("actual {:?} 09h evidence-only update, steps {}→{}, net norm {}, delayed real target gradient {}, no external task score, disk bytes unchanged",dev,before_steps,cp.optimizer.steps,report.accepted_update_norm,norm);
         Ok(())
     }
 

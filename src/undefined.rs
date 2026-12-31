@@ -19,13 +19,16 @@ use runtime::Session;
 fn load(path:&Path,explicit:bool)->Result<Session,String>{
     let device=selected_device()?;
     let mut ck=if explicit{load_checkpoint(path,device)}else{load_active_checkpoint(path,device)}.map_err(|e|e.to_string())?;
-    let migration=learn::migrate_native_v7(&mut ck.parameters,&mut ck.optimizer)?;
+    let migration=learn::migrate_native_v8(&mut ck.parameters,&mut ck.optimizer)?;
     println!("native device={device:?} migration={migration:?}");
     let residual=ck.manifest.legacy_geometry.residual_transport_strength;
     let model=Model::new(ck.parameters,residual)?;
     match ck.runtime{Some(st)=>Session::restore(model,st),None=>Session::new(model,ck.initial,None)}
 }
 fn main_result()->Result<(),String>{
+    // Register CUDA kernels before *any* tensor/thread runtime initialization.
+    // Explicit requests must never silently enter the CPU-only numeric hooks.
+    let _=selected_device()?;
     tch::set_num_threads(1);
     let args=std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice(){
@@ -39,21 +42,23 @@ fn main_result()->Result<(),String>{
             // Real I/O dispatch, no learning transaction. Resource limit is
             // not a statement of completion. Events permit new input while
             // a physical fragment is in flight.
-            s.publish_available(&RawSource::text(source),0.,None)?;
-            let mut time=0.;let mut committed=0;let mut valid_count=0;let mut attempted=0;
+            let mut time=s.clocks.external;
+            s.begin_task(time)?;
+            s.publish_available(&RawSource::text(source),time,None)?;let mut committed=0;let mut valid_count=0;let mut attempted=0;
             let start=std::time::Instant::now();
             for _ in 0..16{
                 // Independently chosen thought, physical acquisition and
                 // proposal. No token loop or forced target read.
                 s.tick(time,5.,2,0.1,false)?;
+                if s.terminal_action().is_some(){break}
                 if let Some(packet)=s.poll_output(24,time)?{
                     let n=packet.carrier.size()[0] as usize;
                     time+=n as f64/24.;
                     let r=s.ack_output(packet.ticket,n,time,false)?;
                     attempted+=n;
-                    if r.complete{committed+=1;if r.valid==Some(true){valid_count+=1;}if !r.text.is_empty(){print!("{}",r.text)}if r.stream_end{break}}
+                    if r.complete{committed+=1;if r.valid==Some(true){valid_count+=1;}if !r.text.is_empty(){print!("{}",r.text)}if s.terminal_action().is_some(){break}}
                 }else if let Some(t)=s.look_ready_at(){time=time.max(t)}else{time+=0.05;}
-                if s.events().last().map_or(false,|e|matches!(&e.kind,runtime::EventKind::NoIntervention{..})){break}
+                if s.terminal_action().is_some(){break}
             }
             println!("\nphysical_blocks={committed} valid_blocks={valid_count} actual_pairs={attempted} clocks={:?} elapsed_wall={:.6}s",s.clocks,start.elapsed().as_secs_f64());
             for e in s.events(){println!("{:?}",e)}
@@ -61,9 +66,9 @@ fn main_result()->Result<(),String>{
         },
         [op,import,destination] if op=="migrate"=>{
             let mut cp=load_checkpoint(Path::new(import),Device::Cpu).map_err(|e|e.to_string())?;
-            let audit=learn::migrate_native_v7(&mut cp.parameters,&mut cp.optimizer)?;
+            let audit=learn::migrate_native_v8(&mut cp.parameters,&mut cp.optimizer)?;
             checkpoint::save_checkpoint(&cp,Path::new(destination)).map_err(|e|e.to_string())?;
-            println!("v7 migration {audit:?}; original raw checkpoint untouched; no pointer changed");Ok(())
+            println!("v8 migration {audit:?}; original raw checkpoint untouched; no pointer changed");Ok(())
         },
         [op,root,generation] if op=="activate"=>{
             checkpoint::commit_active(Path::new(root),generation).map_err(|e|e.to_string())?;
@@ -74,7 +79,7 @@ fn main_result()->Result<(),String>{
             // and no learning before this command is requested.
             let r=Path::new(root);
             let mut cp=load_active_checkpoint(r,selected_device()?).map_err(|e|e.to_string())?;
-            let audit=learn::migrate_native_v7(&mut cp.parameters,&mut cp.optimizer)?;println!("native migration: {audit:?}");
+            let audit=learn::migrate_native_v8(&mut cp.parameters,&mut cp.optimizer)?;println!("native migration: {audit:?}");
             let tasks=runner::load_tasks(Path::new(task_file))?;
             let next=runner::execute_continuous_tasks(cp,tasks,Path::new(env!("CARGO_MANIFEST_DIR")),Path::new(record),32)?;
             let dest=r.join(next_generation);
@@ -85,6 +90,13 @@ fn main_result()->Result<(),String>{
             Ok(())
         },
         _=>Err("Usage: undefined inspect CHECKPOINT_DIR | run PRIVATE_ROOT SOURCE | frozen-run CHECKPOINT_DIR SOURCE (explicit frozen audit) | migrate IMPORT_DIR NEW_DIR | activate PRIVATE_ROOT GENERATION | learn PRIVATE_ROOT TASK_JSON NEW_GENERATION RECORD_JSONL; history: alpha".into())
+    }
+}
+#[cfg(test)]
+#[test]
+fn aa00_register_requested_gpu_before_all_tensor_tests(){
+    if std::env::var("UNDEFINED_TEST_CUDA").ok().as_deref()==Some("1")||std::env::var("UNDEFINED_RUNTIME_GPU").ok().as_deref()==Some("1"){
+        assert!(crate::device::cuda_available().unwrap(),"actual requested CUDA backend must register before tensor initialization");
     }
 }
 fn main()->std::process::ExitCode{

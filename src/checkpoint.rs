@@ -331,6 +331,14 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
         return fail("invalid inherited geometry");
     }
     let opt=&manifest.optimizer;
+    // A geometry version names its actual optimizer coordinate chart, not
+    // just a counter. The v6 legacy importer remains readable; native v7
+    // must not silently restore a legacy effective readout/input moment.
+    match manifest.native_geometry_version {
+        6 if opt.coordinate_system=="multimode_effective_gradient_v1"=>{},
+        7|8 if opt.coordinate_system=="native_relation_event_direct_v2"=>{},
+        _=>return fail("unsupported or mismatched optimizer coordinate chart"),
+    }
     if opt.coordinate_system.is_empty()||!opt.lr.is_finite()||opt.lr<=0.
         ||!opt.beta1.is_finite()||!(0. ..1.).contains(&opt.beta1)||!opt.beta2.is_finite()||!(0. ..1.).contains(&opt.beta2){
         return fail("invalid optimizer metadata");
@@ -342,6 +350,7 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
     entries.push(&manifest.initial);
     for (name,m) in &opt.moments {
         let (expected_shape,expected_dtype,split)=if name=="readout_W"||name=="input_O"{
+            if manifest.native_geometry_version>=7{return fail("legacy split moment on native direct chart");}
             let code=manifest.parameters.get("code").ok_or_else(||CheckpointError("split moment requires code parameter".into()))?;
             let rec=manifest.parameters.get("rec.weight").ok_or_else(||CheckpointError("split moment requires rec.weight".into()))?;
             if code.shape.len()!=2||rec.shape.len()!=2||code.shape[1]!=rec.shape[0]+rec.shape[1] {
@@ -350,6 +359,7 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
             (vec![code.shape[0], if name=="readout_W"{rec.shape[1]}else{rec.shape[0]}],code.dtype,true)
         }else{
             let para=manifest.parameters.get(name).ok_or_else(||CheckpointError(format!("moment without parameter: {name}")))?;
+            if manifest.native_geometry_version>=7&&!para.requires_grad{return fail("native optimizer moment on dormant parameter");}
             (para.shape.clone(),para.dtype,false)
         };
         if m.m.shape!=expected_shape||m.m.dtype!=expected_dtype||m.v.dtype!=expected_dtype||m.t>opt.steps
@@ -451,6 +461,9 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
 /// cover sent waveform bytes (the parent payload itself is independently
 /// validated), so no checkpoint can retract or rewrite a physical ACK.
 fn validate_continuation(parent:&Manifest,child:&Manifest)->Result<()> {
+    if child.native_geometry_version<parent.native_geometry_version||child.native_geometry_version>parent.native_geometry_version+1{
+        return fail("native optimizer coordinate geometry must explicitly continue or migrate once");
+    }
     if child.optimizer.steps<parent.optimizer.steps{
         return fail("optimizer step cursor regressed");
     }
@@ -469,6 +482,14 @@ fn validate_continuation(parent:&Manifest,child:&Manifest)->Result<()> {
             ||(c.next_event_seq==p.next_event_seq&&c.history_sha256!=p.history_sha256)
             ||(c.next_event_seq>p.next_event_seq&&c.history_sha256==p.history_sha256){
             return fail("runtime causal cursor/history regressed");
+        }
+        // Across a persisted session every accepted learning step must
+        // advance runtime's epoch and event cursor. A save boundary cannot
+        // manufacture a training step or silently reset its event lineage.
+        let delta_steps=child.optimizer.steps-parent.optimizer.steps;
+        let delta_epoch=c.epoch-p.epoch;
+        if delta_steps!=delta_epoch||(delta_steps>0&&c.next_event_seq<=p.next_event_seq){
+            return fail("optimizer steps and actual runtime learning events disagree");
         }
         if c.sent.len()<p.sent.len()||p.sent.iter().zip(&c.sent).any(|(a,b)|{
             a.action!=b.action||a.offset!=b.offset||a.version!=b.version
@@ -777,5 +798,60 @@ mod tests{
         let dir=root.join("valid");let _=fs::remove_file(dir.join("manifest.json"));
         let _=fs::remove_file(dir.join("tensors.bin"));let _=fs::remove_dir(dir);let _=fs::remove_dir(&root);
         if let Err(e)=result{std::panic::resume_unwind(e);}
+    }
+    // The actual old lesson remains immutable and strictly loadable. This is
+    // a storage/coordinate migration check, never a training experiment.
+    #[test]
+    fn actual_v7_209_backward_compatible_and_v8_schema() {
+        let Some(path)=std::env::var_os("UNDEFINED_30_ORIGIN")else{return;};
+        let path=PathBuf::from(path);
+        let mut cp=load_checkpoint(&path,Device::Cpu).unwrap();
+        assert_eq!(cp.loaded_manifest_sha256,"82ad47f4e54010f5e375a5fb4f0a39f3101729c85ad7ef5bdac2f5721455caeb");
+        assert_eq!(cp.manifest.payload_sha256,"75e018b01050b276c7f50fe01aedf147db39acf292c4749271fd5d4c132d6ef0");
+        assert_eq!(cp.parameters.len(),68);assert_eq!(cp.optimizer.moments.len(),48);
+        assert_eq!(cp.optimizer.steps,209);assert_eq!(cp.optimizer.native_geometry_version,7);
+        assert_eq!(cp.optimizer.coordinate_system,"native_relation_event_direct_v2");
+        let payload=fs::read(path.join("tensors.bin")).unwrap();
+        let verify=|t:&Tensor,r:&TensorRecord|{
+            let mut bytes=Vec::new();let rec=encode_tensor(t,&mut bytes,r.requires_grad).unwrap();
+            assert_eq!(rec.sha256,r.sha256);assert_eq!(bytes,tensor_bytes(r,&payload).unwrap());
+        };
+        for (n,t) in &cp.parameters{verify(t,&cp.manifest.parameters[n]);}
+        verify(&cp.initial,&cp.manifest.initial);
+        for (n,m) in &cp.optimizer.moments{
+            let rec=&cp.manifest.optimizer.moments[n];verify(&m.m,&rec.m);verify(&m.v,&rec.v);
+            for (c,x) in m.covariance.iter().zip(&rec.covariance){verify(c,x);}
+        }
+        let r=cp.runtime.as_ref().unwrap();let rec=cp.manifest.runtime.as_ref().unwrap();
+        assert_eq!(r.epoch,20);assert_eq!(r.next_event_seq,387);assert_eq!(r.clocks.output_pairs,38);
+        assert_eq!(r.sent.len(),10);assert_eq!(r.closed_actual_ids.len(),20);
+        verify(&r.working,&rec.working);verify(&r.persistent,&rec.persistent);
+        for (s,x) in r.sent.iter().zip(&rec.sent){verify(&s.carrier,&x.carrier);}
+        let historical_sha=r.history_sha256.clone();
+        let root=path.parent().unwrap().join(format!(".native30-schema-test-{}",tmp_suffix()));
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+            cp.optimizer.steps+=1; // absent actual accepted learning event; refuse
+            assert!(save_checkpoint(&cp,&root.join("fabricated")).is_err());
+            cp.optimizer.steps-=1;
+            // Schema migration fixture (actual moment changes are owned by
+            // learn::migrate_native_v8 and tested there). No parameter writes.
+            cp.optimizer.native_geometry_version=8;
+            let g=root.join("v8");
+            save_checkpoint(&cp,&g).unwrap();
+            let restored=load_checkpoint(&g,Device::Cpu).unwrap();
+            assert_eq!(restored.optimizer.native_geometry_version,8);
+            assert_eq!(restored.optimizer.steps,209);
+            assert_eq!(restored.runtime.as_ref().unwrap().history_sha256,historical_sha);
+            assert_eq!(restored.runtime.as_ref().unwrap().epoch,20);
+            assert_eq!(restored.manifest.payload_sha256,cp.manifest.payload_sha256);
+            // The same direct optimizer coordinate chart cannot be mislabeled.
+            cp.optimizer.coordinate_system="multimode_effective_gradient_v1".into();
+            assert!(save_checkpoint(&cp,&root.join("wrong-chart")).is_err());
+        }));
+        let g=root.join("v8");let _=fs::remove_file(g.join("manifest.json"));
+        let _=fs::remove_file(g.join("tensors.bin"));let _=fs::remove_dir(g);let _=fs::remove_dir(&root);
+        if let Err(e)=result{std::panic::resume_unwind(e);}
+        assert_eq!(sha(&fs::read(path.join("tensors.bin")).unwrap()),cp.manifest.payload_sha256);
+        assert_eq!(sha(&fs::read(path.join("manifest.json")).unwrap()),cp.loaded_manifest_sha256);
     }
 }

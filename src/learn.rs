@@ -8,7 +8,7 @@ use tch::{no_grad, Kind, Tensor};
 type R<T> = Result<T, String>;
 const CHART: [&str;4] = ["code","rec.weight","sensor.weight","visual_residual"];
 const VERSION: &str = "physical_codec.version_counter";
-pub const NATIVE_GEOMETRY_VERSION:u64=7;
+pub const NATIVE_GEOMETRY_VERSION:u64=8;
 pub const NATIVE_COORDINATE_SYSTEM:&str="native_relation_event_direct_v2";
 /// Kept as exact archival tensors in the 68-value checkpoint schema. None
 /// participates in the current native model; never compensate or optimize them.
@@ -61,11 +61,35 @@ pub fn migrate_native_v7(params:&mut BTreeMap<String,Tensor>,optimizer:&mut Opti
             else if REVISED_MOMENTS.contains(&n.as_str())||REVISED_PORT_MOMENTS.contains(&n.as_str()) {optimizer.moments.remove(&n);changed.push(n);}
         }
         for name in DORMANT_PARAMETERS {let frozen=params[name].detach();params.insert(name.into(),frozen);}
-        optimizer.coordinate_system=NATIVE_COORDINATE_SYSTEM.into();optimizer.native_geometry_version=NATIVE_GEOMETRY_VERSION;
+        optimizer.coordinate_system=NATIVE_COORDINATE_SYSTEM.into();optimizer.native_geometry_version=7;
     }
     Ok(MigrationAudit{previous_geometry:previous,current_geometry:optimizer.native_geometry_version,steps:optimizer.steps,dormant_parameters:DORMANT_PARAMETERS.iter().map(|x|(*x).into()).collect(),archived_dormant_moments:dormant_moments,reset_changed_moments:changed,retained_moments:optimizer.moments.keys().cloned().collect()})
 }
 
+/// Only coordinates whose physical role or actual decision density changed
+/// from the v7 runtime. Keep identical native F and all remaining moments.
+pub const REVISED_V8_MOMENTS:[&str;10]=[
+    "eye_decay.weight","eye_decay.bias", // actual acquired sample mass, not virtual seconds
+    "observation_action.weight","observation_action.bias","gaze_center.weight","gaze_center.bias", // raw shared actual categorical distribution / context causal metadata
+    "brain_continue.weight","brain_continue.bias", // genuine learned terminal signal, independent of speaking
+    "brain_motor","brain_motor_bias", // separately supervised actual physical continuation boundary
+];
+/// One-time v7->8 role migration, also allows exact historical v6 import via
+/// the explicit v7 migration. Chart remains the same direct native coordinates;
+/// only revised event objectives reset their obsolete moment blocks. Parameter
+/// values, old checkpoint bytes, per-block times of retained moments and global
+/// steps are never changed. A later v8 reload must not reset newly learned rows.
+pub fn migrate_native_v8(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState)->R<MigrationAudit>{
+    let prior=optimizer.native_geometry_version;
+    let mut audit=if prior==6||prior==7 {migrate_native_v7(params,optimizer)?}else if prior==8 {
+        if optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM||!live_native(params)||DORMANT_PARAMETERS.iter().any(|n|params.get(*n).map(|t|t.requires_grad()).unwrap_or(true))||optimizer.moments.keys().any(|n|DORMANT_PARAMETERS.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str())) {return Err("invalid direct native geometry8 continuation".into());}
+        MigrationAudit{previous_geometry:8,current_geometry:8,steps:optimizer.steps,dormant_parameters:DORMANT_PARAMETERS.iter().map(|x|(*x).into()).collect(),archived_dormant_moments:vec![],reset_changed_moments:vec![],retained_moments:optimizer.moments.keys().cloned().collect()}
+    }else{return Err("unsupported native geometry version".into())};
+    if prior<8 {
+        for n in REVISED_V8_MOMENTS{if optimizer.moments.remove(n).is_some(){audit.reset_changed_moments.push(n.into());}}
+        audit.reset_changed_moments.sort();audit.reset_changed_moments.dedup();optimizer.native_geometry_version=8;audit.current_geometry=8;audit.retained_moments=optimizer.moments.keys().cloned().collect();
+    }Ok(audit)
+}
 /// Log-density of exactly the sampled full physical decision. A deterministic
 /// component contributes no policy gradient; no alternate-policy probability.
 pub struct DecisionCredit { pub decision_id:u64, pub event_seq:u64, pub log_prob:Tensor }
@@ -82,6 +106,78 @@ pub fn causal_score_loss(credit:&DecisionCredit, outcome:&OutcomeReceipt, baseli
     causal(credit.decision_id,credit.event_seq,outcome)?;
     if !baseline.is_finite() || credit.log_prob.numel()!=1 || !finite(&credit.log_prob) {return Err("invalid actual decision density or pre-decision baseline".into());}
     Ok(&credit.log_prob * (outcome.actual_loss-baseline))
+}
+/// A baseline already fixed before the first action sampling. It can be a
+/// prediction made from the actual past or a previously measured conditional
+/// estimate. `known_at_seq` must precede the action, not its feedback.
+#[derive(Clone,Copy,Debug)]
+pub struct PastBaseline { pub known_at_seq:u64,pub value:f64 }
+/// One whole independently executed trajectory, not one of its many sampled
+/// sub-decisions. `condition_id` is a matching *actual* initial condition and
+/// physical scene id; same topic, text length or arbitrary task class is NOT
+/// evidence of an independent matched comparison. It must be supplied by the
+/// actual environment/replay owner, never derived from hidden correct answers.
+#[derive(Clone,Copy,Debug)]
+pub struct PolicyTrial {pub trial_id:u64,pub condition_id:u64,pub first_decision_seq:u64,pub outcome_seq:u64,pub actual_loss:f64,pub past_baseline:Option<PastBaseline>}
+/// Fixed actual advantages, detached from the candidate parameter replay. If
+/// n>=2 independent trajectories share a genuinely matching condition, use
+/// leave-one-out b_i = sum_{j!=i} L_j/(n-1). Identical observed losses give
+/// exactly zero (including all failures) without claiming the whole policy
+/// support is known. A singleton may have informative credit against a real
+/// pre-action baseline. Otherwise its task-policy gradient is unidentified:
+/// None, not a false zero-loss label and not an assumed b=0. Actual risk and
+/// conditional physical losses remain legitimate even when this is None.
+pub fn policy_advantages(trials:&[PolicyTrial])->R<Vec<Option<f64>>>{
+    let mut ids=BTreeSet::new();let mut conditions:BTreeMap<u64,Vec<usize>>=BTreeMap::new();
+    for (i,t) in trials.iter().enumerate(){
+        if !ids.insert(t.trial_id)||!t.actual_loss.is_finite()||t.outcome_seq<=t.first_decision_seq{return Err("need distinct actual trial and causally later result".into());}
+        if let Some(b)=t.past_baseline {if !b.value.is_finite()||b.known_at_seq>=t.first_decision_seq{return Err("baseline must be fixed from the past before sampling".into());}}
+        conditions.entry(t.condition_id).or_default().push(i);
+    }
+    let mut result=vec![None;trials.len()];
+    for indices in conditions.values(){
+        if indices.len()>=2 {
+            // Avoid cancellation and preserve exact zero for equal result
+            // support. Each trial gets equal weight irrespective of how many
+            // physical controls the actual trajectory happened to contain.
+            let same=indices.iter().all(|&i|trials[i].actual_loss==trials[indices[0]].actual_loss);
+            for &i in indices{
+                result[i]=Some(if same{0.}else{let total=indices.iter().filter(|&&j|j!=i).map(|&j|trials[i].actual_loss-trials[j].actual_loss).sum::<f64>();total/((indices.len()-1) as f64)});
+            }
+        }else{let i=indices[0];result[i]=trials[i].past_baseline.map(|b|trials[i].actual_loss-b.value);}
+    }
+    if result.iter().flatten().any(|x|!x.is_finite()){return Err("invalid detached actual credit".into());}Ok(result)
+}
+/// The actual selected log-density on a candidate replay receives the fixed
+/// trajectory advantage. `weight` belongs to the external objective's actual
+/// independent sample weighting, not the number of physical control events.
+pub fn weighted_causal_score_loss(credit:&DecisionCredit,outcome:&OutcomeReceipt,advantage:f64,weight:f64)->R<Tensor>{
+    causal(credit.decision_id,credit.event_seq,outcome)?;
+    if !advantage.is_finite()||!weight.is_finite()||weight<0.||credit.log_prob.numel()!=1||!finite(&credit.log_prob){return Err("invalid actual trajectory advantage/density/weight".into());}
+    Ok(&credit.log_prob*(advantage*weight))
+}
+/// Sum the actual sampled control log densities for one trajectory, then
+/// average across independent trajectories using externally explicit weights.
+/// This avoids length-biased averaging over all controls. No receipt can be
+/// counted twice in one actual trajectory.
+pub struct WeightedPolicyTrajectory<'a>{pub trial:PolicyTrial,pub credits:&'a[DecisionCredit],pub receipts:&'a[OutcomeReceipt],pub weight:f64}
+pub fn shared_policy_loss(trajectories:&[WeightedPolicyTrajectory<'_>])->R<Option<Tensor>>{
+    let trials:Vec<_>=trajectories.iter().map(|x|x.trial).collect();let coeffs=policy_advantages(&trials)?;
+    let mut terms=vec![];let mut mass=0.;
+    for (t,adv) in trajectories.iter().zip(coeffs){
+        if !t.weight.is_finite()||t.weight<0.{return Err("invalid actual independent trajectory weight".into());}
+        let Some(adv)=adv else {continue};if t.receipts.is_empty()||t.weight==0.{continue}
+        let mut seen=BTreeSet::new();let mut row=vec![];
+        for receipt in t.receipts{
+            if receipt.event_seq!=t.trial.outcome_seq||receipt.actual_loss!=t.trial.actual_loss||!seen.insert(receipt.decision_id){return Err("inconsistent actual trajectory outcome/credit identity".into());}
+            let c=t.credits.iter().find(|x|x.decision_id==receipt.decision_id).ok_or("missing actual control density")?;
+            if c.event_seq<t.trial.first_decision_seq{return Err("control precedes actual trajectory origin".into());}
+            row.push(weighted_causal_score_loss(c,receipt,adv,t.weight)?);
+        }
+        let kind=row[0].kind();terms.push(Tensor::stack(&row,0).sum(kind));mass+=t.weight;
+    }
+    if terms.is_empty(){return Ok(None)}
+    let kind=terms[0].kind();Ok(Some(Tensor::stack(&terms,0).sum(kind)/mass))
 }
 pub fn prediction_loss(decision_id:u64, prediction_seq:u64, predicted:&Tensor, outcome:&OutcomeReceipt, observed:&Tensor)->R<Tensor> {
     causal(decision_id,prediction_seq,outcome)?;
@@ -112,9 +208,9 @@ pub struct LossGroup { pub name:String, pub loss:Tensor }
 #[derive(Clone,Debug)]
 pub struct VerifiedLoss { pub name:String,pub value:f64 }
 #[derive(Clone,Debug)]
-pub struct UpdateReport { pub accepted:bool,pub actual_scale:f64,pub reason:String,pub gradient_norms:Vec<f64>,pub slopes:Vec<f64>,pub verified_before:Vec<VerifiedLoss>,pub verified_after:Vec<VerifiedLoss>,pub codec_version:Option<i64> }
+pub struct UpdateReport { pub accepted:bool,pub actual_scale:f64,pub reason:String,pub gradient_norms:Vec<f64>,pub slopes:Vec<f64>,pub verified_before:Vec<VerifiedLoss>,pub verified_after:Vec<VerifiedLoss>,pub codec_version:Option<i64>,pub objective_names:Vec<String>,pub objective_values:Vec<f64>,pub accepted_update_norm:f64 }
 impl UpdateReport {
-    fn rejected(reason:&str)->Self {Self{accepted:false,actual_scale:0.,reason:reason.into(),gradient_norms:vec![],slopes:vec![],verified_before:vec![],verified_after:vec![],codec_version:None}}
+    fn rejected(reason:&str)->Self {Self{accepted:false,actual_scale:0.,reason:reason.into(),gradient_norms:vec![],slopes:vec![],verified_before:vec![],verified_after:vec![],codec_version:None,objective_names:vec![],objective_values:vec![],accepted_update_norm:0.}}
 }
 fn finite(t:&Tensor)->bool {t.defined() && t.isfinite().all().int64_value(&[])!=0}
 fn norm(t:&Tensor)->f64 {t.norm().double_value(&[])}
@@ -222,9 +318,27 @@ pub fn common_direction(rows:&Tensor)->R<(Tensor,Vec<f64>)>{
     let all_norms:Vec<f64>=(0..rows.size()[0]).map(|i|norm(&rows.get(i))).collect();
     let active:Vec<i64>=all_norms.iter().enumerate().filter(|(_,n)|**n>1e-12).map(|(i,_)|i as i64).collect();
     if active.is_empty(){return Ok((Tensor::zeros_like(&rows.get(0)),all_norms))}
-    if active.len()>8{return Err("group related actual feedback into <=8 independently verified objectives".into());}
+    if active.len()>64{return Err("too many independent objective groups for finite common-direction verification".into());}
     let u=Tensor::stack(&active.iter().map(|i|rows.get(*i)/all_norms[*i as usize]).collect::<Vec<_>>(),0);
-    let gram=u.matmul(&u.transpose(0,1)).to_kind(Kind::Double);let k=active.len();let mut best:Option<(f64,Tensor)>=None;
+    let gram=u.matmul(&u.transpose(0,1)).to_kind(Kind::Double);let k=active.len();
+    if k>8 {
+        // Same convex minimum as the small exact simplex, solved by pairwise
+        // mass exchanges for many real independent outcome groups. No need to
+        // delete an actually measured group merely because edge/world/physical
+        // supervision adds one more. Validate true final slopes separately.
+        let cpu=gram.to_device(tch::Device::Cpu);let mut g=vec![0f64;k*k];cpu.copy_data(&mut g,k*k);
+        let mut a=vec![1./k as f64;k];let mut grad=vec![0f64;k];
+        for i in 0..k{for j in 0..k{grad[i]+=g[i*k+j]*a[j];}}
+        for _ in 0..30000{
+            let i=(0..k).min_by(|&x,&y|grad[x].total_cmp(&grad[y])).unwrap();let j=(0..k).filter(|&x|a[x]>1e-14).max_by(|&x,&y|grad[x].total_cmp(&grad[y])).unwrap();
+            let gap=grad[j]-grad[i];if gap<=1e-10||i==j{break;}
+            let curvature=(g[i*k+i]+g[j*k+j]-2.*g[i*k+j]).max(0.);let delta=if curvature>1e-16{(gap/curvature).min(a[j])}else{a[j]};
+            if delta<=1e-15{break;}a[i]+=delta;a[j]-=delta;for r in 0..k{grad[r]+=delta*(g[r*k+i]-g[r*k+j]);}
+        }
+        let d=Tensor::from_slice(&a).to_kind(u.kind()).to_device(u.device()).unsqueeze(0).matmul(&u).squeeze_dim(0);
+        if !finite(&d)||u.matmul(&d).min().double_value(&[])< -1e-7{return Err("no numerically valid common descent across actual groups".into());}return Ok((-d,all_norms));
+    }
+    let mut best:Option<(f64,Tensor)>=None;
     for mask in 1..(1usize<<k){
         let ix:Vec<i64>=(0..k).filter(|i|mask&(1<<i)!=0).map(|i|i as i64).collect();
         let ti=Tensor::from_slice(&ix).to_device(gram.device());let m=ix.len() as i64;
@@ -258,10 +372,10 @@ fn set_candidate_version(chart:&EffectiveChart,params:&mut BTreeMap<String,Tenso
 /// the owning session commits its persistent state/event pointer only on accept.
 pub fn verified_step<F>(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState,groups:&[LossGroup],mut replay:F)->R<UpdateReport>
 where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>> {
-    if groups.is_empty(){return Err("no real outcome groups".into());} if optimizer.steps==u64::MAX || !optimizer.beta1.is_finite() || !optimizer.beta2.is_finite() || !(0.0..1.0).contains(&optimizer.beta1) || !(0.0..1.0).contains(&optimizer.beta2) {return Err("invalid optimizer state before transaction".into());}
+    if groups.is_empty() || groups.iter().any(|g|g.loss.numel()!=1||!finite(&g.loss)){return Err("no valid scalar real outcome groups".into());} if optimizer.steps==u64::MAX || !optimizer.beta1.is_finite() || !optimizer.beta2.is_finite() || !(0.0..1.0).contains(&optimizer.beta1) || !(0.0..1.0).contains(&optimizer.beta2) {return Err("invalid optimizer state before transaction".into());}
     let names:BTreeSet<_>=groups.iter().map(|g|g.name.clone()).collect();if names.len()!=groups.len(){return Err("duplicate actual objective names".into());}
-    if live_native(params) && (optimizer.native_geometry_version!=NATIVE_GEOMETRY_VERSION || optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM || DORMANT_PARAMETERS.iter().any(|k|params.get(*k).map(|t|t.requires_grad()).unwrap_or(true)) || optimizer.moments.keys().any(|n|DORMANT_PARAMETERS.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str()))) {return Err("live native optimization requires explicit one-time geometry v7 migration".into());} let chart=EffectiveChart::new(params)?;
-    let mut report=UpdateReport::rejected("no strict common improvement");
+    if live_native(params) && (optimizer.native_geometry_version!=NATIVE_GEOMETRY_VERSION || optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM || DORMANT_PARAMETERS.iter().any(|k|params.get(*k).map(|t|t.requires_grad()).unwrap_or(true)) || optimizer.moments.keys().any(|n|DORMANT_PARAMETERS.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str()))) {return Err("live native optimization requires explicit one-time geometry v8 migration".into());} let chart=EffectiveChart::new(params)?;
+    let mut report=UpdateReport::rejected("no strict common improvement");report.objective_names=groups.iter().map(|g|g.name.clone()).collect();report.objective_values=groups.iter().map(|g|g.loss.reshape([]).double_value(&[])).collect();
     let run=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->R<Option<BTreeMap<String,Moment>>>{
         let rows=Tensor::stack(&groups.iter().enumerate().map(|(i,g)|chart.row(params,&g.loss,i+1<groups.len())).collect::<R<Vec<_>>>()?,0);
         let (common,norms)=common_direction(&rows)?;report.gradient_norms=norms;
@@ -279,7 +393,7 @@ where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>> {
             chart.write(params,&change,scale)?;set_candidate_version(&chart,params)?;
             let current=match evaluate(&mut replay,params,&names){Ok(v)=>v,Err(e)=>{report.reason=e;chart.restore(params)?;continue;}};
             let good=current.iter().zip(&report.verified_before).all(|(a,b)|a.value<=b.value+1e-8) && current.iter().zip(&report.verified_before).any(|(a,b)|a.value<b.value-1e-8);
-            if good {report.accepted=true;report.actual_scale=scale;report.verified_after=current;report.reason="same named real replay objectively improved".into();let slopes=rows.matmul(&(&change*scale));report.slopes=(0..groups.len()).map(|i|slopes.double_value(&[i as i64])).collect();report.codec_version=codec_version(params);return Ok(Some(moments));}
+            if good {report.accepted=true;report.actual_scale=scale;report.verified_after=current;report.reason="finite same-event objective replay passed; real capability improvement requires new actual tasks".into();report.accepted_update_norm=norm(&(&change*scale));let slopes=rows.matmul(&(&change*scale));report.slopes=(0..groups.len()).map(|i|slopes.double_value(&[i as i64])).collect();report.codec_version=codec_version(params);return Ok(Some(moments));}
         }Ok(None)
     }));
     match run {Ok(Ok(Some(moments)))=>{optimizer.steps=optimizer.steps.checked_add(1).ok_or("optimizer step overflow")?;optimizer.moments=moments;Ok(report)},Ok(Ok(None))=>{chart.restore(params)?;Ok(report)},Ok(Err(e))=>{chart.restore(params)?;Err(e)},Err(_)=>{chart.restore(params)?;Err("tensor backend panic; complete parameter/codec rollback".into())}}
@@ -387,7 +501,7 @@ pub fn actual_information_loss(credit:&DecisionCredit,before:&Tensor,after:&Tens
 /// prevents crediting unexecuted/replaced plans or decisions after feedback.
 pub fn joint_causal_credit(credits:&[DecisionCredit],receipts:&[OutcomeReceipt],baselines:&BTreeMap<u64,f64>)->R<Tensor>{
     if receipts.is_empty(){return Err("no actual outcome credit receipts".into());}
-    let mut terms=vec![];let mut seen=BTreeSet::new();for r in receipts{if !seen.insert(r.decision_id){return Err("duplicate actual decision credit".into());}let c=credits.iter().find(|c|c.decision_id==r.decision_id).ok_or("missing original selected action log-density")?;terms.push(causal_score_loss(c,r,*baselines.get(&r.decision_id).unwrap_or(&0.))?);}
+    let mut terms=vec![];let mut seen=BTreeSet::new();for r in receipts{if !seen.insert(r.decision_id){return Err("duplicate actual decision credit".into());}let c=credits.iter().find(|c|c.decision_id==r.decision_id).ok_or("missing original selected action log-density")?;terms.push(causal_score_loss(c,r,*baselines.get(&r.decision_id).ok_or("missing causal baseline; use actual matched contrast or omit unidentified credit")?)?);}
     let k=terms[0].kind();Ok(Tensor::stack(&terms,0).sum(k))
 }
 #[cfg(test)]mod measurement_tests{
@@ -419,7 +533,7 @@ pub fn joint_causal_credit(credits:&[DecisionCredit],receipts:&[OutcomeReceipt],
     // Re-established active moments on later loads must never be reset again.
     opt.moments.insert("brain_write.weight".into(),Moment{m:Tensor::from(0.4_f64),v:Tensor::from(0.2_f64),covariance:vec![],t:1});
     let again=migrate_native_v7(&mut p,&mut opt).unwrap();assert!(again.archived_dormant_moments.is_empty()&&again.reset_changed_moments.is_empty());assert_eq!(opt.moments["brain_write.weight"].m.double_value(&[]),0.4);
-    let g=LossGroup{name:"real".into(),loss:p["rec.weight"].square()};let report=verified_step(&mut p,&mut opt,&[g],|m|Ok(vec![VerifiedLoss{name:"real".into(),value:m["rec.weight"].square().double_value(&[])}])).unwrap();
+    migrate_native_v8(&mut p,&mut opt).unwrap();let g=LossGroup{name:"real".into(),loss:p["rec.weight"].square()};let report=verified_step(&mut p,&mut opt,&[g],|m|Ok(vec![VerifiedLoss{name:"real".into(),value:m["rec.weight"].square().double_value(&[])}])).unwrap();
     assert!(report.accepted);assert_eq!(opt.steps,190);assert!(p["rec.weight"].double_value(&[])<1.);for n in DORMANT_PARAMETERS{assert!(p[n].equal(&original[n]));}assert!(!opt.moments.contains_key("readout_W")&&!opt.moments.contains_key("input_O"));
  }
  #[test]fn direct_optimizer_rejects_unmigrated_native_field(){let(mut p,mut opt)=native_fixture();let g=LossGroup{name:"real".into(),loss:p["rec.weight"].square()};assert!(verified_step(&mut p,&mut opt,&[g],|_|Ok(vec![VerifiedLoss{name:"real".into(),value:1.}])).is_err());assert_eq!(opt.steps,189);}
@@ -441,5 +555,47 @@ pub fn joint_causal_credit(credits:&[DecisionCredit],receipts:&[OutcomeReceipt],
     for (n,m) in &ck.optimizer.moments{let o=&old[n];assert_eq!(m.t,o.t);assert_eq!(bytes(&m.m),bytes(&o.m));assert_eq!(bytes(&m.v),bytes(&o.v));for (a,b) in m.covariance.iter().zip(&o.covariance){assert_eq!(bytes(a),bytes(b));}}
     assert_eq!(std::fs::read(path.join("manifest.json")).unwrap(),manifest0);assert_eq!(std::fs::read(path.join("tensors.bin")).unwrap(),payload0);
     println!("actual 09g v7 migration: parameters unchanged 68/68; live 23 retained, 23 reset, 6 archived; optimizer step {}",audit.steps);
+ }
+}
+
+
+
+
+#[cfg(test)]mod causal30_tests{
+ use super::*;
+ fn trial(id:u64,condition:u64,loss:f64,past:Option<PastBaseline>)->PolicyTrial {PolicyTrial{trial_id:id,condition_id:condition,first_decision_seq:id*10+3,outcome_seq:id*10+9,actual_loss:loss,past_baseline:past}}
+ #[test]fn equal_actual_failures_have_exact_zero_task_credit(){
+    let theta=Tensor::from(0.31_f64).set_requires_grad(true);let trials=[trial(1,4,1.,None),trial(2,4,1.,None),trial(3,4,1.,None)];
+    let credits:Vec<_>=trials.iter().enumerate().map(|(i,t)|vec![DecisionCredit{decision_id:t.trial_id,event_seq:t.first_decision_seq,log_prob:bernoulli_log_prob(&theta,i!=1).unwrap()}]).collect();
+    let receipts:Vec<_>=trials.iter().map(|t|vec![OutcomeReceipt{decision_id:t.trial_id,event_seq:t.outcome_seq,actual_loss:t.actual_loss}]).collect();
+    let rows:Vec<_>=trials.iter().enumerate().map(|(i,t)|WeightedPolicyTrajectory{trial:*t,credits:&credits[i],receipts:&receipts[i],weight:1.}).collect();
+    assert_eq!(policy_advantages(&trials).unwrap(),vec![Some(0.),Some(0.),Some(0.)]);let loss=shared_policy_loss(&rows).unwrap().unwrap();let d=Tensor::run_backward(&[loss],&[theta],false,false).remove(0);assert_eq!(d.double_value(&[]),0.);
+ }
+ #[test]fn actual_matched_success_failure_changes_probability_in_correct_direction(){
+    let theta=Tensor::from(0.2_f64).set_requires_grad(true);let trials=[trial(1,8,0.,None),trial(2,8,1.,None)];
+    let credits=vec![vec![DecisionCredit{decision_id:1,event_seq:13,log_prob:bernoulli_log_prob(&theta,true).unwrap()}],vec![DecisionCredit{decision_id:2,event_seq:23,log_prob:bernoulli_log_prob(&theta,false).unwrap()}]];
+    let receipts=vec![vec![OutcomeReceipt{decision_id:1,event_seq:19,actual_loss:0.}],vec![OutcomeReceipt{decision_id:2,event_seq:29,actual_loss:1.}]];
+    let rows:Vec<_>=trials.iter().enumerate().map(|(i,t)|WeightedPolicyTrajectory{trial:*t,credits:&credits[i],receipts:&receipts[i],weight:1.}).collect();
+    assert_eq!(policy_advantages(&trials).unwrap(),vec![Some(-1.),Some(1.)]);let loss=shared_policy_loss(&rows).unwrap().unwrap();let d=Tensor::run_backward(&[loss],&[theta],false,false).remove(0).double_value(&[]);assert!((d+0.5).abs()<1e-12,"successful actual choice must gain probability under descent: {d}");
+ }
+ #[test]fn unrelated_or_singleton_trials_require_actual_past_baseline(){
+    assert_eq!(policy_advantages(&[trial(1,1,1.,None),trial(2,2,0.,None)]).unwrap(),vec![None,None]);
+    let t=trial(1,1,1.,Some(PastBaseline{known_at_seq:8,value:0.2}));assert_eq!(policy_advantages(&[t]).unwrap(),vec![Some(0.8)]); // real nonzero contrast not suppressed just because this attempt failed
+    assert!(policy_advantages(&[trial(1,1,1.,Some(PastBaseline{known_at_seq:13,value:1.}))]).is_err());
+    assert!(policy_advantages(&[trial(1,1,1.,None),trial(1,1,1.,None)]).is_err());
+ }
+ #[test]fn many_actual_groups_common_descent(){let rows=Tensor::ones([11,3],(Kind::Double,tch::Device::Cpu));let(d,_)=common_direction(&rows).unwrap();assert!(rows.matmul(&d).max().double_value(&[])<0.);let bad=Tensor::cat(&[rows,-Tensor::ones([1,3],(Kind::Double,tch::Device::Cpu))],0);let(d,_)=common_direction(&bad).unwrap();assert!(norm(&d)<1e-7);}
+}
+#[cfg(test)]mod actual_geometry8_migration{
+ use super::*;
+ fn bytes(t:&Tensor)->Vec<u8>{let v=t.to_device(tch::Device::Cpu).contiguous();let mut b=vec![0_u8;v.numel()*v.kind().elt_size_in_bytes()];v.f_copy_data_u8(&mut b,v.numel()).unwrap();b}
+ #[test]#[ignore="actual frozen 09h checkpoint required; never writes or trains it"]fn exact_09h_geometry8_moments(){
+    let path=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("private/native29_course_09h");
+    let manifest=std::fs::read(path.join("manifest.json")).unwrap();let payload=std::fs::read(path.join("tensors.bin")).unwrap();let mut ck=crate::checkpoint::load_checkpoint(&path,tch::Device::Cpu).unwrap();
+    assert_eq!(ck.optimizer.native_geometry_version,7);assert_eq!(ck.optimizer.steps,209);let params=clone_map(&ck.parameters);let old=clone_moments(&ck.optimizer.moments);let initial=bytes(&ck.initial);
+    let audit=migrate_native_v8(&mut ck.parameters,&mut ck.optimizer).unwrap();assert_eq!(audit.previous_geometry,7);assert_eq!(audit.current_geometry,8);assert_eq!(audit.reset_changed_moments.len(),10);assert!(audit.archived_dormant_moments.is_empty());assert_eq!(ck.optimizer.moments.len()+10,old.len());assert_eq!(ck.optimizer.steps,209);assert_eq!(bytes(&ck.initial),initial);
+    for (n,t) in &ck.parameters{assert_eq!(bytes(t),bytes(&params[n]));}for(n,m)in &ck.optimizer.moments{let o=&old[n];assert_eq!(m.t,o.t);assert_eq!(bytes(&m.m),bytes(&o.m));assert_eq!(bytes(&m.v),bytes(&o.v));for(a,b)in m.covariance.iter().zip(&o.covariance){assert_eq!(bytes(a),bytes(b));}}
+    let again=migrate_native_v8(&mut ck.parameters,&mut ck.optimizer).unwrap();assert!(again.reset_changed_moments.is_empty());assert_eq!(std::fs::read(path.join("manifest.json")).unwrap(),manifest);assert_eq!(std::fs::read(path.join("tensors.bin")).unwrap(),payload);
+    println!("actual 09h geometry8: {} untouched tensors, {} retained moments, {} reset changed roles, step {}",ck.parameters.len(),ck.optimizer.moments.len(),audit.reset_changed_moments.len(),audit.steps);
  }
 }
