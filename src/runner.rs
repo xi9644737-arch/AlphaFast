@@ -331,6 +331,7 @@ pub fn receive_task_result(session:&mut Session,task:&RealTask,workspace:&Path,r
         let index=if let Some((g,_))=policy{session.record_task_outcome_graded(action,l,*g,time)?}else{session.record_task_outcome(action,l,time)?};
         if session.wire_open()||session.pending_action().is_some(){session.interrupt_stream(time,"actual external task ended; unsent proposal withdrawn")?;}
         let ids=session.actual_action_ids().into_iter().filter(|i|!previous.contains(i)).collect::<Vec<_>>();
+        if let Some(e)=actual_receipt.as_ref().and_then(|r|r.extent.as_ref()){e.bind(session,index,time)?;}
         session.finish_task(index,&ids,time)?;
         if let Some(w)=actual_receipt.as_ref().and_then(|r|r.wire_feedback.as_ref()){w.bind(session,time)?;}
         Some(index)
@@ -372,7 +373,7 @@ pub fn receive_task_result(session:&mut Session,task:&RealTask,workspace:&Path,r
         writeln!(record,"{}",json!({"event":"actual_correction_attempt","source":a.task_source,"prior_exact":prior_exact,"prior_G":prior_g,"first_event":a.first_event,"action":a.action,"text":a.text,"transport_valid":a.valid,"interrupted":a.interrupted,"output_pairs":a.output_pairs,"output_start":offset,"dispatch":used,"elapsed":session.clocks.external-start})).map_err(|e|e.to_string())?;
         for event in &session.events()[written..]{writeln!(record,"{}",json!({"event":"actual_runtime_event","record":event})).map_err(|e|e.to_string())?;}written=session.events().len();
         record.flush().map_err(|e|e.to_string())?;record.sync_data().map_err(|e|e.to_string())?;
-        let retained=a.output_pairs==0;let mut geometry=None;let mut result=None;let mut correction_wire_feedback=None;
+        let retained=a.output_pairs==0;let mut geometry=None;let mut result=None;let mut correction_wire_feedback=None;let mut correction_extent_feedback=None;
         if a.action.is_some(){
             if retained&&terminal{result=Some((prior_exact,prior_g,true));}
             else if !retained{
@@ -380,7 +381,7 @@ pub fn receive_task_result(session:&mut Session,task:&RealTask,workspace:&Path,r
                 let mut received=tch::no_grad(||actual_echo_receipts(&[Some((&*session,task,&a,Some(l),offset))],&mut encoder))?;
                 let r=received.pop().flatten().ok_or("actual correction physical comparator missing")?;
                 let (g,audit)=r.policy.as_ref().ok_or("actual correction physical score missing")?;
-                result=Some((l,*g,false));geometry=Some(audit.clone());correction_wire_feedback=r.wire_feedback;
+                result=Some((l,*g,false));geometry=Some(audit.clone());correction_wire_feedback=r.wire_feedback;correction_extent_feedback=r.extent;
             }
         }
         writeln!(record,"{}",json!({"event":"actual_correction_feedback","source":a.task_source,"action":a.action,"prior_exact":prior_exact,"prior_G":prior_g,"new_exact":result.map(|r|r.0),"new_G":result.map(|r|r.1),"delta_G":result.map(|r|r.1-prior_g),"delta_exact":result.map(|r|r.0-prior_exact),"final_exact":result.map(|r|r.0).unwrap_or(prior_exact),"final_G":result.map(|r|r.1).unwrap_or(prior_g),"retained_prior":retained,"scored_actual_action":result.is_some(),"actual_autonomous_terminal":terminal,"output_pairs":a.output_pairs,"output_start":offset,"dispatch":used,"elapsed":session.clocks.external-start,"actual_geometry":geometry,"feedback_acquisition":correction_receipt_audit(session,&a,feedback_id)})).map_err(|e|e.to_string())?;
@@ -388,7 +389,7 @@ pub fn receive_task_result(session:&mut Session,task:&RealTask,workspace:&Path,r
         let now=session.clocks.external;if session.wire_open()||session.pending_action().is_some(){session.interrupt_stream(now,"actual correction response ended")?;}
         let ids=session.open_actual_action_ids();
         if let (Some(action),Some((l,g,keep)))=(a.action,result){
-            let index=session.record_task_outcome_graded(action,l,g,now)?;session.finish_task(index,&ids,now)?;
+            let index=session.record_task_outcome_graded(action,l,g,now)?;if !keep{if let Some(e)=correction_extent_feedback.as_ref(){e.bind(session,index,now)?;}}session.finish_task(index,&ids,now)?;
             if !keep{
                 if let Some(w)=correction_wire_feedback.as_ref(){w.bind(session,now)?;}
                 let bound=session.bind_acquired_echo_correction_teacher(a.task_source,action,offset,now)?;
@@ -433,7 +434,12 @@ impl ActualListenerWireFeedback{
         Ok(())
     }
 }
-struct EchoReceipt{raw:RawSource,audit:serde_json::Value,policy:Option<(f64,serde_json::Value)>,wire_feedback:Option<ActualListenerWireFeedback>}
+#[derive(Clone,Copy)]
+struct ActualListenerExtentFeedback{output_start:u64,actual:u64,target:u64,target_nbits:usize,grouping:usize,version:u64}
+impl ActualListenerExtentFeedback{
+ fn bind(&self,session:&mut Session,index:usize,time:f64)->Result<(),String>{session.bind_actual_echo_extent(index,self.output_start,self.actual,self.target,self.target_nbits,self.grouping,self.version,time)}
+}
+struct EchoReceipt{raw:RawSource,audit:serde_json::Value,policy:Option<(f64,serde_json::Value)>,wire_feedback:Option<ActualListenerWireFeedback>,extent:Option<ActualListenerExtentFeedback>}
 const OPTIONAL_CORRECTION_TEXT:&str="；听者可保留原答，或者在这次开放回应机会中更正；无新表达则保留原答。";
 fn mark_optional_echo_correction(receipt:&mut EchoReceipt){
     // Same compact transport size; one actual listener-status bit, not a
@@ -455,14 +461,14 @@ fn actual_compact_echo_receipts(rows:&[Session],tasks:&[RealTask],assigned:&[Opt
 /// fragments, and the external receiver's correct same-phase waveform.
 fn actual_echo_receipts(inputs:&[Option<(&Session,&RealTask,&ActualAttempt,Option<f64>,u64)>],encoder:&mut crate::physical_cache::CachedEncoder)->Result<Vec<Option<EchoReceipt>>,String>{
     let mut output:Vec<Option<EchoReceipt>>=(0..inputs.len()).map(|_|None).collect();
-    struct Pending{context:usize,header:Vec<u8>,actual:usize,target:usize,matched:usize,start:usize,extent:usize,output_start:u64,version:u64,edit:usize,action:Option<u64>,loss:Option<f64>,interrupted:bool,stream_end:Option<bool>}
+    struct Pending{context:usize,header:Vec<u8>,actual:usize,target:usize,target_nbits:usize,matched:usize,start:usize,extent:usize,output_start:u64,version:u64,edit:usize,action:Option<u64>,loss:Option<f64>,interrupted:bool,stream_end:Option<bool>}
     let mut pending=Vec::new();let mut tensors=Vec::new();let mut at=0usize;
     let grouping=encoder.codec.m;let version=encoder.codec.version;
     let radius=encoder.codec.amplitude().double_value(&[])/((1usize<<grouping)-1) as f64;
     if !radius.is_finite()||radius<=0.{return Err("invalid actual port decoding radius".into())}
     for (i,input) in inputs.iter().enumerate(){let Some((session,task,a,loss,offset))=*input else{continue};let Environment::Imitation{expected}=&task.environment else{continue};
         if expected!=&task.presentation||task.demonstrated_expression.as_deref()!=Some(expected.as_str())||expected.is_empty(){continue}
-        let target=crate::physical::physical_bit_length(expected.len().checked_mul(8).ok_or("echo target length overflow")?,grouping)?/2;
+        let target_nbits=expected.len().checked_mul(8).ok_or("echo target length overflow")?;let target=crate::physical::physical_bit_length(target_nbits,grouping)?/2;
         let actual=usize::try_from(a.output_pairs).map_err(|_|"actual echo extent overflow")?;let matched=actual.min(target);let edit=imitation_edit_distance(&a.text,expected);
         let flags=(a.valid as u8)|((loss.is_some() as u8)<<1)|(((loss==Some(0.)) as u8)<<2)|((a.interrupted as u8)<<3)|((a.action.is_some() as u8)<<4);
         let mut header=vec![0xe1,flags];for x in [actual,target,matched,edit,a.text.len()]{push_varint(&mut header,x);}header.extend_from_slice(a.text.as_bytes());
@@ -480,7 +486,7 @@ fn actual_echo_receipts(inputs:&[Option<(&Session,&RealTask,&ActualAttempt,Optio
             if target_wave.pair_count()!=target{return Err("actual external comparator target extent mismatch".into())}
             tensors.push((target_wave.carrier.narrow(0,0,matched as i64)-actual_wave.narrow(0,0,matched as i64)).detach().flatten(0,-1));
         }
-        pending.push(Pending{context:i,header,actual,target,matched,start:at,extent,output_start:offset,version,edit,action:a.action,loss,interrupted:a.interrupted,stream_end});at+=extent;
+        pending.push(Pending{context:i,header,actual,target,target_nbits,matched,start:at,extent,output_start:offset,version,edit,action:a.action,loss,interrupted:a.interrupted,stream_end});at+=extent;
     }
     // One actual GPU→host comparator result transfer for the whole frozen
     // listener batch, not a serial copy for each physical pair.
@@ -506,8 +512,8 @@ fn actual_echo_receipts(inputs:&[Option<(&Session,&RealTask,&ActualAttempt,Optio
         // Optional finite actual consequence (legacy unscored MSE) uses its declared
         // f32 bytes. No repeated full signed vector on the external wire.
         let grade=policy.as_ref().map(|(g,_)|*g as f32);if grade.is_some(){p.header[0]=0xe2;}if p.matched>0{if let Some(v)=grade.or(ms){p.header.extend_from_slice(&v.to_le_bytes());}}
-        let raw=RawSource::bytes(p.header);let published_pairs=crate::physical::physical_bit_length(raw.nbits,grouping)?/2;
-        output[p.context]=Some(EchoReceipt{audit:json!({"format":if grade.is_some(){"actual_echo_listener_compact_v2"}else{"actual_echo_listener_compact_v1"},"bytes":raw.data,"payload_nbits":raw.nbits,"published_pairs":published_pairs,"actual_output_start":p.output_start,"codec_version":p.version,"actual_sent_pairs":p.actual,"target_pairs":p.target,"matched_pairs":p.matched,"actual_edit_distance":p.edit,"signed_target_minus_actual":signed,"physical_mean_square_f32":ms,"physical_policy_loss_f32":grade,"score_tail_implicit_silence":grade.is_some()&&p.matched==0,"original_teacher_published_once":true,"signed_vector_not_reencoded":true}),raw,policy,wire_feedback});
+        let extent=policy.as_ref().map(|_|ActualListenerExtentFeedback{output_start:p.output_start,actual:p.actual as u64,target:p.target as u64,target_nbits:p.target_nbits,grouping,version:p.version});let raw=RawSource::bytes(p.header);let published_pairs=crate::physical::physical_bit_length(raw.nbits,grouping)?/2;
+        output[p.context]=Some(EchoReceipt{audit:json!({"format":if grade.is_some(){"actual_echo_listener_compact_v2"}else{"actual_echo_listener_compact_v1"},"bytes":raw.data,"payload_nbits":raw.nbits,"published_pairs":published_pairs,"actual_output_start":p.output_start,"codec_version":p.version,"actual_sent_pairs":p.actual,"target_pairs":p.target,"matched_pairs":p.matched,"actual_edit_distance":p.edit,"signed_target_minus_actual":signed,"physical_mean_square_f32":ms,"physical_policy_loss_f32":grade,"score_tail_implicit_silence":grade.is_some()&&p.matched==0,"original_teacher_published_once":true,"signed_vector_not_reencoded":true}),raw,policy,wire_feedback,extent});
     }
     Ok(output)
 }
@@ -694,7 +700,7 @@ fn execute_factual_tile(mut rows:&mut [Session],names:&[String],assigned:&[Optio
             let (loss,feedback)=scores[i].take().ok_or("actual external result must exist before feedback publication")?;let time=s.clocks.external;
             if s.wire_open()||s.pending_action().is_some(){s.interrupt_stream(time,"actual external task ended")?;}
             let ids=s.actual_action_ids().into_iter().filter(|id|!previous[i].contains(id)).collect::<Vec<_>>();
-            if let (Some(action),Some(l))=(a.action,loss){let index=if let Some((g,_))=compact[i].as_ref().and_then(|r|r.policy.as_ref()){s.record_task_outcome_graded(action,l,*g,time)?}else{s.record_task_outcome(action,l,time)?};s.finish_task(index,&ids,time)?;if let Some(w)=compact[i].as_ref().and_then(|r|r.wire_feedback.as_ref()){w.bind(s,time)?;}receipts[i].push(index);}
+            if let (Some(action),Some(l))=(a.action,loss){let index=if let Some((g,_))=compact[i].as_ref().and_then(|r|r.policy.as_ref()){s.record_task_outcome_graded(action,l,*g,time)?}else{s.record_task_outcome(action,l,time)?};if let Some(e)=compact[i].as_ref().and_then(|r|r.extent.as_ref()){e.bind(s,index,time)?;}s.finish_task(index,&ids,time)?;if let Some(w)=compact[i].as_ref().and_then(|r|r.wire_feedback.as_ref()){w.bind(s,time)?;}receipts[i].push(index);}
             else{s.finish_unscored_task(&ids,time)?;}
             let mut actual_receipt=compact[i].take();
             let mut demo_id=None;let verified_example=task.verified_demonstration(workspace);
@@ -790,7 +796,7 @@ fn execute_factual_tile(mut rows:&mut [Session],names:&[String],assigned:&[Optio
             if s.wire_open()||s.pending_action().is_some(){s.interrupt_stream(time,"actual external correction response ended")?;}
             let ids=s.open_actual_action_ids();
             if let (Some(action),Some((l,g,retained)))=(a.action,correction_results[i]){
-                let index=s.record_task_outcome_graded(action,l,g,time)?;s.finish_task(index,&ids,time)?;receipts[i].push(index);correction_count[i]=1;
+                let index=s.record_task_outcome_graded(action,l,g,time)?;if !retained{if let Some(e)=assessed[i].as_ref().and_then(|r|r.extent.as_ref()){e.bind(s,index,time)?;}}s.finish_task(index,&ids,time)?;receipts[i].push(index);correction_count[i]=1;
                 if !retained{
                     if let Some(w)=assessed[i].as_ref().and_then(|r|r.wire_feedback.as_ref()){w.bind(s,time)?;}
                     let bound=tch::no_grad(||s.bind_acquired_echo_correction_teacher(a.task_source,action,correction_offsets[i],time))?;
@@ -876,10 +882,10 @@ fn runtime_state_storage(mut state:crate::checkpoint::RuntimeState,device:tch::D
     state
 }
 fn learning_geometry(parent:u64)->Result<u64,String>{
-    if matches!(parent,19|20){Ok(20)}else{Err("live V20 weak-message receipt learning requires actual closed V19/V20 generation".into())}
+    if matches!(parent,20|21){Ok(21)}else if parent==19{Ok(20)}else{Err("live V21 injective eye receipt learning requires actual closed V20/V21 generation".into())}
 }
 fn operator_semantics(geometry:u64)->&'static str{
-    match geometry{20=>"free_relation_full_native_weak_message_receipt_v20",19=>"free_relation_full_native_self_eye_command_v19",18=>"free_relation_full_native_physical_receipt_logscale_v18",17=>"free_relation_full_native_physical_receipt_v17",16=>"free_relation_full_native_state_read_receipt_v16",_=>"free_relation_local_transport_continuous_v14"}
+    match geometry{21=>"free_relation_full_native_injective_eye_receipt_v21",20=>"free_relation_full_native_weak_message_receipt_v20",19=>"free_relation_full_native_self_eye_command_v19",18=>"free_relation_full_native_physical_receipt_logscale_v18",17=>"free_relation_full_native_physical_receipt_v17",16=>"free_relation_full_native_state_read_receipt_v16",_=>"free_relation_local_transport_continuous_v14"}
 }
 pub fn execute_continuous_tasks(cp:Checkpoint,tasks:Vec<RealTask>,workspace:&Path,record_path:&Path,dispatch:usize)->Result<Checkpoint,String>{
     let target=learning_geometry(cp.optimizer.native_geometry_version)?;
@@ -894,7 +900,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
     let transition=from_geometry!=target;
     let audit=match target{
         14=>crate::learn::migrate_native_v14(&mut cp.parameters,&mut cp.optimizer)?,
-        16=>crate::learn::migrate_native_v16(&mut cp.parameters,&mut cp.optimizer)?,17=>crate::learn::migrate_native_v17(&mut cp.parameters,&mut cp.optimizer)?,18=>crate::learn::migrate_native_v18(&mut cp.parameters,&mut cp.optimizer)?,19=>crate::learn::migrate_native_v19(&mut cp.parameters,&mut cp.optimizer)?,20=>crate::learn::migrate_native_v20(&mut cp.parameters,&mut cp.optimizer)?,
+        16=>crate::learn::migrate_native_v16(&mut cp.parameters,&mut cp.optimizer)?,17=>crate::learn::migrate_native_v17(&mut cp.parameters,&mut cp.optimizer)?,18=>crate::learn::migrate_native_v18(&mut cp.parameters,&mut cp.optimizer)?,19=>crate::learn::migrate_native_v19(&mut cp.parameters,&mut cp.optimizer)?,20=>crate::learn::migrate_native_v20(&mut cp.parameters,&mut cp.optimizer)?,21=>crate::learn::migrate_native_v21(&mut cp.parameters,&mut cp.optimizer)?,
         _=>return Err("unsupported requested geometry".into()),
     };
     if transition{println!("native operator transition v{from_geometry} -> v{target}: preserved inherited coordinates/state/moments and actual history; expanded read chart and new receipt dynamics; {audit:?}");}
@@ -985,7 +991,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
                 Ok(r)=>{
                     let before=r.verified_before.iter().map(|v|json!({"name":v.name,"value":v.value})).collect::<Vec<_>>();
                     let after=r.verified_after.iter().map(|v|json!({"name":v.name,"value":v.value})).collect::<Vec<_>>();
-                    writeln!(file,"{}",json!({"event":"actual_learning_transaction","cv_fixed_opportunities":cv_fixed_opportunities,"cv_declared_echo_tasks":cv_declared_echo.iter().filter(|&&v|v).count(),"bounded_score_reference":r.bounded_score_reference,"learning_mode":r.learning_mode,"covector_domains":r.covector_domains,"candidate_trials":r.candidate_trials,"finite_direction_proposals":r.finite_direction_proposals,"finite_direction_hints":r.finite_direction_hints,"covector_trust_start":r.covector_trust_start,"motor_curvature":r.motor_curvature,"risk_conditional":r.risk_conditional,"risk_holdout":r.risk_holdout,"signed_curvature":r.signed_curvature,"physical_natural":r.physical_natural,"physical_two_plane":r.physical_two_plane,"physical_natural_fallback":r.physical_natural_fallback,"optimizer_coordinate_system":cp.optimizer.coordinate_system,"moment_risk_revision":cp.optimizer.moment_risk_revision,"effective_rank_trust":cp.optimizer.effective_rank_trust,"objective_risk_revision":if cp.optimizer.native_geometry_version>=18{crate::learn::CURRENT_V18_RISK_REVISION}else{1},"gradient_names":r.gradient_names,"joint_weights":r.joint_weights,"joint_score_before":r.joint_score_before,"joint_score_after":r.joint_score_after,"relative_before":r.relative_before,"relative_after":r.relative_after,"context_ids":names,"actual_outcomes":receipts,"accepted":r.accepted,"reason":r.reason,"optimizer_steps":cp.optimizer.steps,"slopes":r.slopes,"gradient_norms":r.gradient_norms,"scale":r.actual_scale,"accepted_update_norm":r.accepted_update_norm,"objective_names":r.objective_names,"objective_values":r.objective_values,"objectives_before":before,"objectives_after":after,"transaction_wall_seconds":transaction_start.elapsed().as_secs_f64(),"initial_replay_seconds":r.initial_replay_seconds,"backward_seconds":r.backward_seconds,"replay_graph_mode":r.replay_graph_mode,"replay_graph_fallback":r.replay_graph_fallback,"replay_graph_attempt_seconds":r.replay_graph_attempt_seconds,"replay_graph_peak_allocated_bytes":r.replay_graph_peak_allocated_bytes,"replay_graph_peak_reserved_bytes":r.replay_graph_peak_reserved_bytes,"replay_graph_budget_bytes":r.replay_graph_budget_bytes,"metric_seconds":r.metric_seconds,"baseline_seconds":r.baseline_seconds,"candidate_seconds":r.candidate_seconds,"candidate_replays":r.candidate_replays,"pruned_proposals":r.pruned_proposals,"pruned_origin_seeds":r.pruned_origin_seeds,"vjp_requested_width":r.vjp.requested_width,"vjp_batched_calls":r.vjp.batched_calls,"vjp_serial_calls":r.vjp.serial_calls,"vjp_fallback":r.vjp.fallback,"candidate_full_replays":r.candidate_full_replays,"candidate_screen_calls":r.candidate_screen_calls,"candidate_screen_rejects":r.candidate_screen_rejects,"candidate_screen_errors":r.candidate_screen_errors,"candidate_screen_seconds":r.candidate_screen_seconds})).map_err(|e|e.to_string())?;
+                    writeln!(file,"{}",json!({"event":"actual_learning_transaction","cv_fixed_opportunities":cv_fixed_opportunities,"cv_declared_echo_tasks":cv_declared_echo.iter().filter(|&&v|v).count(),"bounded_score_reference":r.bounded_score_reference,"learning_mode":r.learning_mode,"covector_domains":r.covector_domains,"candidate_trials":r.candidate_trials,"candidate_early_rejections":r.candidate_early_rejections,"finite_direction_proposals":r.finite_direction_proposals,"finite_direction_hints":r.finite_direction_hints,"covector_trust_start":r.covector_trust_start,"motor_curvature":r.motor_curvature,"risk_conditional":r.risk_conditional,"risk_holdout":r.risk_holdout,"signed_curvature":r.signed_curvature,"physical_natural":r.physical_natural,"physical_two_plane":r.physical_two_plane,"physical_natural_fallback":r.physical_natural_fallback,"optimizer_coordinate_system":cp.optimizer.coordinate_system,"moment_risk_revision":cp.optimizer.moment_risk_revision,"effective_rank_trust":cp.optimizer.effective_rank_trust,"objective_risk_revision":if cp.optimizer.native_geometry_version>=18{crate::learn::CURRENT_V18_RISK_REVISION}else{1},"gradient_names":r.gradient_names,"joint_weights":r.joint_weights,"joint_score_before":r.joint_score_before,"joint_score_after":r.joint_score_after,"relative_before":r.relative_before,"relative_after":r.relative_after,"context_ids":names,"actual_outcomes":receipts,"accepted":r.accepted,"reason":r.reason,"optimizer_steps":cp.optimizer.steps,"slopes":r.slopes,"gradient_norms":r.gradient_norms,"scale":r.actual_scale,"accepted_update_norm":r.accepted_update_norm,"objective_names":r.objective_names,"objective_values":r.objective_values,"objectives_before":before,"objectives_after":after,"transaction_wall_seconds":transaction_start.elapsed().as_secs_f64(),"initial_replay_seconds":r.initial_replay_seconds,"backward_seconds":r.backward_seconds,"replay_graph_mode":r.replay_graph_mode,"replay_graph_fallback":r.replay_graph_fallback,"replay_graph_attempt_seconds":r.replay_graph_attempt_seconds,"replay_graph_peak_allocated_bytes":r.replay_graph_peak_allocated_bytes,"replay_graph_peak_reserved_bytes":r.replay_graph_peak_reserved_bytes,"replay_graph_budget_bytes":r.replay_graph_budget_bytes,"metric_seconds":r.metric_seconds,"baseline_seconds":r.baseline_seconds,"candidate_seconds":r.candidate_seconds,"candidate_replays":r.candidate_replays,"pruned_proposals":r.pruned_proposals,"pruned_origin_seeds":r.pruned_origin_seeds,"vjp_requested_width":r.vjp.requested_width,"vjp_batched_calls":r.vjp.batched_calls,"vjp_serial_calls":r.vjp.serial_calls,"vjp_fallback":r.vjp.fallback,"candidate_full_replays":r.candidate_full_replays,"candidate_screen_calls":r.candidate_screen_calls,"candidate_screen_rejects":r.candidate_screen_rejects,"candidate_screen_errors":r.candidate_screen_errors,"candidate_screen_seconds":r.candidate_screen_seconds})).map_err(|e|e.to_string())?;
                 }
                 Err(e) if e.contains("no matching real")||e.contains("no valid scalar real outcome groups")=>{writeln!(file,"{}",json!({"event":"actual_learning_skipped","reason":e})).map_err(|e|e.to_string())?;}
                 Err(e)=>return Err(e),
@@ -1211,7 +1217,7 @@ pub fn execute_learning_stream(root:&Path,initial_parent:&str,task_path:&Path,st
         if let Some((generation,mh,trust,steps))=found{if let Some(t)=trust.filter(|t|t.step==steps){prior_actual_trust=Some(t);}else if prior_actual_trust.is_some_and(|t:crate::checkpoint::AcceptedCovectorTrust|t.step!=steps){prior_actual_trust=None;}parent=generation;parent_hash=mh;cursor=end;cp=None;continue}
         if records.join("stop.request").exists(){println!("stream paused at committed boundary {cursor}/{} parent={parent}",tasks.len());return Ok(parent)}
         let mut current=match cp.take(){Some(v)=>v,None=>{let path=root.join(&parent);let host=storage_for_parent(&path,device,width)?;crate::checkpoint::load_checkpoint_closed_stream_host(&path,device,host).map_err(|e|e.to_string())?}};
-        if current.loaded_manifest_sha256!=parent_hash||!matches!(current.optimizer.native_geometry_version,19|20){return Err("stream actual parent hash/geometry mismatch".into())}
+        if current.loaded_manifest_sha256!=parent_hash||!matches!(current.optimizer.native_geometry_version,19|20|21){return Err("stream actual parent hash/geometry mismatch".into())}
         // Historical v3 parents predate serialized trust. A hint from their
         // already verified closed actual transaction is not a new moment or
         // weight. It may help select the first candidate, but is committed
@@ -1636,7 +1642,7 @@ pub fn verify_system_runtime(checkpoint:&Path,record:&Path,device:tch::Device)->
     let count=actual_tasks.as_ref().map_or(16,Vec::len);let tile=if count==128{32}else{2};
     std::env::set_var("UNDEFINED_BATCH_SIZE",count.to_string());std::env::set_var("UNDEFINED_GPU_TILE",tile.to_string());std::env::set_var("UNDEFINED_LEARNING_MODE","joint");std::env::set_var("UNDEFINED_VERIFY_SYSTEM_GRAPH","1");
     let host=storage_for_parent(checkpoint,device,count)?;let mut cp=crate::checkpoint::load_checkpoint_closed_stream_host(checkpoint,device,host).map_err(|e|e.to_string())?;let parent_steps=cp.optimizer.steps;
-    let source_geometry=cp.optimizer.native_geometry_version;if !matches!(source_geometry,19|20){return Err("system verification requires true closed V19/V20 parent".into())}
+    let source_geometry=cp.optimizer.native_geometry_version;if !matches!(source_geometry,19|20|21){return Err("system verification requires true closed V19/V20 parent".into())}
     if cp.optimizer.trust.is_none()&&cp.optimizer.coordinate_system==crate::learn::NATIVE_COVECTOR_SYSTEM{if let Some(log)=std::env::var_os("UNDEFINED_TRUST_RECEIPT"){cp.optimizer.trust=verified_prior_trust(&cp,&std::path::PathBuf::from(log))?;}}
     // Allocate sixteen actual trials but keep one additional inherited
     // context idle (where available): reproduces the production partial
@@ -1645,21 +1651,21 @@ pub fn verify_system_runtime(checkpoint:&Path,record:&Path,device:tch::Device)->
     let excess=cp.contexts.keys().skip(count).cloned().collect::<Vec<_>>();for name in excess{cp.contexts.remove(&name);}
     // One actual frozen parent, one native read/receipt mechanism check,
     // then the same disposable actual v16 system window. No v15 execution.
-    let audit=crate::learn::migrate_native_v20(&mut cp.parameters,&mut cp.optimizer)?;
-    println!("v20 frozen native weak-message receipt with inherited self-eye command and phase coordinates: {audit:?}");
+    let target=learning_geometry(source_geometry)?;let audit=if target==21{crate::learn::migrate_native_v21(&mut cp.parameters,&mut cp.optimizer)?}else{crate::learn::migrate_native_v20(&mut cp.parameters,&mut cp.optimizer)?};
+    println!("frozen native actual receipt with inherited self-eye command and phase coordinates: {audit:?}");
     // One physical-device identity witness, separate from the model's real
     // autonomous choices. Given an actually obtained ray, its identical
     // repeat must not reduce the possible set; an actual orthogonal ray
     // may strictly refine it. The known phase is only a physical coordinate.
     {
-        let model=crate::field::Model::new_at(cp.parameters.iter().map(|(k,v)|(k.clone(),v.shallow_clone())).collect(),cp.manifest.legacy_geometry.residual_transport_strength,20)?;
+        let model=crate::field::Model::new_at(cp.parameters.iter().map(|(k,v)|(k.clone(),v.shallow_clone())).collect(),cp.manifest.legacy_geometry.residual_transport_strength,target)?;
         // Only a numerical fixture: actual-parent native state, an explicitly
         // self-issued physical command, no external carrier read. Actual
         // autonomous request and termination order is verified below.
         {
             use tch::{Kind,Tensor};
             let h=cp.runtime.as_ref().map(|r|r.working.shallow_clone()).unwrap_or_else(||cp.initial.shallow_clone());
-            let _weak_receipt_report=model.verify_v20_weak_receipt(&h)?;
+            if target==20{let _weak_receipt_report=model.verify_v20_weak_receipt(&h)?;}
             let phase=Tensor::arange(24,(Kind::Float,device))*0.03125;
             let control=crate::field::Control{mode:0,center:1,radius:1,precision:0.05,duration:0.2,phase:phase.reshape([1,24]),logp:Tensor::zeros([],(Kind::Float,device)),mode_logits:Tensor::zeros([3],(Kind::Float,device)),latent:None};
             let opened=model.sensor_command_coordinates(&h,&control,6,true)?;
@@ -1705,8 +1711,8 @@ pub fn verify_system_runtime(checkpoint:&Path,record:&Path,device:tch::Device)->
     }
     let tasks=actual_tasks.unwrap_or_else(||["春","秋","星","雨","雪","山","川","木","石","林","海","云","河","田","禾","竹"].into_iter().map(|x|RealTask{presentation:x.into(),environment:Environment::Imitation{expected:x.into()},demonstrated_expression:Some(x.into()),verified_explanation:None}).collect::<Vec<_>>());
     let start=std::time::Instant::now();let original=cp.loaded_manifest_sha256.clone();
-    let next=execute_continuous_tasks_at(cp,tasks,Path::new(env!("CARGO_MANIFEST_DIR")),record,8,0,false,20,true)?;
-    if !real_window_closed(record,0,count)?{return Err("disposable actual system window did not close".into())}let ((n,natural,graded,distinct),(cn,cnatural,cgraded,cdistinct))=verify_actual_risk_receipts(record)?;if next.optimizer.steps>parent_steps&&next.optimizer.moment_risk_revision!=crate::learn::CURRENT_V18_RISK_REVISION{return Err("accepted risk objective moment revision did not advance".into())}println!("historical risk calibration receipt witness: aligned={n}, natural={natural}, intervention={}, graded={graded}, distinct={distinct}; factual continuation: aligned={cn}, natural={cnatural}, intervention={}, graded={cgraded}, distinct={cdistinct}, accepted moment revision={}",n-natural,cn-cnatural,next.optimizer.moment_risk_revision);
+    let next=execute_continuous_tasks_at(cp,tasks,Path::new(env!("CARGO_MANIFEST_DIR")),record,8,0,false,target,true)?;
+    if !real_window_closed(record,0,count)?{return Err("disposable actual system window did not close".into())}let ((n,natural,graded,distinct),(cn,cnatural,cgraded,cdistinct))=verify_actual_risk_receipts(record)?;if next.optimizer.steps>parent_steps&&next.optimizer.moment_risk_revision!=if target==21{crate::learn::CURRENT_V18_RISK_REVISION}else{13}{return Err("accepted risk objective moment revision did not advance".into())}println!("historical risk calibration receipt witness: aligned={n}, natural={natural}, intervention={}, graded={graded}, distinct={distinct}; factual continuation: aligned={cn}, natural={cnatural}, intervention={}, graded={cgraded}, distinct={cdistinct}, accepted moment revision={}",n-natural,cn-cnatural,next.optimizer.moment_risk_revision);
     let (prepared,first,correction,delta_sum)=verify_actual_terminal_preferences(record)?;
     if first+correction==0{println!("terminal paired preference: no actual pair acquired (prepared={prepared}); preference mechanism NOT validated");}
     else{println!("actual terminal paired preference receipts: prepared={prepared}, first={first}, correction={correction}, signed_delta_sum={delta_sum}");}

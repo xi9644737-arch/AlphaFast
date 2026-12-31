@@ -339,7 +339,7 @@ fn batch_categorical(z:&Tensor,sample:bool)->(Tensor,Tensor){
 impl Model {
     pub fn new(parameters:BTreeMap<String,Tensor>,residual_strength:f64)->FieldResult<Self>{Self::new_at(parameters,residual_strength,9)}
     pub fn new_at(parameters:BTreeMap<String,Tensor>,residual_strength:f64,operator_version:u64)->FieldResult<Self>{
-        if !((6..=14).contains(&operator_version)||(16..=20).contains(&operator_version)){return Err("unsupported explicit native relation law".into())}
+        if !((6..=14).contains(&operator_version)||(16..=21).contains(&operator_version)){return Err("unsupported explicit native relation law".into())}
         let brain=if operator_version>=16{524}else{360};let view=brain+120;let expected=[("tensor_feedback",vec![16,view,2,2,2]),("tensor_eye_input",vec![120,if operator_version>=17{144}else{48},2,2,2]),("tensor_eye_feedback",vec![120,16,2,2,2]),("tensor_eye_output",vec![48,120,2,2,2]),("tensor_target",vec![45,16,2]),("tensor_phase",vec![8,16,2,2]),("tensor_brain_read",vec![2,2,2]),("brain_motor",vec![96,brain,2,2,2]),("observation_action.weight",vec![12,19]),("rec.weight",vec![48,320]),("tensor_world_intent",vec![6,2,brain,2,2,2])];
         for (k,sh) in expected{match parameters.get(k){Some(t) if t.size()==sh && finite(t)=>(),_=>return Err(format!("invalid native parameter {k}"))}}
         if operator_version>=16{for(k,sh)in [("tensor_expression_effect",vec![2,brain,2,2,2]),("brain_risk",vec![1,brain,2,2,2]),("future_readout.weight",vec![48,brain])]{if parameters.get(k).is_none_or(|t|t.size()!=sh||!finite(t)){return Err(format!("invalid native expanded read parameter {k}"))}}}
@@ -462,7 +462,10 @@ impl Model {
     }
     fn query_event(&self,h:&Tensor,external:&Tensor,scale:&Tensor,write:bool)->FieldResult<Tensor>{self.query_event_record(h,external,scale,write,false,None,None)}
     fn query_event_record(&self,h:&Tensor,external:&Tensor,scale:&Tensor,write:bool,receipt:bool,mut known:Option<&mut [Vec<(Tensor,Tensor,Tensor)>;3]>,bundle:Option<&QueryProjectionBundle>)->FieldResult<Tensor>{
-        let n=h.size()[0];if n<1||h.size()!=[n,self.state_positions(),2,2,2]||external.size()!=[n,48]||!(scale.numel()==1||scale.numel()==n as usize){return Err("invalid explicit 1336 query event".into())}
+        let n=h.size()[0];
+        let physical_receipt=self.operator_version>=21&&write&&receipt&&external.size()==[n,195];
+        let width=if physical_receipt{195}else{48};
+        if n<1||h.size()!=[n,self.state_positions(),2,2,2]||external.size()!=[n,width]||!(scale.numel()==1||scale.numel()==n as usize){return Err("invalid explicit 1336 query event".into())}
         let valid_span=scale.isfinite().logical_and(&scale.ge(0.)).all();
         // v16 write is a pure tensor candidate until its existing final
         // finite guard; combine the span guard with that same device-side
@@ -470,9 +473,9 @@ impl Model {
         if (self.operator_version<16||!write)&&!boolean(&valid_span){return Err("invalid explicit 1336 query event".into())}
         let span=if scale.numel()==1{scale.reshape([1,1]).expand([n,1],true)}else{scale.reshape([n,1])};
         if self.operator_version<14&&!boolean(&span.gt(0.).any()){return Ok(h.shallow_clone())}
-        // Actual message enters the same 48-channel drive; no artificial
-        // query or relation writing if exposure is zero.
-        let external=if self.query_dimension()>48{Tensor::cat(&[external.shallow_clone(),zero(h,&[n,self.query_dimension()-48])],1)}else{external.shallow_clone()};
+        // All actual physical receipt coordinates enter the same existing
+        // native recurrent field. No additional state, parameter, or head.
+        let external=if self.query_dimension()>width{Tensor::cat(&[external.shallow_clone(),zero(h,&[n,self.query_dimension()-width])],1)}else{external.shallow_clone()};
         let drive=h.narrow(1,480,self.query_dimension()/8).reshape([n,self.query_dimension()])+&external;
         let read=self.query_read(h,&drive);let q=&read.q;
         let preactivation=if let Some(set)=bundle{
@@ -486,25 +489,33 @@ impl Model {
             // sequence remains causal, not an exact nonlinear semigroup.
             let old=h.narrow(1,480,self.query_dimension()/8).reshape([n,self.query_dimension()]);
             let alpha=-(-&span).expm1();let next=&old+alpha*(next-&old);
-            if self.operator_version>=16&&write&&receipt{next+&external}else{next}
+            if physical_receipt{
+                let v=next+&external;
+                // The raw acquired 147 physical coordinates are a unit
+                // receipt jump relative to the actual prior field. The
+                // unrelated internal recurrence may not erase this receipt
+                // within the same atomic event. Future thought remains
+                // fully native and can form or forget relationships.
+                Tensor::cat(&[v.narrow(1,0,48),old.narrow(1,48,147)+external.narrow(1,48,147),v.narrow(1,195,self.query_dimension()-195)],1)
+            }else if self.operator_version>=16&&write&&receipt{next+&external}else{next}
         }else{next};
         let relation=if write{
             let c=Tensor::cat(&[drive,q.shallow_clone(),next.shallow_clone(),Tensor::ones([n,1],(h.kind(),h.device()))],1);
             let projected=bundle.map(|set|linear(&c,&set.targets,None));
             let kappa=projected.as_ref().map(|v|v.narrow(1,90,3)).unwrap_or_else(||linear(&c,self.p("query_w"),None)).softplus();
             let rates=&kappa*&span;
-            // V20: separate the actually received message direction from its
-            // exposure. For x=h+Jm, next=f_tau(x)+alpha_h Jm, so the original
-            // V target contains alpha_h*T_i*m. Correct only that component,
-            // reusing the existing 48 columns T_i=V_ih J.
+            // V20 historical receipt law is kept unchanged. V21 true
+            // physical reception includes the explicit full unit source Tm;
+            // use all 195 existing V columns, separate from other nonlinear
+            // dependence of the native field on the same real input.
             let receipt_projection=if self.operator_version>=20&&receipt{
                 let start=self.query_dimension()+90;
-                let t=if let Some(set)=bundle{set.targets.narrow(0,0,90).narrow(1,start,48)}else{
-                    Tensor::cat(&[self.p("query_V1").narrow(1,start,48),self.p("query_V2").narrow(1,start,48),self.p("query_V3").narrow(1,start,48)],0)
+                let t=if let Some(set)=bundle{set.targets.narrow(0,0,90).narrow(1,start,width)}else{
+                    Tensor::cat(&[self.p("query_V1").narrow(1,start,width),self.p("query_V2").narrow(1,start,width),self.p("query_V3").narrow(1,start,width)],0)
                 };
-                Some(linear(&external.narrow(1,0,48),&t,None))
+                Some(linear(&external.narrow(1,0,width),&t,None))
             }else{None};
-            let exposure=-(-&span).expm1();
+            let exposure=if physical_receipt{Tensor::ones_like(&span)}else{-(-&span).expm1()};
             let mut b=Vec::new();let mut checks=vec![rates.isfinite().all(),rates.ge(0.).all()];if self.operator_version>=16{checks.push(valid_span);}for (i,start,rows,name) in [(0,120,20,"query_V1"),(1,280,20,"query_V2"),(2,440,5,"query_V3")]{
                 let x=&read.matrices[i];let raw=read.raw_axes.select(1,i as i64);let unit=read.units.select(1,i as i64);let u=projected.as_ref().map(|v|v.narrow(1,(i as i64)*40,rows*2)).unwrap_or_else(||linear(&c,self.p(name),None));let rate=rates.narrow(1,i as i64,1);let alpha=-(-&rate).expm1();
                 let direct=receipt_projection.as_ref().map(|v|v.narrow(1,(i as i64)*40,rows*2));
@@ -1170,14 +1181,14 @@ impl Model {
         // Prepare all physical contractions together; no future state coefficient
         // is inferred before the prior actual group has advanced that row.
         let positions=host_values(&Tensor::cat(&measurements.iter().map(|m|m.position.shallow_clone()).collect::<Vec<_>>(),0))?;
-        let mut indices=Vec::<i64>::new();let mut relative=Vec::<f64>::new();let mut vals=Vec::new();let mut valids=Vec::new();let mut operator_phases=Vec::new();let mut has_operator_phase=Vec::new();let mut bounds=Vec::new();let mut meta=Vec::new();let mut spans=Vec::<f64>::new();let mut groups=Vec::new();let mut phases=Vec::new();let mut ng=0usize;
+        let mut indices=Vec::<i64>::new();let mut relative=Vec::<f64>::new();let mut vals=Vec::new();let mut valids=Vec::new();let mut operator_phases=Vec::new();let mut has_operator_phase=Vec::new();let mut bounds=Vec::new();let mut meta=Vec::new();let mut receipt_meta=Vec::new();let mut spans=Vec::<f64>::new();let mut groups=Vec::new();let mut phases=Vec::new();let mut ng=0usize;
         for (mi,m) in measurements.iter().enumerate(){let p=&m.pairs;let len=source_lengths[mi];
             if m.samples==0||m.samples!=p.global_pairs.len()||p.values.size()!=[m.samples as i64,2]{return Err("missing actual information receipt".into())}
             let mid=positions[mi];let den=len.saturating_sub(1).max(1) as f64;
             let start=ng;let mut i=0;
             let frame=|j:usize|if self.operator_version>=14{(p.local_pairs[j]/24) as u64}else{p.frames[j]};while i<p.frames.len(){let mut j=i+1;while j<p.frames.len()&&frame(j)==frame(i){j+=1}
                 let count=j-i;indices.extend((i..j).map(|k|{let lane=if self.operator_version>=14{p.local_pairs[k]%24}else{p.lanes[k]};(ng*24+lane) as i64}));relative.extend(p.local_pairs[i..j].iter().map(|&x|2.*x as f64/den-1.-mid));
-                meta.extend([mid,(len as f64).ln_1p()]);spans.push(m.duration*count as f64/m.samples as f64);ng+=1;i=j;
+                meta.extend([mid,(len as f64).ln_1p()]);if self.operator_version>=21{receipt_meta.extend([(frame(i) as f64).ln_1p(),(len as f64).ln_1p(),mid]);}spans.push(m.duration*count as f64/m.samples as f64);ng+=1;i=j;
             }
             groups.push(start..ng);vals.push(p.values.shallow_clone());
             if self.operator_version>=17{
@@ -1196,7 +1207,8 @@ impl Model {
         let dense=zero(working,&[ng as i64*24,2]).index_add(0,&idx,&all_y).reshape([ng as i64,48]);
         let moment=zero(working,&[ng as i64*24,2]).index_add(0,&idx,&(&all_y*rel)).reshape([ng as i64,48]);
         let meta=Tensor::from_slice(&meta).to_device(device).to_kind(kind).reshape([ng as i64,2]);
-        let obs=dense+self.lin(&moment,"observation_moment")+self.lin(&meta,"position_effect");
+        let obs=&dense+self.lin(&moment,"observation_moment")+self.lin(&meta,"position_effect");
+        let mut full_receipt=None;
         let data=if let Some(v)=valid.as_ref(){
             // Existing 48-value coordinates plus actual measurement support
             // and observed rank-one projection operator. No hidden source
@@ -1207,7 +1219,15 @@ impl Model {
             let observed=v.any_dim(1,false).logical_and(&Tensor::from_slice(&has_operator_phase).to_device(device).to_kind(Kind::Bool));
             let op=Tensor::stack(&[phi.cos(),phi.sin()],1).where_self(&observed.unsqueeze(-1),&Tensor::zeros([phi.size()[0],2],(kind,device)));
             let scatter=|z:&Tensor|zero(working,&[ng as i64*24,2]).index_add(0,&idx,z).reshape([ng as i64,48]);
-            let physical=Tensor::cat(&[obs.shallow_clone(),scatter(&support),scatter(&op)],1);
+            let support=scatter(&support);let op=scatter(&op);
+            let physical=Tensor::cat(&[obs.shallow_clone(),support.shallow_clone(),op.shallow_clone()],1);
+            if self.operator_version>=21{
+                // Unmixed measured values, actual valid/precision support,
+                // and actual rank-one operator. Metadata uses injective
+                // log1p coordinates for frame and visible physical length.
+                let receipt_meta=Tensor::from_slice(&receipt_meta).to_device(device).to_kind(kind).reshape([ng as i64,3]);
+                full_receipt=Some(Tensor::cat(&[dense.shallow_clone(),support,op,receipt_meta],1));
+            }
             ein("bo,ioxyz->bixyz",&[&physical,self.p("tensor_eye_input")])
         }else{ein("bo,ioxyz->bixyz",&[&obs,&self.eye_input_value_basis()])};
         let span=Tensor::from_slice(&spans).to_device(device).to_kind(kind).reshape([ng as i64,1]);
@@ -1222,12 +1242,26 @@ impl Model {
             let phase=Tensor::cat(&ready.iter().map(|&i|phases[i].shallow_clone()).collect::<Vec<_>>(),0)+phase_change.index_select(0,&gi);
             let view=self.read_view(&state);let f=ein("bixyz,rixyz->br",&[&view,self.p("tensor_feedback")]);let r=self.lin(&f,"eye_decay").softplus();let alpha=-(-r).expm1().reshape([-1,1,1,1,1]);
             let feedback=ein("br,irxyz->bixyz",&[&f,self.p("tensor_eye_feedback")]);let data=data.index_select(0,&gi);
-            let base_eye=state.narrow(1,0,120)*(1.-&alpha)+2.*&alpha*feedback;let actual_eye=&base_eye+2.*&alpha*data;
-            let brain=state.narrow(1,120,state.size()[1]-120);let base=Tensor::cat(&[base_eye,brain.shallow_clone()],1);let context=Tensor::cat(&[actual_eye,brain],1);
-            let context_view=Tensor::cat(&[context.narrow(1,0,120),view.narrow(1,120,view.size()[1]-120)],1);
-            let gate=self.lin(&ein("bixyz,rixyz->br",&[&context_view,self.p("tensor_feedback")]),"feedback_gate").sigmoid();
-            let signal=(self.eye_result(&context)-self.eye_result(&base))*gate;
-            let progressed=self.apply_message_with_bundle(&context,&signal,bundle)?;
+            let base_eye=state.narrow(1,0,120)*(1.-&alpha)+2.*&alpha*feedback;let delta_eye=2.*&alpha*&data;let actual_eye=&base_eye+&delta_eye;
+            let brain=state.narrow(1,120,state.size()[1]-120);let context=Tensor::cat(&[actual_eye,brain],1);
+            let (signal,progressed)=if let Some(raw)=full_receipt.as_ref(){
+                // Eye-state dynamics may still learn alpha and feedback.
+                // The actually acquired physical transfer itself is not
+                // multiplied by eye-state alpha or a learned content gate.
+                let learned=ein("bixyz,oixyz->bo",&[&data,self.p("tensor_eye_output")]);
+                let message=Tensor::cat(&[learned.shallow_clone(),raw.index_select(0,&gi)],1);
+                let progressed=self.apply_message_with_bundle(&context,&message,bundle)?;
+                // Existing 48-coordinate measurement telemetry/commit
+                // history keeps its old shape. The actual H above receives
+                // all 195 dimensions and cannot discard them via this API.
+                (learned,progressed)
+            }else{
+                let context_view=Tensor::cat(&[context.narrow(1,0,120),view.narrow(1,120,view.size()[1]-120)],1);
+                let gate=self.lin(&ein("bixyz,rixyz->br",&[&context_view,self.p("tensor_feedback")]),"feedback_gate").sigmoid();
+                let signal=ein("bixyz,oixyz->bo",&[&delta_eye,self.p("tensor_eye_output")])*gate;
+                let progressed=self.apply_message_with_bundle(&context,&signal,bundle)?;
+                (signal,progressed)
+            };
             let next=self.with_phase(&progressed,&phase);
             for (r,&i) in ready.iter().enumerate(){rows[i]=next.narrow(0,r as i64,1);phases[i]=phase.narrow(0,r as i64,1);totals[i]=&totals[i]+signal.narrow(0,r as i64,1);}
         }
@@ -1486,8 +1520,8 @@ impl Model {
         Drive{wave:raw.tanh(),length:d.length,ended:d.ended,nbits:d.nbits,logp:zero(raw,&[]),pair_offset:d.pair_offset,
             raw:None,noise:None,slots:d.slots,behavior_mean:None,behavior_scale:None,behavior_discrete:None,refinement:Vec::new()}
     }
-    fn refinement_prob_batch(&self,before:&Tensor,intents:&[&Intent],drives:&[&Drive],x:&[Tensor],y:&[Tensor],elapsed:&[f64])->FieldResult<Vec<Tensor>>{
-        if drives.is_empty(){return Ok(Vec::new())}
+    fn refinement_prob_batch(&self,before:&Tensor,intents:&[&Intent],drives:&[&Drive],x:&[Tensor],y:&[Tensor],elapsed:&[f64])->FieldResult<(Vec<Tensor>,Vec<(Forecast,Forecast)>)>{
+        if drives.is_empty(){return Ok((Vec::new(),Vec::new()))}
         if drives.len()!=intents.len()||drives.len()!=x.len()||x.len()!=y.len()||x.len()!=elapsed.len(){return Err("invalid native symmetric candidate batch".into())}
         let xd=drives.iter().zip(x).map(|(d,r)|Self::refinement_drive(d,r)).collect::<Vec<_>>();
         let yd=drives.iter().zip(y).map(|(d,r)|Self::refinement_drive(d,r)).collect::<Vec<_>>();
@@ -1497,15 +1531,14 @@ impl Model {
         let mut ii=intents.to_vec();ii.extend_from_slice(intents);
         let mut dd=xd.iter().collect::<Vec<_>>();dd.extend(yd.iter());
         let mut ee=elapsed.to_vec();ee.extend_from_slice(elapsed);
-        let f=self.forecast_action_batch(&both_before,&ii,&dd,&ee)?;
-        let n=drives.len();
-        Ok((0..n).map(|i|(self.predicted_total_risk(&f[i])-self.predicted_total_risk(&f[n+i])).clamp_min(0.)).collect())
+        let mut f=self.forecast_action_batch(&both_before,&ii,&dd,&ee)?;
+        let n=drives.len();let y=f.split_off(n);let probs=f.iter().zip(&y).map(|(x,y)|(self.predicted_total_risk(x)-self.predicted_total_risk(y)).clamp_min(0.)).collect();Ok((probs,f.into_iter().zip(y).collect()))
     }
-    pub fn refine_drive_batch(&self,before:&Tensor,intents:&[&Intent],drives:&mut [Drive],elapsed:&[f64],sample:bool,eligible:&[bool])->FieldResult<()>{
-        if self.operator_version<20||!sample{return Ok(())}
+    pub fn refine_drive_batch(&self,before:&Tensor,intents:&[&Intent],drives:&mut [Drive],elapsed:&[f64],sample:bool,eligible:&[bool])->FieldResult<Vec<Option<Forecast>>>{
+        let mut selected=(0..drives.len()).map(|_|None).collect::<Vec<_>>();if self.operator_version<20||!sample{return Ok(selected)}
         if intents.len()!=drives.len()||elapsed.len()!=drives.len()||eligible.len()!=drives.len(){return Err("invalid real symmetric refinement rows".into())}
         let ids=drives.iter().enumerate().filter_map(|(i,d)|(eligible[i]&&d.length>0&&intents[i].duration>0.&&intents[i].duration.is_finite()).then_some(i)).collect::<Vec<_>>();
-        if ids.is_empty(){return Ok(())}
+        if ids.is_empty(){return Ok(selected)}
         let priors=before.index_select(0,&Tensor::from_slice(&ids.iter().map(|&i|i as i64).collect::<Vec<_>>()).to_device(before.device()));
         let si=ids.iter().map(|&i|intents[i]).collect::<Vec<_>>();let times=ids.iter().map(|&i|elapsed[i]).collect::<Vec<_>>();
         let sd=ids.iter().map(|&i|&drives[i]).collect::<Vec<_>>();
@@ -1518,34 +1551,34 @@ impl Model {
             let loc=mean+rho*(raw-mean);let noise=Tensor::randn_like(&loc);
             y.push(&loc+&scale*&noise);x.push(raw.shallow_clone());locs.push(loc);scales.push(scale);noises.push(noise);
         }
-        let probs=self.refinement_prob_batch(&priors,&si,&sd,&x,&y,&times)?;
+        let (probs,forecasts)=self.refinement_prob_batch(&priors,&si,&sd,&x,&y,&times)?;
         let choices=Tensor::stack(&probs,0).bernoulli().to_kind(Kind::Int64).to_device(tch::Device::Cpu);
         let choices=Vec::<i64>::try_from(&choices).map_err(|e|e.to_string())?;
-        for(k,&i) in ids.iter().enumerate(){
-            let d=&mut drives[i];let chosen=choices[k]!=0;
+        for(k,(&i,(fx,fy))) in ids.iter().zip(forecasts).enumerate(){
+            let d=&mut drives[i];let chosen=choices[k]!=0;selected[i]=Some(if chosen{fy}else{fx});
             let prob=if chosen{probs[k].shallow_clone()}else{1.-&probs[k]};
             let lp=prob.log();
             d.logp=&d.logp+(replay_normal_logp(&locs[k],&scales[k],&y[k])+&lp).to_kind(d.logp.kind());
             let raw=if chosen{&y[k]}else{&x[k]};d.raw=Some(raw.detach());d.wave=raw.tanh();
             d.refinement.push(RefinementReceipt{before:x[k].detach(),after:y[k].detach(),dt:intents[i].duration,behavior_mean:locs[k].detach(),behavior_scale:scales[k].detach(),noise:noises[k].detach(),chosen,behavior_choice:prob.detach()});
         }
-        Ok(())
+        Ok(selected)
     }
     /// Joint X,Y and actual selection conditional law. The selected Z is
     /// NOT an independent Gaussian. Return its probability separately so
     /// zero candidate choice mass can saturate the finite contrast exactly.
-    pub fn refinement_path_density_batch(&self,before:&Tensor,intents:&[&Intent],drives:&[&Drive],elapsed:&[f64],densities:&mut [DriveDensity])->FieldResult<()>{
-        let ids=drives.iter().enumerate().filter_map(|(i,d)|(!d.refinement.is_empty()).then_some(i)).collect::<Vec<_>>();
-        if ids.is_empty(){return Ok(())}
+    pub fn refinement_path_density_batch(&self,before:&Tensor,intents:&[&Intent],drives:&[&Drive],elapsed:&[f64],densities:&mut [DriveDensity])->FieldResult<Vec<Option<Forecast>>>{
+        let mut selected=(0..drives.len()).map(|_|None).collect::<Vec<_>>();let ids=drives.iter().enumerate().filter_map(|(i,d)|(!d.refinement.is_empty()).then_some(i)).collect::<Vec<_>>();
+        if ids.is_empty(){return Ok(selected)}
         if ids.iter().any(|&i|drives[i].refinement.len()!=1){return Err("unknown native refinement protocol".into())}
         let prior=before.index_select(0,&Tensor::from_slice(&ids.iter().map(|&i|i as i64).collect::<Vec<_>>()).to_device(before.device()));
         let si=ids.iter().map(|&i|intents[i]).collect::<Vec<_>>();let sd=ids.iter().map(|&i|drives[i]).collect::<Vec<_>>();
         let x=sd.iter().map(|d|d.refinement[0].before.shallow_clone()).collect::<Vec<_>>();
         let y=sd.iter().map(|d|d.refinement[0].after.shallow_clone()).collect::<Vec<_>>();
         let times=ids.iter().map(|&i|elapsed[i]).collect::<Vec<_>>();
-        let probs=self.refinement_prob_batch(&prior,&si,&sd,&x,&y,&times)?;
-        for(k,&i) in ids.iter().enumerate(){
-            let s=&drives[i].refinement[0];let density=&mut densities[i];
+        let (probs,forecasts)=self.refinement_prob_batch(&prior,&si,&sd,&x,&y,&times)?;
+        for(k,(&i,(fx,fy))) in ids.iter().zip(forecasts).enumerate(){
+            let s=&drives[i].refinement[0];selected[i]=Some(if s.chosen{fy}else{fx});let density=&mut densities[i];
             let mean=density.normal_mean.as_ref().ok_or("missing current initial physical density")?;
             let sigma=density.scale.as_ref().ok_or("missing current initial physical scale")?;
             let rho=(-s.dt).exp();let loc=mean+rho*(&s.before-mean);let scale=sigma*(-(-2.*s.dt).exp_m1()).sqrt();
@@ -1556,7 +1589,10 @@ impl Model {
             density.total=&density.total+replay_normal_logp(&loc,&scale,&s.after);
             density.path.push((loc,scale));density.path_choice.push(prob);
         }
-        Ok(())
+        Ok(selected)
+    }
+    pub(crate) fn forecast_missing_batch(&self,before:&Tensor,intents:&[&Intent],drives:&[&Drive],elapsed:&[f64],mut selected:Vec<Option<Forecast>>,projection:Option<&QueryProjectionBundle>)->FieldResult<Vec<Forecast>>{
+        if selected.len()!=drives.len()||intents.len()!=drives.len()||elapsed.len()!=drives.len(){return Err("factual forecast reuse extent mismatch".into())}let ids=selected.iter().enumerate().filter_map(|(i,f)|f.is_none().then_some(i)).collect::<Vec<_>>();if !ids.is_empty(){let ix=Tensor::from_slice(&ids.iter().map(|&i|i as i64).collect::<Vec<_>>()).to_device(before.device());let pre=before.index_select(0,&ix);let native=ids.iter().map(|&i|intents[i]).collect::<Vec<_>>();let dd=ids.iter().map(|&i|drives[i]).collect::<Vec<_>>();let tt=ids.iter().map(|&i|elapsed[i]).collect::<Vec<_>>();let f=self.forecast_action_batch_with_projection(&pre,&native,&dd,&tt,projection)?;for(i,v)in ids.into_iter().zip(f){selected[i]=Some(v);}}selected.into_iter().map(|f|f.ok_or("missing factual selected forecast".into())).collect()
     }
     /// Reparameterized actual chosen waveform from the original noise pair.
     /// The recorded discrete selection is fixed; its gradient lives in the

@@ -5,6 +5,7 @@ mod physical;
 mod physical_cache;
 mod field;
 mod factor_credit;
+mod motor_nll_credit;
 mod learn;
 mod motor_cv;
 mod runtime;
@@ -53,8 +54,8 @@ fn migrate_current(cp:&mut checkpoint::Checkpoint)->Result<String,String>{
 fn load(path:&Path,explicit:bool)->Result<Session,String>{
     let device=selected_device()?;
     let mut ck=if explicit{load_checkpoint(path,device)}else{load_active_checkpoint(path,device)}.map_err(|e|e.to_string())?;
-    if !explicit&&!matches!(ck.optimizer.native_geometry_version,18|19|20){return Err("active runtime requires actual closed V18/V19/V20 generation".into())}
-    let migration=if ck.optimizer.native_geometry_version==20||ck.optimizer.native_geometry_version==19{format!("{:?}",learn::migrate_native_v20(&mut ck.parameters,&mut ck.optimizer)?)}else if !explicit&&ck.optimizer.native_geometry_version==18{format!("{:?}",learn::migrate_native_v19(&mut ck.parameters,&mut ck.optimizer)?)}else if ck.optimizer.native_geometry_version==18{format!("{:?}",learn::migrate_native_v18(&mut ck.parameters,&mut ck.optimizer)?)}else if ck.optimizer.native_geometry_version==17||(!explicit&&ck.optimizer.native_geometry_version==16){format!("{:?}",learn::migrate_native_v17(&mut ck.parameters,&mut ck.optimizer)?)}else if ck.optimizer.native_geometry_version==16{
+    if !explicit&&!matches!(ck.optimizer.native_geometry_version,18|19|20|21){return Err("active runtime requires actual closed V18/V19/V20 generation".into())}
+    let migration=if ck.optimizer.native_geometry_version==21||(!explicit&&ck.optimizer.native_geometry_version==20){format!("{:?}",learn::migrate_native_v21(&mut ck.parameters,&mut ck.optimizer)?)}else if ck.optimizer.native_geometry_version==20||ck.optimizer.native_geometry_version==19{format!("{:?}",learn::migrate_native_v20(&mut ck.parameters,&mut ck.optimizer)?)}else if !explicit&&ck.optimizer.native_geometry_version==18{format!("{:?}",learn::migrate_native_v19(&mut ck.parameters,&mut ck.optimizer)?)}else if ck.optimizer.native_geometry_version==18{format!("{:?}",learn::migrate_native_v18(&mut ck.parameters,&mut ck.optimizer)?)}else if ck.optimizer.native_geometry_version==17||(!explicit&&ck.optimizer.native_geometry_version==16){format!("{:?}",learn::migrate_native_v17(&mut ck.parameters,&mut ck.optimizer)?)}else if ck.optimizer.native_geometry_version==16{
         format!("{:?}",learn::migrate_native_v16(&mut ck.parameters,&mut ck.optimizer)?)
     }else if ck.optimizer.native_geometry_version==15{
         return Err("archived v15 candidate is not an active or frozen runtime entry".into())
@@ -127,7 +128,7 @@ fn main_result()->Result<(),String>{
             let parent=r.join(parent_generation).canonicalize().map_err(|e|e.to_string())?;
             if parent.parent()!=Some(r.as_path())||Path::new(next_generation).components().count()!=1{return Err("explicit candidate parent/generation must remain in model root".into())}
             let cp=load_checkpoint(&parent,selected_device()?).map_err(|e|e.to_string())?;
-            if !matches!(cp.optimizer.native_geometry_version,18|19|20){return Err("explicit course parent must be closed V18/V19/V20 generation".into())}
+            if !matches!(cp.optimizer.native_geometry_version,18|19|20|21){return Err("explicit course parent must be closed V18/V19/V20 generation".into())}
             let tasks=runner::load_tasks(Path::new(task_file))?;
             let next=runner::execute_continuous_tasks(cp,tasks,Path::new(env!("CARGO_MANIFEST_DIR")),Path::new(record),32)?;
             let dest=r.join(next_generation);checkpoint::save_checkpoint(&next,&dest).map_err(|e|e.to_string())?;
@@ -138,7 +139,7 @@ fn main_result()->Result<(),String>{
             // and no learning before this command is requested.
             let r=Path::new(root);
             let cp=load_active_checkpoint(r,selected_device()?).map_err(|e|e.to_string())?;
-            if !matches!(cp.optimizer.native_geometry_version,18|19|20){return Err("select an explicitly migrated V18/V19/V20 checkpoint before learning".into())}
+            if !matches!(cp.optimizer.native_geometry_version,18|19|20|21){return Err("select an explicitly migrated V18/V19/V20 checkpoint before learning".into())}
             let tasks=runner::load_tasks(Path::new(task_file))?;
             let next=runner::execute_continuous_tasks(cp,tasks,Path::new(env!("CARGO_MANIFEST_DIR")),Path::new(record),32)?;
             let dest=r.join(next_generation);

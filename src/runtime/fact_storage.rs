@@ -158,8 +158,11 @@ impl FactStorage {
         let v=Arc::new(VerifiedEcho{block:self.block(&e.block),elapsed:e.elapsed,pre_action_evidence:e.pre_action_evidence});
         self.verified.insert(key,v.clone());v
     }
+    fn same_h(&self,p:&SameHProjection)->SameHProjection{
+        SameHProjection{owners:p.owners.clone(),local:p.local.clone(),operator:self.t(&p.operator),values:self.t(&p.values),bound:self.t(&p.bound),weight:self.t(&p.weight),rank:p.rank,slots:p.slots}
+    }
     fn joint(&mut self,j:&JointCertificateProof)->JointCertificateProof{
-        JointCertificateProof{binding:self.teacher(&j.binding),subsets:j.subsets.clone(),certified:j.certified.clone(),boundaries:j.boundaries.clone()}
+        JointCertificateProof{binding:self.teacher(&j.binding),subsets:j.subsets.clone(),certified:j.certified.clone(),boundaries:j.boundaries.clone(),external_boundaries:j.external_boundaries.clone(),direct:j.direct.as_ref().map(|p|self.same_h(p))}
     }
     fn prefix(&mut self,p:&Arc<PrefixTape>)->Arc<PrefixTape>{
         let key=Arc::as_ptr(p) as usize;
@@ -211,7 +214,7 @@ impl FactStorage {
             ReplayOp::EchoWireFeedback{decision,measurement,binding,append}=>ReplayOp::EchoWireFeedback{decision:*decision,measurement:self.measurement(measurement),binding:self.teacher(binding),append:*append},
             ReplayOp::ListenerWireFeedback{epoch,final_action,outcome_seq,action,offset,version,residual,actual}=>ReplayOp::ListenerWireFeedback{epoch:*epoch,final_action:*final_action,outcome_seq:*outcome_seq,action:*action,offset:*offset,version:*version,residual:self.t(residual),actual:self.t(actual)},
             ReplayOp::PortGeometryFeedback{epoch,action,geometry,original,teacher}=>ReplayOp::PortGeometryFeedback{epoch:*epoch,action:*action,geometry:self.geometry(geometry),original:self.t(original),teacher:teacher.as_ref().map(|p|self.port_teacher(p))},
-            ReplayOp::ProposalCertificateFeedback{epoch,action,binding,certified,subsets,boundaries}=>ReplayOp::ProposalCertificateFeedback{epoch:*epoch,action:*action,binding:self.teacher(binding),certified:certified.clone(),subsets:subsets.clone(),boundaries:boundaries.clone()},
+            ReplayOp::ProposalCertificateFeedback{epoch,action,binding,certified,subsets,boundaries,external_boundaries,direct}=>ReplayOp::ProposalCertificateFeedback{epoch:*epoch,action:*action,binding:self.teacher(binding),certified:certified.clone(),subsets:subsets.clone(),boundaries:boundaries.clone(),external_boundaries:external_boundaries.clone(),direct:direct.as_ref().map(|p|self.same_h(p))},
             ReplayOp::Think{decision,duration,origin,write,sampled}=>ReplayOp::Think{decision:*decision,duration:*duration,origin:match origin{WorkPolicy::Explicit=>WorkPolicy::Explicit,WorkPolicy::NativeThought{sampled}=>WorkPolicy::NativeThought{sampled:*sampled},WorkPolicy::Observation(p)=>WorkPolicy::Observation(self.policy(p))},write:*write,sampled:*sampled},
             ReplayOp::ObservationWait{decision,policy}=>ReplayOp::ObservationWait{decision:*decision,policy:self.policy(policy)},
             ReplayOp::ThoughtWait{decision,duration,sampled}=>ReplayOp::ThoughtWait{decision:*decision,duration:*duration,sampled:*sampled},
@@ -226,7 +229,7 @@ impl FactStorage {
     }
     fn receipt(r:&OutcomeReceipt)->OutcomeReceipt{OutcomeReceipt{decision_id:r.decision_id,event_seq:r.event_seq,actual_loss:r.actual_loss}}
     fn outcome(&self,o:&ActualOutcome)->ActualOutcome{
-        ActualOutcome{echo_cv_protocol:o.echo_cv_protocol,action:o.action,event_seq:o.event_seq,loss:o.loss,physical_policy_loss:o.physical_policy_loss,correction:o.correction,task_source:o.task_source,
+        ActualOutcome{extent:o.extent.clone(),echo_cv_protocol:o.echo_cv_protocol,action:o.action,event_seq:o.event_seq,loss:o.loss,physical_policy_loss:o.physical_policy_loss,correction:o.correction,task_source:o.task_source,
             credit_receipts:o.credit_receipts.iter().map(Self::receipt).collect(),prediction_receipt:Self::receipt(&o.prediction_receipt),epoch:o.epoch,baseline:o.baseline,baseline_count:o.baseline_count,
             observed:self.opt(&o.observed),matched_complete_prediction:o.matched_complete_prediction,natural_retention_fact:o.natural_retention_fact,
             continuation_risk_receipts:o.continuation_risk_receipts.iter().map(Self::receipt).collect(),risk_slot_bound:o.risk_slot_bound,sequential_risk:o.sequential_risk,terminal_preference_receipts:o.terminal_preference_receipts.clone()}
@@ -297,4 +300,162 @@ impl Session {
         self.require_closed_fact_storage()?;
         Ok(FactStorage::new(device).session(self,true))
     }
+}
+
+// Shadow candidate: host-only packing can run on one worker while the
+// main CUDA thread replays the preceding immutable factual tile.
+// This does not issue CUDA work from the worker (tch 0.26 stream/event
+// ownership has not been established), and never moves model parameters.
+type FactSlabKey=(usize,u64,usize,String);
+fn fact_row_keys(rows:&[&Session])->Vec<FactSlabKey>{
+    rows.iter().map(|r|(*r as *const Session as usize,r.epoch,r.replay_ops.len(),r.history_sha256.clone())).collect()
+}
+struct HostFactSlab { values:Tensor, spans:Vec<(usize,i64,i64)> }
+struct HostReplayPacking {
+    keys:Vec<FactSlabKey>,
+    source:Vec<Tensor>,
+    slabs:Vec<HostFactSlab>,
+    bytes:usize,
+}
+impl HostReplayPacking {
+    fn collect(rows:&[&Session])->R<(Vec<FactSlabKey>,Vec<Tensor>,usize)>{
+        let mut collect=FactStorage::new(Device::Cpu);
+        *collect.pass.get_mut()=TensorPass::Collect(Vec::new());
+        for row in rows{
+            row.require_closed_fact_storage()?;
+            drop(collect.session(row,true));
+        }
+        let source=match std::mem::replace(collect.pass.get_mut(),TensorPass::Direct){
+            TensorPass::Collect(v)=>v,_=>return Err("missing replay-only host collection pass".into())
+        };
+        let mut bytes=0usize;
+        for t in &source{
+            if t.device()!=Device::Cpu{return Err("CPU pack worker requires closed facts already on host".into())}
+            bytes=bytes.checked_add(t.numel().checked_mul(t.kind().elt_size_in_bytes()).ok_or("host fact bytes overflow")?).ok_or("host fact bytes overflow")?;
+        }
+        Ok((fact_row_keys(rows),source,bytes))
+    }
+    fn pack(keys:Vec<FactSlabKey>,source:Vec<Tensor>,bytes:usize)->R<Self>{
+        const LIMIT:usize=64*1024*1024;
+        // Real detached CPU Tensor handles only. Session, Model, Arc<RefCell>,
+        // optimizer, event tape mutation and CUDA are never passed to worker.
+        tch::no_grad(||->R<Self>{
+            let mut groups:Vec<(Kind,Vec<usize>)>=Vec::new();
+            for (i,t) in source.iter().enumerate(){
+                if t.numel()==0{continue}
+                if let Some(j)=groups.iter().position(|(k,_)|*k==t.kind()){groups[j].1.push(i)}else{groups.push((t.kind(),vec![i]))}
+            }
+            let mut slabs=Vec::new();
+            for (kind,indices) in groups{
+                let mut start=0;
+                while start<indices.len(){
+                    let mut end=start;let mut total=0usize;
+                    while end<indices.len(){
+                        let b=source[indices[end]].numel().checked_mul(kind.elt_size_in_bytes()).ok_or("host fact bytes overflow")?;
+                        if end>start&&total.saturating_add(b)>LIMIT{break}
+                        total=total.checked_add(b).ok_or("host fact bytes overflow")?;end+=1;
+                    }
+                    let ix=&indices[start..end];let mut spans=Vec::with_capacity(ix.len());let mut offset=0_i64;
+                    let flat=ix.iter().map(|&i|source[i].f_reshape([-1]).map_err(|e|e.to_string())).collect::<R<Vec<_>>>()?;
+                    for &i in ix{
+                        let n=i64::try_from(source[i].numel()).map_err(|_|"host fact span overflow")?;
+                        spans.push((i,offset,n));offset=offset.checked_add(n).ok_or("host fact span overflow")?;
+                    }
+                    let values=if flat.len()==1{flat[0].shallow_clone()}else{Tensor::f_cat(&flat,0).map_err(|e|e.to_string())?};
+                    if values.numel() as i64!=offset{return Err("host fact span accounting mismatch".into())}
+                    slabs.push(HostFactSlab{values,spans});start=end;
+                }
+            }
+            Ok(Self{keys,source,slabs,bytes})
+        })
+    }
+    fn materialize(&self,rows:&[&Session],device:Device)->R<Vec<Session>>{
+        if self.keys!=fact_row_keys(rows){return Err("host replay cache is from a different actual closed history".into())}
+        for r in rows{r.require_closed_fact_storage()?}
+        let mut outputs:Vec<Option<Tensor>>=(0..self.source.len()).map(|_|None).collect();
+        for (i,t) in self.source.iter().enumerate(){
+            if t.numel()==0{outputs[i]=Some(Tensor::f_empty(t.size(),(t.kind(),device)).map_err(|e|e.to_string())?)}
+        }
+        // Synchronous materialization on caller's CUDA stream, once per slab.
+        // CUDA tensor slices are disjoint exact logical views of immutable facts.
+        for slab in &self.slabs{
+            let dst=slab.values.f_to_device(device).map_err(|e|e.to_string())?;
+            for &(i,offset,n) in &slab.spans{
+                if outputs[i].is_some(){return Err("host replay duplicate tensor span".into())}
+                outputs[i]=Some(dst.f_narrow(0,offset,n).map_err(|e|e.to_string())?.f_reshape(self.source[i].size()).map_err(|e|e.to_string())?);
+            }
+        }
+        let mut restore=FactStorage::new(device);
+        *restore.pass.get_mut()=TensorPass::Restore{inputs:self.source.iter().map(Tensor::shallow_clone).collect(),outputs,next:0,mismatch:false};
+        let result=rows.iter().map(|r|restore.session(r,true)).collect::<Vec<_>>();
+        match restore.pass.get_mut(){
+            TensorPass::Restore{inputs,outputs,next,mismatch} if !*mismatch&&*next==inputs.len()&&outputs.iter().all(Option::is_none)=>Ok(result),
+            _=>Err("host replay cache traversal mismatch; original facts unchanged".into())
+        }
+    }
+}
+struct PendingHostReplay { key:(usize,usize),bytes:usize,worker: std::thread::JoinHandle<R<HostReplayPacking>> }
+/// One immutable actual learning-window cache; caller explicitly drops it
+/// before the next external behavior/optimizer epoch. Cache keys are active
+/// row index intervals, not task IDs, predictions, or source content guesses.
+pub(super) struct ReplayFactPipeline {
+    cache:BTreeMap<(usize,usize),HostReplayPacking>,
+    lru:std::collections::VecDeque<(usize,usize)>,
+    pending:Option<PendingHostReplay>,
+    limit:usize, bytes:usize,
+    pub cached_hits:usize,pub worker_builds:usize,pub synchronous_builds:usize,
+}
+impl ReplayFactPipeline {
+    pub(super) fn new(limit:usize)->Self{Self{cache:BTreeMap::new(),lru:std::collections::VecDeque::new(),pending:None,limit,bytes:0,cached_hits:0,worker_builds:0,synchronous_builds:0}}
+    fn evict_for(&mut self,n:usize){
+        while self.bytes.saturating_add(n)>self.limit&&!self.lru.is_empty(){
+            if let Some(old)=self.lru.pop_front(){if let Some(x)=self.cache.remove(&old){self.bytes=self.bytes.saturating_sub(x.bytes);}}
+        }
+    }
+    fn touch(&mut self,k:(usize,usize)){self.lru.retain(|old|*old!=k);self.lru.push_back(k);}
+    fn finish_pending(&mut self)->R<Option<((usize,usize),HostReplayPacking)>>{
+        let Some(p)=self.pending.take()else{return Ok(None)};
+        let packed=p.worker.join().map_err(|_|"host factual pack worker panicked")??;
+        if packed.bytes!=p.bytes{return Err("host factual pack worker byte accounting mismatch".into())}
+        Ok(Some((p.key,packed)))
+    }
+    fn retain(&mut self,k:(usize,usize),packed:HostReplayPacking){
+        if packed.bytes>self.limit{return}
+        self.evict_for(packed.bytes);
+        if let Some(old)=self.cache.insert(k,packed){self.bytes=self.bytes.saturating_sub(old.bytes)}
+        self.bytes+=self.cache[&k].bytes;self.touch(k);
+    }
+    /// Start one CPU packing operation ahead of native work. Rows are
+    /// already actual closed factual storage; no model forward runs here.
+    pub(super) fn prefetch(&mut self,key:(usize,usize),rows:&[&Session])->R<()>{
+        if self.cache.contains_key(&key)||self.pending.as_ref().is_some_and(|p|p.key==key){return Ok(())}
+        if self.pending.is_some(){return Err("host fact double buffer already has pending tile".into())}
+        let (keys,source,bytes)=HostReplayPacking::collect(rows)?;
+        self.evict_for(bytes);
+        let worker=std::thread::spawn(move||HostReplayPacking::pack(keys,source,bytes));
+        self.pending=Some(PendingHostReplay{key,bytes,worker});self.worker_builds+=1;Ok(())
+    }
+    pub(super) fn materialize(&mut self,key:(usize,usize),rows:&[&Session],device:Device)->R<Vec<Session>>{
+        if let Some(c)=self.cache.get(&key){
+            let r=c.materialize(rows,device)?;self.cached_hits+=1;self.touch(key);return Ok(r)
+        }
+        if let Some((k,p))=self.finish_pending()?{
+            if k==key{let r=p.materialize(rows,device)?;self.retain(k,p);return Ok(r)}
+            self.retain(k,p);
+        }
+        let (keys,source,bytes)=HostReplayPacking::collect(rows)?;
+        self.evict_for(bytes);self.synchronous_builds+=1;
+        let packed=HostReplayPacking::pack(keys,source,bytes)?;
+        let r=packed.materialize(rows,device)?;self.retain(key,packed);Ok(r)
+    }
+    /// Explicit phase closure: there must be no unused worker referring
+    /// to an actual window after the caller replaces its history.
+    pub(super) fn flush(&mut self)->R<()> {
+        if let Some((k,p))=self.finish_pending()?{self.retain(k,p)}
+        Ok(())
+    }
+    pub(super) fn cached_bytes(&self)->usize{self.bytes}
+}
+impl Drop for ReplayFactPipeline {
+    fn drop(&mut self){if let Some(p)=self.pending.take(){let _=p.worker.join();}}
 }

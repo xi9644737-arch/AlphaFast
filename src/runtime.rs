@@ -49,6 +49,9 @@ pub enum EventKind {
     ActualListenerWireFeedback{final_action:Id,outcome_seq:u64,action:Id,offset:u64,version:u64,pairs:usize,signed_residual:Vec<f64>,residual_square_sum:f64},
     ActualWireDifference { source:Id,action:Id,global_pairs:Vec<u64>,actual_projection:Vec<f64>,teacher_projection:Vec<f64>,signed_residual:Vec<f64>,quantization_bound:f64,trainable:bool },
     EchoTeacherBound { source:Id,input_offset:u64,output_offset:u64,prior_measurements:usize,wire_fragments:usize },
+    ActualEchoProjectionOwner{source:Id,action:Id,opportunity:Id,proposal_seq:u64,scratch:bool,decisions:Vec<Id>,observed_pairs:usize,effective_rank:f64,version:u64},
+    ActualEchoExtentFeedback{action:Id,outcome_seq:u64,output_start:u64,actual_pairs:u64,target_pairs:u64,target_nbits:usize,version:u64,terminal:Vec<(Id,u64,f64)>},
+    ActualEchoExtentBoundaryOwner{action:Id,opportunity:Id,output_start:u64,target_nbits:usize,version:u64,boundaries:Vec<usize>},
     ActualProposalCertificateOwner{source:Id,action:Id,proposal_seq:u64,nonintervention:bool,local_pairs:Vec<usize>,boundaries:Vec<usize>,proof_decisions:Vec<Id>,#[serde(default)] opportunity:u64,#[serde(default)] correction:bool,#[serde(default)] complete:bool,#[serde(default)] scratch:bool,#[serde(default)] version:u64,#[serde(default)] subset_sizes:Vec<usize>},
     RelativeTeacherEvidence {source:Id,decision:Id,version:u64,grouping:usize,local_pairs:Vec<usize>,canonical_values:Vec<f64>,contradictions:usize},
     AcquiredPhysicalSubsets {source:Id,decision:Id,version:u64,local_pairs:Vec<usize>,before:Vec<usize>,after:Vec<usize>},
@@ -130,7 +133,8 @@ struct CertifiedPair {local:usize,value:[f64;2],grid:[i64;2]}
 /// measurement. Members are possible grid points, never selected truth.
 #[derive(Clone)]
 struct AcquiredSubset {local:usize,previous:usize,members:Vec<usize>}
-struct JointCertificateProof{binding:Arc<EchoTeacher>,subsets:Vec<AcquiredSubset>,certified:Vec<CertifiedPair>,boundaries:Vec<(usize,bool)>}
+struct SameHProjection{owners:Vec<Id>,local:Vec<i64>,operator:Tensor,values:Tensor,bound:Tensor,weight:Tensor,rank:f64,slots:usize}
+struct JointCertificateProof{binding:Arc<EchoTeacher>,subsets:Vec<AcquiredSubset>,certified:Vec<CertifiedPair>,boundaries:Vec<(usize,bool)>,external_boundaries:Vec<(usize,bool)>,direct:Option<SameHProjection>}
 #[derive(Default)]
 struct CertificateOwners{pairs:BTreeMap<usize,Id>,boundary:BTreeMap<usize,Id>,boundary_first:BTreeMap<usize,(Id,bool)>,withdrawn:BTreeSet<usize>}
 struct EchoTeacher {owners:Arc<std::cell::RefCell<CertificateOwners>>,source:Id,input_offset:u64,output_offset:u64,version:u64,delta:Tensor,input_angles:Tensor,output_angles:Tensor,amplitude:Tensor,grouping:usize,remaining:std::cell::RefCell<BTreeMap<usize,BTreeSet<usize>>>,codec:PhysicalCodec,radius:f64,expected_digest:Option<Vec<u8>>,forecast_elapsed:Option<f64>,boundary:std::cell::Cell<Option<PhysicalBoundary>>,complete:std::cell::Cell<bool>,wire:Vec<WireTeacher>,legacy:Option<Id>,prior_measures:BTreeMap<Id,BTreeSet<Id>>}
@@ -191,11 +195,15 @@ pub struct Prediction {
     pub natural_risk:Tensor, pub action_risk:Tensor, pub external:Tensor, pub selected_external:Tensor, pub intervenes:bool, pub forecast_state:Tensor, pub motor_intent:Tensor, pub drive_slots:usize, pub drive_pair_offset:u64,
 }
 struct Actual { first_seq:u64, last_seq:u64, credit_end:usize, nonintervention:bool, complete:bool, ended:bool, interrupted:bool }
-pub struct ActualOutcome { pub echo_cv_protocol:bool,pub action:Id, pub event_seq:u64, pub loss:f64, pub physical_policy_loss:Option<f64>, pub correction:bool, pub task_source:Option<Id>, pub credit_receipts:Vec<OutcomeReceipt>, pub prediction_receipt:OutcomeReceipt, pub epoch:u64, pub baseline:Option<f64>, pub baseline_count:usize, pub observed:Option<Tensor>, pub matched_complete_prediction:bool, pub natural_retention_fact:Option<f64>, pub continuation_risk_receipts:Vec<OutcomeReceipt>, pub risk_slot_bound:Option<usize>, pub sequential_risk:bool, pub terminal_preference_receipts:Vec<TerminalPreferenceReceipt> }
+pub struct ActualOutcome { pub extent:Option<EchoExtentFact>,pub echo_cv_protocol:bool,pub action:Id, pub event_seq:u64, pub loss:f64, pub physical_policy_loss:Option<f64>, pub correction:bool, pub task_source:Option<Id>, pub credit_receipts:Vec<OutcomeReceipt>, pub prediction_receipt:OutcomeReceipt, pub epoch:u64, pub baseline:Option<f64>, pub baseline_count:usize, pub observed:Option<Tensor>, pub matched_complete_prediction:bool, pub natural_retention_fact:Option<f64>, pub continuation_risk_receipts:Vec<OutcomeReceipt>, pub risk_slot_bound:Option<usize>, pub sequential_risk:bool, pub terminal_preference_receipts:Vec<TerminalPreferenceReceipt> }
 #[derive(Clone,Copy,Debug)]
 struct TerminalPreferenceAnchor{decision:Id,decision_seq:u64,baseline:f64,slots:usize,phase:u8,trial_start:u64}
 #[derive(Clone,Copy,Debug)]
 pub struct TerminalPreferenceReceipt{pub decision:Id,pub decision_seq:u64,pub outcome_seq:u64,pub baseline:f64,pub target:f64,pub delta:f64,pub slots:usize,pub phase:u8}
+#[derive(Clone,Debug)]
+pub struct EchoExtentFact{output_start:u64,actual_pairs:u64,target_pairs:u64,target_nbits:usize,version:u64,terminal:Vec<EchoExtentTerminal>}
+#[derive(Clone,Copy,Debug)]
+struct EchoExtentTerminal{decision:Id,decision_seq:u64,delivered:u64,delta:f64}
 impl ActualOutcome{
     fn policy_loss(&self)->f64{self.physical_policy_loss.unwrap_or(self.loss)}
     fn policy_category(&self)->usize{self.physical_policy_loss.is_some() as usize}
@@ -226,7 +234,7 @@ enum ReplayOp {
     EchoWireFeedback{decision:Id,measurement:Measurement,binding:Arc<EchoTeacher>,append:bool},
     ListenerWireFeedback{epoch:u64,final_action:Id,outcome_seq:u64,action:Id,offset:u64,version:u64,residual:Tensor,actual:Tensor},
     PortGeometryFeedback{epoch:u64,action:Id,geometry:PortGeometry,original:Tensor,teacher:Option<PortTeacher>},
-    ProposalCertificateFeedback{epoch:u64,action:Id,binding:Arc<EchoTeacher>,certified:Vec<CertifiedPair>,subsets:Vec<AcquiredSubset>,boundaries:Vec<(usize,bool)>},
+    ProposalCertificateFeedback{epoch:u64,action:Id,binding:Arc<EchoTeacher>,certified:Vec<CertifiedPair>,subsets:Vec<AcquiredSubset>,boundaries:Vec<(usize,bool)>,external_boundaries:Vec<(usize,bool)>,direct:Option<SameHProjection>},
     Think{decision:Id,duration:f64,origin:WorkPolicy,write:bool,sampled:bool},
     ObservationWait{decision:Id,policy:ObservationPolicy},
     ThoughtWait{decision:Id,duration:f64,sampled:bool},
@@ -256,7 +264,7 @@ impl ReplayPrediction{fn signal(&self,model:&Model,slots:usize)->R<Tensor>{let m
 }
 struct ReplayMeasure { epoch:u64, decision:Id,pair_scores:Option<[Option<(Tensor,f64)>;5]>, relative_teacher:Vec<RelativeExample>, certified_likelihood:Option<(Tensor,f64)>, certified_risk_bound:Option<(Tensor,f64)>, complete_boundary:Option<(Tensor,f64)>, complete_expression:Option<(Tensor,f64)>, expression_risk_bound:Option<(Tensor,f64)>, verified_decision:Option<(Tensor,f64)>, predicted:Option<Tensor>, actual:Tensor, valid:Tensor, post_prediction:Tensor, originating_forecast:Option<Tensor>, demo_projection:Option<Tensor>, demo_actual:Option<Tensor>, wire_correction:Option<(Tensor,f64)>, extra_echo:Vec<(Option<(Tensor,Tensor,Tensor,f64)>,Option<(Tensor,f64)>,Option<(Tensor,f64)>)>, teacher_rehearsal:Option<(Tensor,f64)>, rehearsal_boundary:Option<(Tensor,f64)>, boundary_loss:Option<(Tensor,f64)>, teacher_projection:Option<Tensor>, teacher_mask:Option<Tensor>, teacher_actual:Option<Tensor>, teacher_quantization_bound:f64, teacher_boundary:Option<(Tensor,f64)>, quantization_bound:f64 }
 struct PortReplay {action:Id,epoch:u64,distance:Tensor,count:f64,lost_legal:Tensor,legal_count:f64,keep_boundary:Option<(Tensor,f64)>,target:Option<(Tensor,f64)>,intent_mass:Option<(Tensor,f64)>,intent_risk_bound:Option<(Tensor,f64)>,boundary:Option<(Tensor,f64)>}
-struct ProposalCertificateReplay {action:Id,epoch:u64,relative:Vec<RelativeExample>,mass:Option<(Tensor,f64)>,risk:Option<(Tensor,f64)>,boundary:Option<(Tensor,f64)>}
+struct ProposalCertificateReplay {action:Id,epoch:u64,relative:Vec<RelativeExample>,mass:Option<(Tensor,f64)>,risk:Option<(Tensor,f64)>,boundary:Option<(Tensor,f64)>,direct:Option<(Tensor,f64,Vec<Id>)>}
 type ListenerWireKey=(Id,u64,u64);
 struct ListenerWireReplay{epoch:u64,key:ListenerWireKey,wave:Tensor,residual:Tensor,actual:Tensor}
 fn listener_wire_coverage(ops:&[ReplayOp])->BTreeSet<ListenerWireKey>{
@@ -509,16 +517,67 @@ fn proposal_certificate_slots(model:&Model,e:&EchoTeacher,cert:&[CertifiedPair],
     let grouping=model.physical_grouping()?;let n=cert.iter().map(|p|p.local+1).chain(edges.iter().map(|(b,_)|(8*b+2*grouping-1)/(2*grouping))).max().unwrap_or(0);
     Ok(fallback.max((e.output_offset as usize%DEVICE_PAIRS+n+DEVICE_PAIRS-1)/DEVICE_PAIRS).max(1))
 }
+fn joint_verified_boundaries<'a>(acquired:&'a[(usize,bool)],external:&'a[(usize,bool)])->R<&'a[(usize,bool)]>{
+    if external.is_empty(){return Ok(acquired)}
+    if acquired.iter().any(|(i,go)|external.get(i.saturating_sub(1))!=Some(&(*i,*go))){return Err("actual acquired and factual listener extent contradict".into())}
+    Ok(external)
+}
 fn joint_certificate_slots(model:&Model,e:&EchoTeacher,subsets:&[AcquiredSubset],edges:&[(usize,bool)],fallback:usize)->R<usize>{
     let grouping=model.physical_grouping()?;let n=subsets.iter().map(|p|p.local+1).chain(edges.iter().map(|(b,_)|(8*b+2*grouping-1)/(2*grouping))).max().unwrap_or(0);
     Ok(fallback.max((e.output_offset as usize%DEVICE_PAIRS+n+DEVICE_PAIRS-1)/DEVICE_PAIRS).max(1))
 }
-fn joint_certificate_terms(model:&Model,arena:&mut Option<(&mut EvidenceArena,usize)>,p:&mut ProposalCertificateReplay,signal:&Tensor,e:&EchoTeacher,subsets:&[AcquiredSubset],boundaries:&[(usize,bool)],h:&Tensor)->R<()>{
-    if let Some((local,counts,target))=subset_targets(e,subsets,h)?{
-        if let Some((a,row))=arena.as_mut(){a.subsets.push(AcquiredSubsetJob{row:*row,id:p.action,proposal:true,signal:signal.shallow_clone(),offset:e.output_offset as usize,local,counts,target,radius:e.radius});}
+/// Factual linear projection directions before one H. Per local physical
+/// pair leverage shares exactly one unit of weight per independent rank.
+fn same_h_projection(e:&EchoTeacher,past:&[(Id,Measurement)],proofs:&BTreeSet<Id>,withdrawn:&BTreeSet<usize>)->R<Option<SameHProjection>>{
+    let dev=e.delta.device();let kind=Kind::Double;let mut owners=Vec::new();let mut local=Vec::new();let mut vals=Vec::new();let mut ops=Vec::new();let mut bounds=Vec::new();
+    for (id,m) in past.iter().filter(|(id,_)|proofs.contains(id)){
+        let selected=m.pairs.local_pairs.iter().enumerate().filter_map(|(i,&j)|(!withdrawn.contains(&j)&&m.pairs.versions.get(i)==Some(&e.version)).then_some((i as i64,j as i64))).collect::<Vec<_>>();
+        if selected.is_empty(){continue}
+        let n=selected.len() as i64;let ri=Tensor::from_slice(&selected.iter().map(|x|x.0).collect::<Vec<_>>()).to_device(dev);
+        let li=Tensor::from_slice(&selected.iter().map(|x|x.1).collect::<Vec<_>>()).to_device(dev);
+        let a=e.delta.index_select(0,&li).to_kind(kind);let c=a.cos();let t=a.sin();
+        let back=Tensor::stack(&[Tensor::stack(&[c.shallow_clone(),t.shallow_clone()],1),Tensor::stack(&[-&t,c],1)],1);
+        let project=if let Some(phase)=m.pairs.phase.as_ref(){let a=phase.index_select(0,&ri).to_kind(kind);let u=Tensor::stack(&[a.cos(),a.sin()],1);u.unsqueeze(2)*u.unsqueeze(1)}else{Tensor::eye(2,(kind,dev)).unsqueeze(0).expand([n,2,2],true)};
+        let mask=m.pairs.valid.index_select(0,&ri).to_kind(kind);
+        let op=project.bmm(&back)*mask.unsqueeze(-1);
+        vals.push(m.pairs.values.index_select(0,&ri).to_kind(kind));ops.push(op);owners.push(*id);
+        local.extend(selected.iter().map(|x|x.1));bounds.extend(std::iter::repeat_n(m.quantization_bound,n as usize));
+    }
+    if local.is_empty(){return Ok(None)}
+    let operator=Tensor::cat(&ops,0);let values=Tensor::cat(&vals,0);let rows=operator.reshape([-1,2]);
+    let ix=Tensor::from_slice(&local).to_device(dev).reshape([-1,1]).expand([-1,2],true).reshape([-1]);
+    let count=e.delta.numel() as i64;let gram=Tensor::zeros([count,4],(kind,dev)).index_add(0,&ix,&(rows.unsqueeze(2)*rows.unsqueeze(1)).reshape([-1,4])).reshape([count,2,2]);
+    let a=gram.select(1,0).select(1,0);let b=gram.select(1,0).select(1,1);let c=gram.select(1,1).select(1,1);
+    let trace=&a+&c;let det=&a*&c-b.square();
+    let rank2=det.gt_tensor(&(trace.square()*64.*f64::EPSILON));let positive=trace.gt(0.);
+    // Numerical rank is not a claim of uniquely observable lattice value.
+    let det_safe=det.where_self(&rank2,&Tensor::ones_like(&det));
+    let inv2=Tensor::stack(&[Tensor::stack(&[c.shallow_clone(),-&b],1),Tensor::stack(&[-&b,a.shallow_clone()],1)],1)/det_safe.reshape([-1,1,1]);
+    let trace_safe=trace.where_self(&positive,&Tensor::ones_like(&trace));let inv1=&gram/trace_safe.square().reshape([-1,1,1]);
+    let inverse=inv2.where_self(&rank2.reshape([-1,1,1]),&inv1);
+    let raw=(rows.unsqueeze(1).bmm(&inverse.index_select(0,&ix)).squeeze_dim(1)*&rows).sum_dim_intlist(&[1i64][..],false,kind);
+    if raw.isfinite().all().int64_value(&[])!=1||raw.lt(-1e-7).logical_or(&raw.gt(1.+1e-7)).any().int64_value(&[])!=0{return Err("actual projection leverage invalid".into())}
+    let rank=(positive.to_kind(kind)+rank2.to_kind(kind)).sum(kind).double_value(&[]);
+    if rank<=0.{return Ok(None)}
+    let slots=((e.output_offset as usize%DEVICE_PAIRS+1+*local.iter().max().unwrap() as usize+DEVICE_PAIRS-1)/DEVICE_PAIRS).max(1);
+    Ok(Some(SameHProjection{owners,local,operator:operator.detach(),values:values.detach(),bound:Tensor::from_slice(&bounds).to_device(dev).reshape([-1,1]),weight:raw.clamp(0.,1.).reshape([-1,2]).detach(),rank,slots}))
+}
+fn same_h_projection_loss(signal:&Tensor,e:&EchoTeacher,p:&SameHProjection)->R<(Tensor,f64,Vec<Id>)>{
+    let first=2*(e.output_offset as usize%DEVICE_PAIRS);let capacity=signal.size()[1] as usize*48-first;
+    if p.local.iter().any(|&j|j<0||j as usize>=capacity/2){return Err("same-H actual projection exceeds physical output extent".into())}
+    let raw=signal.squeeze_dim(0).narrow(1,48,48).flatten(0,-1).narrow(0,first as i64,capacity as i64).tanh().reshape([-1,2]);
+    let y=raw.index_select(0,&Tensor::from_slice(&p.local).to_device(signal.device())).to_kind(Kind::Double);
+    let predicted=p.operator.bmm(&y.unsqueeze(-1)).squeeze_dim(-1);
+    let loss=(((predicted-&p.values).abs()-&p.bound).clamp_min(0.).square()*&p.weight).sum(Kind::Double);
+    Ok((loss,p.rank,p.owners.clone()))
+}
+fn joint_certificate_terms(model:&Model,arena:&mut Option<(&mut EvidenceArena,usize)>,p:&mut ProposalCertificateReplay,signal:&Tensor,e:&EchoTeacher,subsets:&[AcquiredSubset],boundaries:&[(usize,bool)],intent:&Tensor,direct:Option<&SameHProjection>)->R<()>{
+    if let Some((local,counts,target))=subset_targets(e,subsets,intent)?{
+        if let Some((a,row))=arena.as_mut(){a.subsets.push(AcquiredSubsetJob{row:*row,id:p.action,epoch:p.epoch,proposal:true,intent:intent.detach(),signal:signal.shallow_clone(),offset:e.output_offset as usize,local,counts,target,radius:e.radius});}
         else{p.mass=Some(model.acquired_subset_nll_batch(&[signal],&[e.output_offset as usize],&[local],&[counts],&[target],&[e.radius])?.pop().ok_or("missing actual joint mass")?);}
     }
     if !boundaries.is_empty(){p.boundary=replay_boundary(model,arena,p.action,BoundaryKind::PriorPort,signal,e.output_offset as usize,boundaries.to_vec())?;}
+    if let Some(d)=direct{p.direct=Some(same_h_projection_loss(signal,e,d)?);}
     Ok(())
 }
 fn relative_examples(model:&Model,signal:&Tensor,e:&EchoTeacher,slots:usize,certified:&[CertifiedPair],score:bool)->R<(Vec<RelativeExample>,Option<(Tensor,f64)>,Option<(Tensor,f64)>)>{
@@ -698,7 +757,7 @@ impl ReplayPlan{
         for o in outcomes{
             if o.matched_complete_prediction{plan.prediction.insert(o.prediction_receipt.decision_id);}
             plan.prediction.extend(o.continuation_risk_receipts.iter().map(|r|r.decision_id));
-            plan.credit.extend(o.terminal_preference_receipts.iter().map(|r|r.decision));
+            plan.credit.extend(o.terminal_preference_receipts.iter().map(|r|r.decision));if let Some(e)=&o.extent{plan.credit.extend(e.terminal.iter().map(|r|r.decision));}
             if o.epoch==row.epoch&&o.policy_loss()!=o.baseline.or(fallback[o.policy_category()]).unwrap_or(0.){plan.credit.extend(o.credit_receipts.iter().map(|c|c.decision_id));}
         }
         for m in &row.measurements{if m.epoch==row.epoch&&m.prediction_epoch==row.epoch&&(m.info_weight>0.||m.acquisition_coefficient.is_some_and(|x|x!=0.)||m.expression_gain.is_some_and(|x|x!=0.)){plan.credit.insert(m.decision);}}
@@ -722,7 +781,7 @@ impl ReplayPlan{
 #[derive(Clone,Copy)]
 enum CertificateKind{Partial,Complete,PriorPort}
 struct CertificateJob{row:usize,id:Id,epoch:u64,source:Id,kind:CertificateKind,intent:Tensor,signal:Tensor,offset:usize,local:Vec<i64>,grid:Vec<[i64;2]>,target:Tensor,radius:f64,boundaries:Vec<(usize,bool)>}
-struct AcquiredSubsetJob{row:usize,id:Id,proposal:bool,signal:Tensor,offset:usize,local:Vec<i64>,counts:Vec<usize>,target:Tensor,radius:f64}
+struct AcquiredSubsetJob{row:usize,id:Id,epoch:u64,proposal:bool,intent:Tensor,signal:Tensor,offset:usize,local:Vec<i64>,counts:Vec<usize>,target:Tensor,radius:f64}
 #[derive(Clone,Copy)]
 enum BoundaryKind{Rehearsal,Teacher,PriorPort,KeepPort}
 struct BoundaryJob{row:usize,id:Id,kind:BoundaryKind,signal:Tensor,offset:usize,boundaries:Vec<(usize,bool)>}
@@ -798,8 +857,15 @@ impl MotorMomentGroup{
     }
 }
 #[derive(Default)]
-struct MotorMomentCollector{groups:BTreeMap<&'static str,MotorMomentGroup>,reconstruction:Vec<Tensor>,unavailable:bool}
+struct MotorMomentCollector{raw_nll:Vec<crate::motor_nll_credit::NllCurvatureBatch>,raw_nll_width:Option<i64>,groups:BTreeMap<&'static str,MotorMomentGroup>,reconstruction:Vec<Tensor>,unavailable:bool}
 impl MotorMomentCollector{
+    fn observe_raw_nll(&mut self,model:&Model,jobs:&[AcquiredSubsetJob],rows:&[&Session])->R<()>{
+        if model.operator_version<20||self.unavailable{return Ok(())}tch::no_grad(||->R<()>{let mut by_slots:BTreeMap<usize,Vec<&AcquiredSubsetJob>>=BTreeMap::new();for j in jobs{if j.epoch==rows[j.row].epoch&&j.counts.contains(&1){by_slots.entry(j.signal.size()[1] as usize).or_default().push(j);}}
+        for(slots,jobs)in by_slots{for part in jobs.chunks(128){let intents=Tensor::cat(&part.iter().map(|j|j.intent.shallow_clone()).collect::<Vec<_>>(),0);let native=model.motor_linear_inputs_batch(&intents,slots,&vec![0;part.len()])?;let reconstructed=model.motor_signal_from_linear_inputs(&native)?;let actual=Tensor::cat(&part.iter().map(|j|j.signal.detach()).collect::<Vec<_>>(),0);let dev=native.device();let width=native.size()[2];let cap=48*slots as i64;let mut fi=Vec::new();let mut raw=Vec::new();let mut shifted=Vec::new();let mut mr=Vec::new();let mut radii=Vec::new();let mut targets=Vec::new();
+        for(i,j)in part.iter().enumerate(){let first=2*(j.offset%24) as i64;let mut at=0i64;for(&p,&count)in j.local.iter().zip(&j.counts){if count==1{targets.push(j.target.get(at).reshape([-1]));for l in 0..2i64{let k=2*p+l;if k<0||k+first>=cap{return Err("actual NLL metric coordinate outside real support".into())}fi.push(i as i64*slots as i64+k/48);raw.push(i as i64*cap+k);shifted.push(i as i64*cap+first+k);mr.push(48+k%48);radii.push(j.radius);}}at+=count as i64;}if at!=j.target.size()[0]{return Err("actual NLL metric target arity mismatch".into())}}
+        if fi.is_empty(){continue}let ix=|v:&[i64]|Tensor::from_slice(v).to_device(dev);let actual_mu=actual.narrow(2,48,48).reshape([-1]).index_select(0,&ix(&shifted)).to_kind(Kind::Double);let local_mu=reconstructed.narrow(2,48,48).reshape([-1]).index_select(0,&ix(&raw)).to_kind(Kind::Double);let err=(&actual_mu-&local_mu).abs().max();if err.double_value(&[])>5e-4{return Err("actual raw NLL metric intent reconstruction discrepancy".into())}self.reconstruction.push(err);let target=Tensor::cat(&targets,0).to_kind(Kind::Double);let radius=Tensor::from_slice(&radii).to_device(dev);let(lo,hi)=crate::field::certified_interval_bounds(&target,&radius);let(h,_ok)=crate::motor_nll_credit::singleton_interval_curvature(&actual_mu,&lo,&hi,&model.motor_scale().to_kind(Kind::Double))?;let x=native.reshape([-1,width]);let n=x.size()[0];let x=Tensor::cat(&[x,Tensor::ones([n,1],(native.kind(),dev))],1);self.raw_nll_width=Some(width+1);self.raw_nll.push(crate::motor_nll_credit::NllCurvatureBatch{inputs:x.detach(),feature_indices:ix(&fi),motor_rows:ix(&mr),weights:h.detach()});}}
+        Ok(())})
+    }
     /// Frozen initial actual replay only. Conditional inner-rectangle
     /// log-surprisal ψ=log1p(−log P) on exactly the real physical support.
     /// Positive location metric h_mu and exact gradient g_mu define
@@ -863,7 +929,7 @@ impl MotorMomentCollector{
         })
     }
     fn finish(self,denominators:&BTreeMap<String,f64>,weights:&BTreeMap<String,f64>)->R<Option<MotorConditionEvidence>>{
-        if self.unavailable{return Ok(None)}let Some(first)=self.groups.values().next()else{return Ok(None)};
+        if self.unavailable{return Ok(None)}if !self.raw_nll.is_empty(){let name="actual_preproposal_certified_intent_mass";let w=*weights.get(name).ok_or("actual singleton metric missing raw joint objective")?;let d=*denominators.get(name).ok_or("actual singleton metric missing full support")?;if !d.is_finite()||d<=0.||!w.is_finite()||w<0.{return Err("actual singleton metric global weight invalid".into())}let dev=self.raw_nll[0].inputs.device();let width=self.raw_nll_width.ok_or("actual raw motor width absent")?;let zero=MotorMomentGroup::new(dev,width);let reconstruction=Tensor::stack(&self.reconstruction,0).max().double_value(&[]);let raw_nll_batches=self.raw_nll.into_iter().map(|mut b|{b.weights=&b.weights*(w/d);b}).collect();return Ok(Some(MotorConditionEvidence{raw_nll_batches,eta_gradient:0.,eta_metric:0.,legacy_physical_u_monitor:0.,curvature_batches:Vec::new(),mass:zero.mass,weighted_x:zero.wx,weighted_e:zero.we,weighted_xe:zero.wxe,weighted_x2:zero.wx2,weighted_grid:zero.wgrid,weighted_grid2:zero.wgrid2,distinct:vec![0;96],raw_reconstruction_error:reconstruction}))}let Some(first)=self.groups.values().next()else{return Ok(None)};
         let mut total=MotorMomentGroup::new(first.mass.device(),first.wx.size()[1]);
         for (name,g) in self.groups{let Some(&w)=weights.get(name)else{continue};let Some(&d)=denominators.get(name)else{return Err("motor moment group missing true denominator".into())};if w==0.{continue}if d<=0.||!d.is_finite(){return Err("invalid actual motor moment denominator".into())}
             let c=w/d;total.mass+=g.mass*c;total.wx+=g.wx*c;total.we+=g.we*c;total.wxe+=g.wxe*c;total.wx2+=g.wx2*c;total.wgrid+=g.wgrid*c;total.wgrid2+=g.wgrid2*c;
@@ -876,7 +942,7 @@ impl MotorMomentCollector{
         let distinct=total.distinct.iter().map(BTreeSet::len).collect::<Vec<_>>();
         let eta_gradient=total.eta_gradient.double_value(&[]);let eta_metric=total.eta_metric.double_value(&[]);let legacy_physical_u_monitor=total.legacy_physical_u.double_value(&[]);
         if !eta_gradient.is_finite()||!eta_metric.is_finite()||eta_metric<0.{return Err("invalid frozen actual interval scale differential".into())}
-        Ok(Some(MotorConditionEvidence{mass:total.mass,weighted_x:total.wx,weighted_e:total.we,weighted_xe:total.wxe,weighted_x2:total.wx2,weighted_grid:total.wgrid,weighted_grid2:total.wgrid2,distinct,raw_reconstruction_error:reconstruction,curvature_batches:total.curvature_batches,eta_gradient,eta_metric,legacy_physical_u_monitor}))
+        Ok(Some(MotorConditionEvidence{raw_nll_batches:Vec::new(),mass:total.mass,weighted_x:total.wx,weighted_e:total.we,weighted_xe:total.wxe,weighted_x2:total.wx2,weighted_grid:total.wgrid,weighted_grid2:total.wgrid2,distinct,raw_reconstruction_error:reconstruction,curvature_batches:total.curvature_batches,eta_gradient,eta_metric,legacy_physical_u_monitor}))
     }
 }
 // Segment actual physical interval-error terms over ragged selected rows.
@@ -1080,13 +1146,11 @@ fn replay_step(model:&Model,cursor:ReplayCursor,op:&ReplayOp,represent_actual_so
                     (target,boundary)
                 }else{(None,None)}}else{(None,None)};
                 for proof in joint_scratch{
-                    let e=&proof.binding;let slots=joint_certificate_slots(model,e,&proof.subsets,&proof.boundaries,1)?;
-                    let signal=if echo_teacher.as_ref().is_some_and(|(b,_)|b.output_offset==e.output_offset)&&teacher_signal.as_ref().is_some_and(|z|z.size()[1] as usize>=slots){teacher_signal.as_ref().unwrap().narrow(1,0,slots as i64)}else{
-                        let intent=if let Some(z)=teacher_intent.as_ref(){z.shallow_clone()}else{model.intent(&working)?.state};model.motor_signal_at_pair(&intent,slots,e.output_offset as usize)?
-                    };
+                    let e=&proof.binding;let edges=joint_verified_boundaries(&proof.boundaries,&proof.external_boundaries)?;let slots=joint_certificate_slots(model,e,&proof.subsets,edges,1)?.max(proof.direct.as_ref().map_or(1,|d|d.slots));
+                    let intent=if let Some(z)=teacher_intent.as_ref(){z.shallow_clone()}else{model.intent(&working)?.state};let signal=if teacher_intent.is_some()&&echo_teacher.as_ref().is_some_and(|(b,_)|b.output_offset==e.output_offset)&&teacher_signal.as_ref().is_some_and(|z|z.size()[1] as usize>=slots){teacher_signal.as_ref().unwrap().narrow(1,0,slots as i64)}else{model.motor_signal_at_pair(&intent,slots,e.output_offset as usize)?};
                     let (relative,_,_)=relative_examples(model,&signal,e,slots,&proof.certified,false)?;
-                    let mut p=ProposalCertificateReplay{action:*decision,epoch:*epoch,relative,mass:None,risk:None,boundary:None};
-                    joint_certificate_terms(model,&mut arena,&mut p,&signal,e,&proof.subsets,&proof.boundaries,&working)?;
+                    let mut p=ProposalCertificateReplay{action:*decision,epoch:*epoch,relative,mass:None,risk:None,boundary:None,direct:None};
+                    joint_certificate_terms(model,&mut arena,&mut p,&signal,e,&proof.subsets,edges,&intent,proof.direct.as_ref())?;
                     proposal_certificates.push(p);
                 }
                 let certified_likelihood=None;let certified_risk_bound=None;let complete_expression=None;let expression_risk_bound=None;let complete_boundary=None;let verified_decision=None;
@@ -1166,15 +1230,15 @@ fn replay_step(model:&Model,cursor:ReplayCursor,op:&ReplayOp,represent_actual_so
                 }
                 port_geometry.push(PortReplay{action:*action,epoch:*epoch,distance,count,lost_legal:lost,legal_count,keep_boundary,target,intent_mass,intent_risk_bound,boundary});
             }
-            ReplayOp::ProposalCertificateFeedback{epoch,action,binding,certified,subsets,boundaries}=>{
+            ReplayOp::ProposalCertificateFeedback{epoch,action,binding,certified,subsets,boundaries,external_boundaries,direct}=>{
                 if !port_only{
                     let e=binding;
                     let (intent,drive)=if let Some(p)=predictions.get(action){(&p.motor_intent,&p.drive)}else{let (i,d)=port_motor.get(action).ok_or("actual certificate proposal missing original intent")?;(i,d)};
-                    let slots=joint_certificate_slots(model,e,subsets,boundaries,drive.slots)?;
+                    let edges=joint_verified_boundaries(boundaries,external_boundaries)?;let slots=joint_certificate_slots(model,e,subsets,edges,drive.slots)?.max(direct.as_ref().map_or(1,|d|d.slots));
                     let signal=match ready{ReplayReady::ProposalCertificateSignal(s)=>s,_=>model.motor_signal_at_pair(intent,slots,e.output_offset as usize)?};
                     let (relative,_,_)=relative_examples(model,&signal,e,slots,certified,false)?;
-                    let mut p=ProposalCertificateReplay{action:*action,epoch:*epoch,relative,mass:None,risk:None,boundary:None};
-                    joint_certificate_terms(model,&mut arena,&mut p,&signal,e,subsets,boundaries,&working)?;
+                    let mut p=ProposalCertificateReplay{action:*action,epoch:*epoch,relative,mass:None,risk:None,boundary:None,direct:None};
+                    joint_certificate_terms(model,&mut arena,&mut p,&signal,e,subsets,edges,intent,direct.as_ref())?;
                     proposal_certificates.push(p);
                 }
             }
@@ -1339,9 +1403,7 @@ fn replay_batch_scheduled(model:&Model,rows:&[&Session],represent:bool,plans:Opt
                         chosen.push(j);before.push(pre);intents.push(intent);drives.push(drive);elapsed.push(*e);need_lp.push((nc,*intervenes));
                     }}
                     if !chosen.is_empty(){
-                        let forecast=model.forecast_action_batch_with_projection(&Tensor::cat(&before,0),&intents,&drives,&elapsed,projection.as_ref())?;
-                        let forecast_refs=forecast.iter().collect::<Vec<_>>();let logits=model.intervention_logits_batch(&forecast_refs);
-                        let mut lps=(0..chosen.len()).map(|_|None).collect::<Vec<Option<ProposalDensity>>>();
+                        let mut selected=(0..chosen.len()).map(|_|None).collect::<Vec<Option<Forecast>>>();let mut density_facts=(0..chosen.len()).map(|_|None).collect::<Vec<Option<(DriveDensity,Tensor)>>>();
                         let needed=need_lp.iter().enumerate().filter_map(|(i,&(nc,_))|nc.then_some(i)).collect::<Vec<_>>();
                         let mut slots:BTreeMap<usize,Vec<usize>>=BTreeMap::new();for &i in &needed{slots.entry(drives[i].slots).or_default().push(i);}
                         for (slot,group) in slots{
@@ -1349,10 +1411,11 @@ fn replay_batch_scheduled(model:&Model,rows:&[&Session],represent:bool,plans:Opt
                             let offsets=group.iter().map(|&i|drives[i].pair_offset).collect::<Vec<_>>();
                             let signals=model.motor_signal_at_pairs_batch(&states,slot,&offsets)?;
                             let signal_rows=(0..group.len()).map(|j|signals.narrow(0,j as i64,1)).collect::<Vec<_>>();let actual=group.iter().map(|&i|drives[i]).collect::<Vec<_>>();
-                            let mut density=model.drive_density_from_signals_batch(&states,&actual,&signal_rows.iter().collect::<Vec<_>>())?;if actual.iter().any(|d|!d.refinement.is_empty()){let pre=Tensor::cat(&group.iter().map(|&i|before[i]).collect::<Vec<_>>(),0);let native=group.iter().map(|&i|intents[i]).collect::<Vec<_>>();let times=group.iter().map(|&i|elapsed[i]).collect::<Vec<_>>();model.refinement_path_density_batch(&pre,&native,&actual,&times,&mut density)?;}
-                            for ((&i,drive_density),signal) in group.iter().zip(density).zip(signal_rows){let score=logits.get(i as i64).to_kind(Kind::Double);lps[i]=Some(ProposalDensity{drive:drive_density,signal,logit:score.shallow_clone(),intervention:if drives[i].length==0{zero_lp(&score)}else if need_lp[i].1{score.log_sigmoid()}else{(-&score).log_sigmoid()}});}
+                            let mut density=model.drive_density_from_signals_batch(&states,&actual,&signal_rows.iter().collect::<Vec<_>>())?;if actual.iter().any(|d|!d.refinement.is_empty()){let pre=Tensor::cat(&group.iter().map(|&i|before[i]).collect::<Vec<_>>(),0);let native=group.iter().map(|&i|intents[i]).collect::<Vec<_>>();let times=group.iter().map(|&i|elapsed[i]).collect::<Vec<_>>();let paired=model.refinement_path_density_batch(&pre,&native,&actual,&times,&mut density)?;for (&i,f) in group.iter().zip(paired){selected[i]=f;}}
+                            for ((&i,drive_density),signal) in group.iter().zip(density).zip(signal_rows){density_facts[i]=Some((drive_density,signal));}
                         }
-                        for (i,(j,f)) in chosen.into_iter().zip(forecast).enumerate(){out[j]=ReplayReady::Proposal(f,lps[i].take());}
+                        let forecast=model.forecast_missing_batch(&Tensor::cat(&before,0),&intents,&drives,&elapsed,selected,projection.as_ref())?;let forecast_refs=forecast.iter().collect::<Vec<_>>();let logits=model.intervention_logits_batch(&forecast_refs);
+                        for (i,(j,f)) in chosen.into_iter().zip(forecast).enumerate(){let lp=density_facts[i].take().map(|(drive_density,signal)|{let score=logits.get(i as i64).to_kind(Kind::Double);ProposalDensity{drive:drive_density,signal,logit:score.shallow_clone(),intervention:if drives[i].length==0{zero_lp(&score)}else if need_lp[i].1{score.log_sigmoid()}else{(-&score).log_sigmoid()}}});out[j]=ReplayReady::Proposal(f,lp);}
                     }
                     Ok(out)
                 },6=>{
@@ -1374,10 +1437,10 @@ fn replay_batch_scheduled(model:&Model,rows:&[&Session],represent:bool,plans:Opt
                 },8=>{
                     let mut jobs:BTreeMap<usize,Vec<(usize,Tensor,usize)>>=BTreeMap::new();
                     let mut out=(0..ids.len()).map(|_|ReplayReady::None).collect::<Vec<_>>();
-                    for (j,(&i,op)) in ids.iter().zip(&ops).enumerate(){if let ReplayOp::ProposalCertificateFeedback{action,binding:e,subsets,boundaries,..}=op{
+                    for (j,(&i,op)) in ids.iter().zip(&ops).enumerate(){if let ReplayOp::ProposalCertificateFeedback{action,binding:e,subsets,boundaries,external_boundaries,direct,..}=op{
                         if plans.is_some_and(|p|p[i].port_prefix.is_some()){continue}
                         let cursor=cursors[i].as_ref().unwrap();let (intent,drive)=if let Some(p)=cursor.predictions.get(action){(&p.motor_intent,&p.drive)}else{let (s,d)=cursor.port_motor.get(action).ok_or("actual proposal certificate arena missing intent")?;(s,d)};
-                        let slots=joint_certificate_slots(model,e,subsets,boundaries,drive.slots)?;
+                        let edges=joint_verified_boundaries(boundaries,external_boundaries)?;let slots=joint_certificate_slots(model,e,subsets,edges,drive.slots)?.max(direct.as_ref().map_or(1,|d|d.slots));
                         if e.output_offset as usize==drive.pair_offset{if let Some(p)=cursor.predictions.get(action){if let Some(z)=p.motor_signals.borrow().get(&slots){out[j]=ReplayReady::ProposalCertificateSignal(z.shallow_clone());continue;}}}
                         jobs.entry(slots).or_default().push((j,intent.shallow_clone(),e.output_offset as usize));
                     }}
@@ -1394,7 +1457,7 @@ fn replay_batch_scheduled(model:&Model,rows:&[&Session],represent:bool,plans:Opt
         }}
     }
     if let Some(motor)=motor{
-        let optional=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||motor.observe(model,&arena.certificates,rows,row_base)));
+        let optional=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||if crate::learn::CURRENT_V18_RISK_REVISION>=14{motor.observe_raw_nll(model,&arena.subsets,rows)}else{motor.observe(model,&arena.certificates,rows,row_base)}));
         match optional{Ok(Ok(()))=>{},other=>{let reason=match other{Ok(Err(e))=>e,Err(v)=>v.downcast_ref::<String>().cloned().or_else(||v.downcast_ref::<&str>().map(|x|x.to_string())).unwrap_or_else(||"optional motor moment tensor panic".into()),_=>unreachable!()};
             eprintln!("optional actual motor curvature unavailable: {reason}");*motor=MotorMomentCollector{unavailable:true,..MotorMomentCollector::default()};
             if device.is_cuda()&&reason.to_ascii_lowercase().contains("memory"){let _=crate::device::cuda_allocator_memory(device,2);}
@@ -1402,6 +1465,17 @@ fn replay_batch_scheduled(model:&Model,rows:&[&Session],represent:bool,plans:Opt
     }
     arena.settle(model,&mut cursors)?;settle_replay_pair_scores(&mut cursors,256)?;check_graph_budget(device,budget)?;
     Ok((cursors.into_iter().map(|c|c.unwrap().finish()).collect(),widths))
+}
+/// Strict conservative lower bound for the same fixed support tiled candidate.
+fn candidate_partial_lower_bound(plan:&JointEvidencePlan,den:&BTreeMap<String,f64>,mass:&SignedMass,tiles:&[Vec<PooledLossGroup>],rows:usize)->R<Option<f64>>{
+    let signed=|n:&str|matches!(n,"actual_information_credit"|"actual_observation_expression_credit"|"actual_observation_acquisition_credit"|"actual_observation_service_credit"|"actual_task_credit");
+    let nonneg=|n:&str|matches!(n,"actual_prior_measurement"|"actual_condition_measurement"|"actual_future_physical_feedback"|"actual_world_prediction"|"actual_action_risk"|"actual_demonstrated_physical_drive"|"actual_acquired_teacher_physical_drive"|"actual_verified_complete_expression"|"actual_certified_physical_likelihood"|"actual_preproposal_certified_intent_mass"|"actual_sampled_port_distance"|"actual_certified_sampled_target_disc"|"actual_signed_wire_correction"|"actual_relative_expression"|"actual_port_preserve_legal"|"actual_port_preserve_boundary"|"actual_terminal_paired_preference"|"actual_demonstrated_boundary"|"actual_acquired_teacher_boundary");
+    let e=(rows as f64+8.)*f32::EPSILON as f64;if e>=0.01{return Ok(None)}let gamma=e/(1.-e);
+    let mut lower=0.;let mut abs=0.;for (n,&w) in &plan.weights{if w==0.{continue}let Some(&d)=den.get(n)else{return Ok(None)};if d<=0.||!d.is_finite()||w<0.{return Ok(None)}
+        let v=if signed(n){let Some((m,md))=mass.get(n)else{return Ok(None)};if *md!=d{return Ok(None)};-2.*m.iter().sum::<f64>()*(1.+gamma)*w/d}
+        else if nonneg(n){if n=="actual_relative_expression"{0.}else{let mut sum=0.;for tile in tiles{for g in tile.iter().filter(|g|g.name==*n){let x=scalar(&g.numerator.reshape([]))?;if !x.is_finite()||x<0.{return Ok(None)}sum+=x;}}sum*(1.-gamma)*w/d}}else{return Ok(None)};
+        lower+=v;abs+=v.abs();
+    }let bound=lower-(1.+abs)*gamma;if bound.is_finite(){Ok(Some(bound))}else{Ok(None)}
 }
 fn actual_port_prefix_totals(rows:&[&Session],model:&Model)->R<(f64,f64)>{
     let plans=rows.iter().map(|r|ReplayPlan::port_prefix(r)).collect::<Vec<_>>();
@@ -1619,8 +1693,8 @@ impl SignedScoreArena{
                 // Non-CV score terms unchanged. For CV, length shares the
                 // dense other policy partition; raw +/- is combined later
                 // with the fixed-weight normalized correction.
-                for p in 0..3{if !probe_parts{break}let ix=b.part.iter().zip(&b.coeff).enumerate().filter_map(|(i,(&j,&c))|(j==p&&c!=0.&&!is_cv[i]).then_some(i as i64)).collect::<Vec<_>>();
-                    if !ix.is_empty(){m[p]+=ix.iter().map(|&i|b.coeff[i as usize].abs()).sum::<f64>();part_values[p].push(weighted.index_select(0,&Tensor::from_slice(&ix).to_device(lp.device())).sum(Kind::Double));}}
+                for p in 0..3{let ix=b.part.iter().zip(&b.coeff).enumerate().filter_map(|(i,(&j,&c))|(j==p&&c!=0.&&!is_cv[i]).then_some(i as i64)).collect::<Vec<_>>();
+                    if !ix.is_empty(){m[p]+=ix.iter().map(|&i|b.coeff[i as usize].abs()).sum::<f64>();if probe_parts{part_values[p].push(weighted.index_select(0,&Tensor::from_slice(&ix).to_device(lp.device())).sum(Kind::Double));}}}
                 weighted.sum(Kind::Double)
             };
             for p in 0..3{if !part_values[p].is_empty(){parts.push((p,PooledLossGroup{name:name.into(),numerator:Tensor::stack(&part_values[p],0).sum(Kind::Double),denominator:b.count}));}}
@@ -1694,7 +1768,8 @@ fn loss_groups_pooled_arena(replay:&FixedReplay,outcomes:&[&ActualOutcome],actua
     let mut before=Vec::new();let mut after=Vec::new();let mut risks=Vec::new();let mut terminal_preference=Vec::new();let mut external=Vec::new();let mut future_physical=Vec::new();let mut demonstration=Vec::new();let mut boundary=Vec::new();let mut teacher_drive=Vec::new();let mut teacher_boundary=Vec::new();let mut signed_wire=Vec::new();let mut certified_mass=Vec::new();let mut certified_risk=Vec::new();let mut complete_boundary=Vec::new();let mut complete_expression=Vec::new();let mut expression_risk_bound=Vec::new();let mut verified_decisions=Vec::new();let mut port_distance=Vec::new();let mut port_retention=Vec::new();let mut port_keep_boundary=Vec::new();let mut port_target=Vec::new();let mut port_intent=Vec::new();let mut port_intent_risk=Vec::new();let mut port_boundary=Vec::new();for p in replay.port_geometry.iter().filter(|p|p.epoch==epoch){if p.count>0.{port_distance.push((p.distance.shallow_clone(),p.count));}if p.legal_count>0.{port_retention.push((p.lost_legal.shallow_clone(),p.legal_count));}if let Some((x,n))=&p.keep_boundary{port_keep_boundary.push((x.shallow_clone(),*n));}if let Some((x,n))=&p.target{port_target.push((x.shallow_clone(),*n));}if let Some((x,n))=&p.intent_mass{port_intent.push((x.shallow_clone(),*n));}if let Some((x,n))=&p.intent_risk_bound{port_intent_risk.push((x.shallow_clone(),*n));}if let Some((x,n))=&p.boundary{port_boundary.push((x.shallow_clone(),*n));}}
         // Each response contributes raw -log(product of all actually supported
     // intervals and boundaries), never a coordinate mean or log1p.
-    let mut joint=Vec::new();for p in replay.proposal_certificates.iter().filter(|p|p.epoch==epoch){
+    let mut joint=Vec::new();let mut direct_receipts=BTreeSet::new();for p in replay.proposal_certificates.iter().filter(|p|p.epoch==epoch){
+        if let Some((x,n,ids))=&p.direct{teacher_drive.push((x.shallow_clone(),*n));direct_receipts.extend(ids.iter().copied());}
         let mut terms=Vec::new();if let Some((x,_))=&p.mass{terms.push(x.to_kind(Kind::Double));}if let Some((x,_))=&p.boundary{terms.push(x.to_kind(Kind::Double));}
         if !terms.is_empty(){joint.push(Tensor::stack(&terms,0).sum(Kind::Double));}
     }
@@ -1726,7 +1801,7 @@ fn loss_groups_pooled_arena(replay:&FixedReplay,outcomes:&[&ActualOutcome],actua
             if let Some((x,n))=b{boundary.push((x.shallow_clone(),*n));}
             if let Some((x,n))=w{signed_wire.push((x.shallow_clone(),*n));}
         }
-        if let Some((loss,count))=&m.certified_risk_bound{certified_risk.push((loss.shallow_clone(),*count));}if let Some((loss,count))=&m.complete_boundary{complete_boundary.push((loss.shallow_clone(),*count));}if let Some((loss,count))=&m.complete_expression{complete_expression.push((loss.shallow_clone(),*count));}if let Some((loss,count))=&m.expression_risk_bound{expression_risk_bound.push((loss.shallow_clone(),*count));}if let Some((loss,count))=&m.certified_likelihood{certified_mass.push((loss.shallow_clone(),*count));}if let Some((loss,count))=&m.verified_decision{verified_decisions.push((loss.shallow_clone(),*count));}if let Some((loss,count))=&m.teacher_rehearsal{teacher_drive.push((loss.shallow_clone(),*count));}
+        if let Some((loss,count))=&m.certified_risk_bound{certified_risk.push((loss.shallow_clone(),*count));}if let Some((loss,count))=&m.complete_boundary{complete_boundary.push((loss.shallow_clone(),*count));}if let Some((loss,count))=&m.complete_expression{complete_expression.push((loss.shallow_clone(),*count));}if let Some((loss,count))=&m.expression_risk_bound{expression_risk_bound.push((loss.shallow_clone(),*count));}if let Some((loss,count))=&m.certified_likelihood{certified_mass.push((loss.shallow_clone(),*count));}if let Some((loss,count))=&m.verified_decision{verified_decisions.push((loss.shallow_clone(),*count));}if let Some((loss,count))=&m.teacher_rehearsal{if !direct_receipts.contains(&m.decision){teacher_drive.push((loss.shallow_clone(),*count));}}
         if let Some((loss,n))=&m.rehearsal_boundary{teacher_boundary.push((loss.shallow_clone(),*n));}
         if let (Some(pred),Some(mask),Some(actual))=(&m.teacher_projection,&m.teacher_mask,&m.teacher_actual){teacher_drive.push(replay_pair_score(m,4,pred,actual,mask,m.teacher_quantization_bound)?);}
         if let Some((loss,n))=&m.teacher_boundary{teacher_boundary.push((loss.shallow_clone(),*n));}
@@ -1755,7 +1830,21 @@ fn loss_groups_pooled_arena(replay:&FixedReplay,outcomes:&[&ActualOutcome],actua
     }
     let mut seen_cv=BTreeSet::new();
     for o in outcomes {
-        if !o.terminal_preference_receipts.is_empty(){
+        if let Some(e)=&o.extent{
+            // Same terminal family, but replace duplicate sparse G-pair
+            // supervision by the observed irreversible delivery extent.
+            // This is exact marginal length-error supervision, not a
+            // manufactured counterfactual semantic result.
+            if !e.terminal.is_empty(){
+                let mut terms=Vec::new();
+                for r in &e.terminal{
+                    if r.decision_seq>=o.event_seq||!replay.sampled.contains(&r.decision){return Err("invalid actual external extent terminal receipt".into())}
+                    let z=replay.terminal_logits.get(&r.decision).ok_or("actual extent terminal missing same historical logit")?.to_kind(Kind::Double).reshape([]);
+                    let t=if r.delta>0.{(-&z).softplus()*r.delta}else{z.softplus()*(-r.delta)};terms.push(t);
+                }
+                terminal_preference.push(Tensor::stack(&terms,0).sum(Kind::Double)/e.terminal.len() as f64);
+            }
+        }else if !o.terminal_preference_receipts.is_empty(){
             let d=o.terminal_preference_receipts[0].slots as f64;let mut terms=Vec::new();
             for r in &o.terminal_preference_receipts{
                 if r.slots as f64!=d||d<=0.||r.decision_seq>=r.outcome_seq||!replay.sampled.contains(&r.decision){return Err("invalid actual paired terminal preference receipt".into())}
@@ -2116,6 +2205,38 @@ impl Session {
     pub fn sent(&self)->Vec<SentView> { self.sent_since(0) }
     /// External listener's actual comparator receipt. It is post-action
     /// supervision only, never an observation or a write into H.
+    /// Actual listener's already scored total output extent. This method is
+    /// called only after the external comparison, and stores scalar learning
+    /// facts; it neither changes the working state nor chooses future actions.
+    pub fn bind_actual_echo_extent(&mut self,index:usize,output_start:u64,actual_pairs:u64,target_pairs:u64,target_nbits:usize,grouping:usize,version:u64,time:f64)->R<()>{
+        if self.model.operator_version<20{return Ok(())}
+        if target_pairs==0||target_nbits==0||target_nbits%8!=0||grouping==0||physical_len(target_nbits,grouping)? as u64!=target_pairs{return Err("invalid factual external echo extent".into())}
+        if output_start!=self.trial_output_origin||self.clocks.output_pairs.checked_sub(output_start)!=Some(actual_pairs){return Err("external echo extent differs from actual ACK history".into())}
+        let o=self.outcomes.get(index).ok_or("actual extent missing scored outcome")?;
+        if o.epoch!=self.epoch||o.physical_policy_loss.is_none()||o.extent.is_some(){return Err("actual extent requires unique current scored response".into())}
+        let action=o.action;let outcome_seq=o.event_seq;
+        let allowed=o.credit_receipts.iter().map(|x|x.decision_id).collect::<BTreeSet<_>>();
+        let decision_set=self.replay_ops.iter().filter_map(|op|match op{ReplayOp::Terminal{decision,sampled:true,..} if allowed.contains(decision)=>Some(*decision),_=>None}).collect::<BTreeSet<_>>();
+        let mut terminal=Vec::with_capacity(decision_set.len());
+        for credit in self.credits.iter().filter(|c|decision_set.contains(&c.decision_id)){
+            let seq=credit.event_seq;if seq>=outcome_seq{return Err("external length receipt precedes terminal decision".into())}
+            let event=self.events.get(seq.checked_sub(self.event_base).ok_or("terminal extent event retired")? as usize).filter(|e|e.seq==seq).ok_or("terminal extent missing causal event")?;
+            let delivered=event.clock.output_pairs.checked_sub(output_start).ok_or("terminal predates this real response")?;
+            if delivered>actual_pairs{return Err("terminal extent exceeds factual closed ACK".into())}
+            // e(m)=|m−N|/(max(m,N)+1), exact unit-pair increment.
+            // Positive => stop reduces known extent error; negative =>
+            // continuation towards still missing output. No forced stop,
+            // no claim that the content is right or a future pair exists.
+            let n=target_pairs as f64;let m=delivered as f64;
+            let delta=if delivered<target_pairs{-1./(n+1.)}else{(n+1.)/((m+1.)*(m+2.))};
+            terminal.push(EchoExtentTerminal{decision:credit.decision_id,decision_seq:seq,delivered,delta});
+        }
+        if terminal.len()!=decision_set.len(){return Err("actual terminal extent support incomplete".into())}
+        self.time(time)?;
+        self.record(EventKind::ActualEchoExtentFeedback{action,outcome_seq,output_start,actual_pairs,target_pairs,target_nbits,version,terminal:terminal.iter().map(|r|(r.decision,r.delivered,r.delta)).collect()});
+        self.outcomes[index].extent=Some(EchoExtentFact{output_start,actual_pairs,target_pairs,target_nbits,version,terminal});
+        Ok(())
+    }
     pub fn bind_actual_listener_wire_feedback(&mut self,final_action:Id,output_start:u64,version:u64,residual:&[f64],time:f64)->R<()>{
         if self.model.operator_version<20{return Ok(())}
         if residual.is_empty(){return Ok(())}if residual.len()%2!=0||residual.iter().any(|r|!r.is_finite()){return Err("invalid actual listener physical residual".into())}
@@ -2343,12 +2464,26 @@ impl Session {
         if let Some((action,proposal_seq,nonintervention,scratch,complete,subsets,boundaries,proof_decisions))=selected{
             let certified=subsets.iter().filter_map(|s|if s.members.len()==1{let k=s.members[0];let f=|x:usize|2.*x as f64/(q-1) as f64-1.;Some(CertifiedPair{local:s.local,value:[f(k/q),f(k%q)],grid:[(k/q) as i64,(k%q) as i64]})}else{None}).collect::<Vec<_>>();
             let opportunity=final_action.ok_or("joint certificate missing genuine response")?;
+            let support=proof_decisions.iter().copied().filter(|id|proof_times.get(id).is_some_and(|seq|if scratch{*seq<=proposal_seq}else{*seq<proposal_seq})).collect::<BTreeSet<_>>();
+            if support.len()!=proof_decisions.len(){return Err("same-H direct projection claims unreceived future information".into())}
+            let direct=same_h_projection(&binding,&past,&support,&withdrawn)?;
+            if let Some(p)=&direct{self.record(EventKind::ActualEchoProjectionOwner{source,action,opportunity,proposal_seq,scratch,decisions:p.owners.clone(),observed_pairs:p.local.len(),effective_rank:p.rank,version:binding.version});}
+            // A genuine post-response listener has also supplied the actual
+            // desired byte length. Use it once at this same causal H, even
+            // if the eye only resolved part of the physical source. Never
+            // relabel this as a complete sensory certificate.
+            let external_boundaries=if let Some(e)=self.outcomes.iter().find(|o|o.action==opportunity&&o.epoch==self.epoch).and_then(|o|o.extent.as_ref()){
+                if e.output_start!=output_offset||e.version!=binding.version||physical_len(e.target_nbits,binding.grouping)? as u64!=e.target_pairs{return Err("actual listener target and acquired echo extent disagree".into())}
+                let n=e.target_nbits/8;(1..=n).map(|i|(i,i<n)).collect::<Vec<_>>()
+            }else{Vec::new()};
+            joint_verified_boundaries(&boundaries,&external_boundaries)?;
+            if !external_boundaries.is_empty(){self.record(EventKind::ActualEchoExtentBoundaryOwner{action,opportunity,output_start:output_offset,target_nbits:8*external_boundaries.len(),version:binding.version,boundaries:external_boundaries.iter().map(|x|x.0).collect()});}
             self.record(EventKind::ActualProposalCertificateOwner{source,action,proposal_seq,nonintervention,local_pairs:subsets.iter().map(|p|p.local).collect(),boundaries:boundaries.iter().map(|x|x.0).collect(),proof_decisions,opportunity,correction,complete,scratch,version:binding.version,subset_sizes:subsets.iter().map(|p|p.members.len()).collect()});
             if scratch{
                 let op=self.replay_ops.iter_mut().find(|op|matches!(op,ReplayOp::SensorComplete{decision,..} if *decision==action)).ok_or("joint scratch missing actual acquired state")?;
-                if let ReplayOp::SensorComplete{joint_scratch,..}=op{joint_scratch.push(JointCertificateProof{binding:binding.clone(),subsets,certified,boundaries});}
+                if let ReplayOp::SensorComplete{joint_scratch,..}=op{joint_scratch.push(JointCertificateProof{binding:binding.clone(),subsets,certified,boundaries,external_boundaries,direct});}
             }else{
-                self.replay_ops.push(ReplayOp::ProposalCertificateFeedback{epoch:self.epoch,action,binding:binding.clone(),certified,subsets,boundaries});
+                self.replay_ops.push(ReplayOp::ProposalCertificateFeedback{epoch:self.epoch,action,binding:binding.clone(),certified,subsets,boundaries,external_boundaries,direct});
             }
         }
         for (decision,subsets,full) in gains{if (!subsets.is_empty()||full.is_some())&&self.measurements.iter().any(|m|m.decision==decision&&m.epoch==self.epoch&&m.prediction_epoch==self.epoch){self.pending_expression_credit.push(PendingExpressionCredit{decision,epoch:self.epoch,binding:binding.clone(),subsets,full});}}
@@ -2668,8 +2803,8 @@ impl Session {
     fn finish_intent(&mut self,before:Tensor,intent:Intent,slots:usize,forecast_elapsed:f64,sample:bool)->R<Option<Id>>{
         let pair_offset=self.future_pair_offset()?;
         self.record_actual_intent(&intent,sample,false)?;
-        let mut drive=self.model.drive(&intent.state,slots,pair_offset as usize,sample)?;let eligible=self.pending_initial_task_evidence().is_none();self.model.refine_drive_batch(&before,&[&intent],std::slice::from_mut(&mut drive),&[forecast_elapsed],sample,&[eligible])?;
-        let forecast=self.model.forecast_action(&before,&intent,&drive,forecast_elapsed)?;
+        let mut drive=self.model.drive(&intent.state,slots,pair_offset as usize,sample)?;let eligible=self.pending_initial_task_evidence().is_none();let mut refined=self.model.refine_drive_batch(&before,&[&intent],std::slice::from_mut(&mut drive),&[forecast_elapsed],sample,&[eligible])?;
+        let forecast=match refined.pop().flatten(){Some(f)=>f,None=>self.model.forecast_action(&before,&intent,&drive,forecast_elapsed)?};
         let score=self.model.intervention_logit(&intent,&forecast).reshape([]);
         let wanted=if drive.length==0||self.pending_initial_task_evidence().is_some(){false}else if sample {Tensor::rand([],(Kind::Float,score.device())).double_value(&[])<score.sigmoid().double_value(&[])}else{scalar(&score)?>0.};
         let logp=if sample&&drive.length>0 {if wanted{score.log_sigmoid()}else{(-&score).log_sigmoid()}}else{&score*0.};
@@ -3014,7 +3149,7 @@ impl Session {
                 terminal_preference_receipts.push(TerminalPreferenceReceipt{decision:a.decision,decision_seq:a.decision_seq,outcome_seq:policy_seq,baseline:a.baseline,target,delta,slots:a.slots,phase:a.phase});
             }
         }
-        self.outcomes.push(ActualOutcome{echo_cv_protocol:self.motor_cv_scope.is_some(),action,event_seq:seq,loss,physical_policy_loss,correction:self.trial_correction,task_source:self.task_input,epoch:self.epoch,baseline,baseline_count,credit_receipts,prediction_receipt:OutcomeReceipt{decision_id:risk_action.unwrap_or(action),event_seq:policy_seq,actual_loss:physical_policy_loss.unwrap_or(loss)},observed:observed.map(|t|snapshot(&t)),matched_complete_prediction:risk_action.is_some(),natural_retention_fact:retained_fact.map(|(_,y)|y),continuation_risk_receipts,risk_slot_bound:declared,sequential_risk,terminal_preference_receipts});Ok(self.outcomes.len()-1)
+        self.outcomes.push(ActualOutcome{extent:None,echo_cv_protocol:self.motor_cv_scope.is_some(),action,event_seq:seq,loss,physical_policy_loss,correction:self.trial_correction,task_source:self.task_input,epoch:self.epoch,baseline,baseline_count,credit_receipts,prediction_receipt:OutcomeReceipt{decision_id:risk_action.unwrap_or(action),event_seq:policy_seq,actual_loss:physical_policy_loss.unwrap_or(loss)},observed:observed.map(|t|snapshot(&t)),matched_complete_prediction:risk_action.is_some(),natural_retention_fact:retained_fact.map(|(_,y)|y),continuation_risk_receipts,risk_slot_bound:declared,sequential_risk,terminal_preference_receipts});Ok(self.outcomes.len()-1)
     }
     /// Finish one already verified learning transaction. Only the optimizer's
     /// accepted mutation can advance epoch; restart graph leaves without
@@ -3206,7 +3341,7 @@ impl Session {
         let replay_diagnostic=std::cell::RefCell::new(None::<RelativeDiagnostics>);let initial_motor_evidence=std::cell::RefCell::new(None::<MotorConditionEvidence>);let initial_risk_evidence=std::cell::RefCell::new(None::<RiskConditionEvidence>);
         let probe_signed=rows[0].model.operator_version<20||std::env::var("UNDEFINED_VERIFY_SYSTEM_GRAPH").ok().as_deref()==Some("1");
         let score_references=std::cell::RefCell::new(BTreeMap::<usize,ScoreReference>::new());let listener_anchor_stats=std::cell::RefCell::new(Vec::<Tensor>::new());
-        let signed_mass=std::cell::RefCell::new(SignedMass::new());let signed_terms=std::cell::RefCell::new(Vec::<(usize,PooledLossGroup)>::new());let cv_terms=std::cell::RefCell::new(Vec::<CvMetricTerm>::new());
+        let global_support=std::cell::RefCell::new(BTreeMap::<String,f64>::new());let early_baseline=std::cell::RefCell::new(None::<(JointEvidencePlan,f64)>);let early_rejection=std::cell::RefCell::new(None::<crate::learn::CandidateLowerBound>);let signed_mass=std::cell::RefCell::new(SignedMass::new());let signed_terms=std::cell::RefCell::new(Vec::<(usize,PooledLossGroup)>::new());let cv_terms=std::cell::RefCell::new(Vec::<CvMetricTerm>::new());
         let metric_scales=|plan:&JointEvidencePlan|->R<(f64,f64)>{
             if !cv_active{return Ok((0.,0.))}
             let mass=signed_mass.borrow();let d=mass.get("actual_task_credit").map(|x|x.1).unwrap_or(0.);
@@ -3234,7 +3369,7 @@ impl Session {
         let calculate_budgeted=|rows:&[Session],model:&Model,budget:Option<u64>,collect_motor:bool,capture_score:bool|->R<Vec<LossGroup>>{
             let mut batches=Vec::new();let mut scores=SignedScoreArena::default();
             let active_rows=rows.iter().zip(&active).filter_map(|(r,&has)|if has{Some(r)}else{None}).collect::<Vec<_>>();
-            let mut motor=MotorMomentCollector::default();let mut risk=RiskConditionCollector::default();let (replayed,_widths)=replay_batch_scheduled(model,&active_rows,true,Some(&plans),budget,(collect_motor&&crate::learn::CURRENT_V18_RISK_REVISION<10).then_some(&mut motor),0,&whole_schedule)?;
+            let mut motor=MotorMomentCollector::default();let mut risk=RiskConditionCollector::default();let (replayed,_widths)=replay_batch_scheduled(model,&active_rows,true,Some(&plans),budget,collect_motor.then_some(&mut motor),0,&whole_schedule)?;
             let mut replays=replayed.iter();
             for (i,((row,ids),&has)) in rows.iter().zip(indices).zip(&active).enumerate(){if !has{continue;}
                 let outcomes=row.select_shared_receipts(ids)?;
@@ -3245,7 +3380,7 @@ impl Session {
                 match loss_groups_pooled_arena(replay,&outcomes,&row.credits,&row.measurements,row.epoch,independent[i].map(|v|v.map(|(b,_)|b)),reference,&mut scores,joint_opportunity_share){Ok(g)=>batches.push(g),Err(e) if e=="no matching real current-epoch prediction/decision/measurement objectives"=>{},Err(e)=>return Err(e)}}
             let (g,mass,parts,cv)=scores.finish_with_cv(Some(model),capture_score,cv_active,fixed_opportunities as f64,probe_signed&&capture_score)?;if capture_score{*signed_mass.borrow_mut()=mass;}*signed_terms.borrow_mut()=parts;*cv_terms.borrow_mut()=cv;batches.push(g);if let Some(g)=relative_group_diagnostic(active_rows.iter().zip(&replayed).enumerate().map(|(i,(row,rep))|(i,rep,row.epoch)),Some(&mut *replay_diagnostic.borrow_mut())){batches.push(vec![g]);}
             let result=pool_loss_groups(&batches)?;
-            if collect_motor{let mut denominators=BTreeMap::new();for b in &batches{for g in b{*denominators.entry(g.name.clone()).or_insert(0.)+=g.denominator;}}let plan=JointEvidencePlan::new(result.iter().map(|g|g.name.clone()))?;*initial_risk_evidence.borrow_mut()=risk.finish(&denominators,&plan.weights,fixed_opportunities)?;*initial_motor_evidence.borrow_mut()=match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||motor.finish(&denominators,&plan.weights))){Ok(Ok(v))=>v,Ok(Err(e))=>{eprintln!("optional actual motor curvature unavailable: {e}");None},Err(_)=>{eprintln!("optional actual motor curvature finalization panic");None}};}
+            if collect_motor{let mut denominators=BTreeMap::new();for b in &batches{for g in b{*denominators.entry(g.name.clone()).or_insert(0.)+=g.denominator;}}*global_support.borrow_mut()=denominators.clone();let plan=JointEvidencePlan::new(result.iter().map(|g|g.name.clone()))?;*initial_risk_evidence.borrow_mut()=risk.finish(&denominators,&plan.weights,fixed_opportunities)?;*initial_motor_evidence.borrow_mut()=match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||motor.finish(&denominators,&plan.weights))){Ok(Ok(v))=>v,Ok(Err(e))=>{eprintln!("optional actual motor curvature unavailable: {e}");None},Err(_)=>{eprintln!("optional actual motor curvature finalization panic");None}};}
             Ok(result)
         };
         let calculate=|rows:&[Session],model:&Model|calculate_budgeted(rows,model,None,false,false);
@@ -3262,11 +3397,13 @@ impl Session {
             if let Some(s)=tile_schedules.borrow().get(&(start,end)){return Ok(s.clone())}
             let rr=active_indices[start..end].iter().map(|&i|&rows[i]).collect::<Vec<_>>();let s=Arc::new(ReplaySchedule::compile(&rr,Some(&plans[start..end]))?);tile_schedules.borrow_mut().insert((start,end),s.clone());Ok(s)
         };
+        let fact_common=if host_staged{let(mut a,mut b)=(grad_tile,replay_tile);while b!=0{let c=a%b;a=b;b=c;}a.max(1)}else{1};let fact_cache_limit=std::env::var("UNDEFINED_HOST_FACT_CACHE_MIB").ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(512).saturating_mul(1024*1024);let fact_pipeline=std::cell::RefCell::new(fact_storage::ReplayFactPipeline::new(fact_cache_limit));
+        let materialize_host=|rows:&[Session],start:usize,end:usize|->R<Vec<Session>>{let mut pipe=fact_pipeline.borrow_mut();let mut own=Vec::with_capacity(end-start);let refs=|a:usize,b:usize|active_indices[a..b].iter().map(|&i|&rows[i]).collect::<Vec<_>>();for a in (start..end).step_by(fact_common){let b=(a+fact_common).min(end);own.extend(pipe.materialize((a,b),&refs(a,b),device)?);if b==end&&b<active_indices.len(){let q=(b+fact_common).min(active_indices.len());pipe.prefetch((b,q),&refs(b,q))?;}}Ok(own)};
         let tile_replay=|rows:&[Session],model:&Model,start:usize,end:usize|->R<Vec<FixedReplay>>{
             let schedule=schedule_for(rows,start,end)?;
             // One GPU microbatch contains the immutable actual replay facts,
             // never any newly executed or predicted external result.
-            let materialized=if host_staged{Session::materialize_actual_replay_tile(&active_indices[start..end].iter().map(|&i|&rows[i]).collect::<Vec<_>>(),device)?}else{Vec::new()};
+            let materialized=if host_staged{materialize_host(rows,start,end)?}else{Vec::new()};
             let rr=if host_staged{materialized.iter().collect::<Vec<_>>()}else{active_indices[start..end].iter().map(|&i|&rows[i]).collect::<Vec<_>>()};
             replay_batch_scheduled(model,&rr,true,Some(&plans[start..end]),None,None,start,&schedule).map(|v|v.0)
         };
@@ -3288,13 +3425,13 @@ impl Session {
             tch::no_grad(||->R<_>{
                 let mut groups=Vec::new();let mut collector=RelativeCollector::new();let mut motor=MotorMomentCollector::default();let mut risk=RiskConditionCollector::default();
                 if collect_motor{signed_mass.borrow_mut().clear();}
-                for start in (0..active_indices.len()).step_by(width){let end=(start+width).min(active_indices.len());let replayed=if collect_motor&&!host_staged{let rr=active_indices[start..end].iter().map(|&i|&rows[i]).collect::<Vec<_>>();let schedule=schedule_for(rows,start,end)?;replay_batch_scheduled(model,&rr,true,Some(&plans[start..end]),None,(crate::learn::CURRENT_V18_RISK_REVISION<10).then_some(&mut motor),start,&schedule)?.0}else{tile_replay(rows,model,start,end)?};
-                    groups.push(tile_groups(rows,model,start,&replayed,collect_motor,false)?);
+                for start in (0..active_indices.len()).step_by(width){let end=(start+width).min(active_indices.len());let replayed=if collect_motor{let materialized=if host_staged{materialize_host(rows,start,end)?}else{Vec::new()};let rr=if host_staged{materialized.iter().collect::<Vec<_>>()}else{active_indices[start..end].iter().map(|&i|&rows[i]).collect::<Vec<_>>()};let schedule=schedule_for(rows,start,end)?;replay_batch_scheduled(model,&rr,true,Some(&plans[start..end]),None,Some(&mut motor),start,&schedule)?.0}else{tile_replay(rows,model,start,end)?};
+                    groups.push(tile_groups(rows,model,start,&replayed,collect_motor,false)?);if !collect_motor&&end<active_indices.len(){if let Some((plan,old))=early_baseline.borrow().as_ref(){if let Some(lb)=candidate_partial_lower_bound(plan,&global_support.borrow(),&signed_mass.borrow(),&groups,active_indices.len())?{if lb>*old{*early_rejection.borrow_mut()=Some(crate::learn::CandidateLowerBound{objective:None,lower_bound:lb,processed_rows:end,total_rows:active_indices.len(),reason:"strict same factual tiled objective lower bound".into()});return Ok((Vec::new(),BTreeMap::new(),RelativeReference::new()));}}}}
                     let risk_start=risk.features.len();for (j,replay) in replayed.iter().enumerate(){let i=active_indices[start+j];collect_relative(&mut collector,i,replay,rows[i].epoch);if collect_motor{risk.observe(i,replay,&rows[i].select_shared_receipts(&indices[i])?)?;}}if collect_motor&&host_staged{risk.host_stage_from(risk_start)?;}
                 }
                 let (means,relative)=relative_reference(collector,&mut *replay_diagnostic.borrow_mut());if let Some(g)=relative{groups.push(vec![g]);}
                 let mut denominators=BTreeMap::new();for tile in &groups{for g in tile{*denominators.entry(g.name.clone()).or_insert(0.)+=g.denominator;}}
-                let result=pool_loss_groups(&groups)?;if collect_motor{let plan=JointEvidencePlan::new(result.iter().map(|g|g.name.clone()))?;*initial_risk_evidence.borrow_mut()=risk.finish(&denominators,&plan.weights,fixed_opportunities)?;*initial_motor_evidence.borrow_mut()=match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||motor.finish(&denominators,&plan.weights))){Ok(Ok(v))=>v,Ok(Err(e))=>{eprintln!("optional actual motor curvature unavailable: {e}");None},Err(_)=>{eprintln!("optional actual motor curvature finalization panic");None}};}Ok((result,denominators,means))
+                let result=pool_loss_groups(&groups)?;if collect_motor{*global_support.borrow_mut()=denominators.clone();let plan=JointEvidencePlan::new(result.iter().map(|g|g.name.clone()))?;*initial_risk_evidence.borrow_mut()=risk.finish(&denominators,&plan.weights,fixed_opportunities)?;*initial_motor_evidence.borrow_mut()=match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||motor.finish(&denominators,&plan.weights))){Ok(Ok(v))=>v,Ok(Err(e))=>{eprintln!("optional actual motor curvature unavailable: {e}");None},Err(_)=>{eprintln!("optional actual motor curvature finalization panic");None}};}Ok((result,denominators,means))
             })
         };
         // Exact single-graph path: actual supports and global centered
@@ -3516,22 +3653,23 @@ impl Session {
         }
         report_listener_anchors(&listener_anchor_stats.borrow())?;let relative_before=replay_diagnostic.borrow().clone();
         let mut params=std::mem::take(&mut rows[0].model.parameters);
-        let mut candidate_replay=|p:&BTreeMap<String,Tensor>|->R<Vec<VerifiedLoss>>{
+        if joint&&!cv_active&&graph_mode!="whole_shared_graph"{let plan=JointEvidencePlan::new(groups.iter().map(|g|g.name.clone()))?;let old=plan.value(&verified_loss_vector(groups.iter().map(|g|LossGroup{name:g.name.clone(),loss:g.loss.shallow_clone()}).collect())?)?;*early_baseline.borrow_mut()=Some((plan,old));}
+        let candidate_relatives=std::cell::RefCell::new(Vec::<(f64,Option<RelativeDiagnostics>)>::new());let candidate_plan=if joint{Some(JointEvidencePlan::new(groups.iter().map(|g|g.name.clone()))?)}else{None};let mut candidate_replay=|p:&BTreeMap<String,Tensor>|->R<crate::learn::CandidateReplayOutcome>{
             let candidate=Model::new_at(p.iter().map(|(k,v)|(k.clone(),v.shallow_clone())).collect(),residual,geometry)?;
             let losses=if graph_mode=="whole_shared_graph"{calculate(rows,&candidate)?}else if joint{all_tiled(rows,&candidate,actual_replay_tile,false)?.0}else{calculate(rows,&candidate)?};
-            verified_loss_vector(losses)
+            if let Some(proof)=early_rejection.borrow_mut().take(){return Ok(crate::learn::CandidateReplayOutcome::ProvenReject(proof))}let values=verified_loss_vector(losses)?;if let Some(plan)=&candidate_plan{let score=plan.value(&values)?;candidate_relatives.borrow_mut().push((score,replay_diagnostic.borrow().clone()));}Ok(crate::learn::CandidateReplayOutcome::Complete(values))
         };
         let mut screen=|p:&BTreeMap<String,Tensor>,baseline:f64|->R<bool>{
             let candidate=Model::new_at(p.iter().map(|(k,v)|(k.clone(),v.shallow_clone())).collect(),residual,geometry)?;
             let active_rows=rows.iter().zip(&active).filter_map(|(r,&has)|has.then_some(r)).collect::<Vec<_>>();
             Ok((if graph_mode=="whole_shared_graph"{actual_port_prefix_value(&active_rows,&candidate)?}else if joint{actual_port_prefix_tiled_value(&active_rows,&candidate,actual_replay_tile)?}else{actual_port_prefix_value(&active_rows,&candidate)?}).is_none_or(|value|value<=baseline+1e-8))
         };
-        let result=if let Some(gradient)=precomputed{if let Some(factor)=factor_evidence.borrow_mut().take(){crate::learn::verified_step_joint_precomputed_factor_screen(&mut params,optimizer,&groups,gradient,initial_motor_evidence.borrow_mut().take(),signed_metric,initial_risk_evidence.borrow_mut().take(),factor,&mut candidate_replay,&mut screen)}else{verified_step_joint_precomputed_evidence_screen(&mut params,optimizer,&groups,gradient,initial_motor_evidence.borrow_mut().take(),signed_metric,initial_risk_evidence.borrow_mut().take(),&mut candidate_replay,&mut screen)}}
-            else{verified_step_same_replay_screen(&mut params,optimizer,&groups,&mut candidate_replay,&mut screen)};
+        let result=if let Some(gradient)=precomputed{if let Some(factor)=factor_evidence.borrow_mut().take(){crate::learn::verified_step_joint_precomputed_factor_screen_bounded(&mut params,optimizer,&groups,gradient,initial_motor_evidence.borrow_mut().take(),signed_metric,initial_risk_evidence.borrow_mut().take(),factor,&mut candidate_replay,&mut screen)}else{crate::learn::verified_step_joint_precomputed_evidence_screen_bounded(&mut params,optimizer,&groups,gradient,initial_motor_evidence.borrow_mut().take(),signed_metric,initial_risk_evidence.borrow_mut().take(),&mut candidate_replay,&mut screen)}}
+            else{verified_step_same_replay_screen(&mut params,optimizer,&groups,|p|match candidate_replay(p)?{crate::learn::CandidateReplayOutcome::Complete(v)=>Ok(v),_=>Err("unexpected early reject outside joint factual candidate".into())},&mut screen)};
         rows[0].model.parameters=params;
-        let mut report=result?;report.relative_before=relative_before;if report.accepted{report.relative_after=replay_diagnostic.borrow().clone();}report.initial_replay_seconds=initial_seconds;report.pruned_proposals=pruned_proposals;report.pruned_origin_seeds=pruned_seeds;report.replay_graph_mode=graph_mode;report.replay_graph_fallback=graph_fallback;report.replay_graph_attempt_seconds=attempt_seconds;report.replay_graph_budget_bytes=graph_budget;report.replay_graph_peak_allocated_bytes=graph_peak.map(|m|m.peak_allocated);report.replay_graph_peak_reserved_bytes=graph_peak.map(|m|m.peak_reserved);
+        let mut report=result?;report.relative_before=relative_before;if report.accepted{report.relative_after=if joint{candidate_relatives.borrow().iter().rev().find(|(s,_)|Some(*s)==report.joint_score_after).and_then(|(_,d)|d.clone())}else{replay_diagnostic.borrow().clone()};}report.initial_replay_seconds=initial_seconds;report.pruned_proposals=pruned_proposals;report.pruned_origin_seeds=pruned_seeds;report.replay_graph_mode=graph_mode;report.replay_graph_fallback=graph_fallback;report.replay_graph_attempt_seconds=attempt_seconds;report.replay_graph_budget_bytes=graph_budget;report.replay_graph_peak_allocated_bytes=graph_peak.map(|m|m.peak_allocated);report.replay_graph_peak_reserved_bytes=graph_peak.map(|m|m.peak_reserved);
         if tile_count>0{report.backward_seconds=backward_seconds;if let Some(vjp)=actual_vjp{report.vjp=vjp;}else{report.vjp.serial_calls=tile_count;}}
-        Self::audit_shared(rows)?;
+        fact_pipeline.borrow_mut().flush()?;Self::audit_shared(rows)?;
         let codec_version=if report.accepted{Some(rows[0].model.codec()?.version)}else{None};for (row,ids) in rows.iter_mut().zip(indices){row.learning_committed_inner(report.accepted,ids,true,codec_version)?;row.motor_cv_registered.clear();}
         Ok(report)
     }
@@ -3976,8 +4114,8 @@ impl Session {
                 let w=Self::begin_native_event(rows,&ids,"intent_proposal")?;
                 let intents=rows[0].model.intent_at_from_basis(&basis.select(&Tensor::from_slice(&ix).to_device(states.device())),&ds)?;
                 let before=ids.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>();let offsets=ids.iter().map(|&i|rows[i].future_pair_offset().map(|v|v as usize)).collect::<R<Vec<_>>>()?;
-                let mut drives=rows[0].model.drive_batch(&intents.iter().map(|i|&i.state).collect::<Vec<_>>(),&vec![proposal_slots;intent_width],&offsets,sample)?;let eligible=ids.iter().map(|&i|rows[i].pending_initial_task_evidence().is_none()).collect::<Vec<_>>();rows[0].model.refine_drive_batch(&Tensor::cat(&before,0),&intents.iter().collect::<Vec<_>>(),&mut drives,&vec![forecast_elapsed;intent_width],sample,&eligible)?;
-                let forecasts=rows[0].model.forecast_action_batch(&Tensor::cat(&before,0),&intents.iter().collect::<Vec<_>>(),&drives.iter().collect::<Vec<_>>(),&vec![forecast_elapsed;intent_width])?;
+                let mut drives=rows[0].model.drive_batch(&intents.iter().map(|i|&i.state).collect::<Vec<_>>(),&vec![proposal_slots;intent_width],&offsets,sample)?;let eligible=ids.iter().map(|&i|rows[i].pending_initial_task_evidence().is_none()).collect::<Vec<_>>();let selected=rows[0].model.refine_drive_batch(&Tensor::cat(&before,0),&intents.iter().collect::<Vec<_>>(),&mut drives,&vec![forecast_elapsed;intent_width],sample,&eligible)?;
+                let forecasts=rows[0].model.forecast_missing_batch(&Tensor::cat(&before,0),&intents.iter().collect::<Vec<_>>(),&drives.iter().collect::<Vec<_>>(),&vec![forecast_elapsed;intent_width],selected,None)?;
                 let logits=rows[0].model.intervention_logits_batch(&forecasts.iter().collect::<Vec<_>>()).flatten(0,-1);
                 let eligible=drives.iter().enumerate().filter_map(|(j,d)|(d.length>0&&rows[ids[j]].pending_initial_task_evidence().is_none()).then_some(j as i64)).collect::<Vec<_>>();let mut wanted=vec![false;intent_width];
                 if !eligible.is_empty(){let z=logits.index_select(0,&Tensor::from_slice(&eligible).to_device(logits.device()));let actual=if sample{z.sigmoid().bernoulli().to_kind(Kind::Int64)}else{z.gt(0.).to_kind(Kind::Int64)};for (&j,v) in eligible.iter().zip(Vec::<i64>::try_from(actual.to_device(Device::Cpu)).map_err(|e|e.to_string())?){wanted[j as usize]=v!=0;}}
@@ -4111,8 +4249,8 @@ impl Session {
                 let slots=vec![proposal_slots;proposal_ids.len()];
                 let mut drives=rows[0].model.drive_batch(&refs,&slots,&offsets,sample)?;
                 let priors=Tensor::cat(&before.iter().map(Tensor::shallow_clone).collect::<Vec<_>>(),0);
-                let irefs=native_intents.iter().collect::<Vec<_>>();let eligible=proposal_ids.iter().map(|&i|rows[i].pending_initial_task_evidence().is_none()).collect::<Vec<_>>();rows[0].model.refine_drive_batch(&priors,&irefs,&mut drives,&vec![forecast_elapsed;proposal_ids.len()],sample,&eligible)?;let drefs=drives.iter().collect::<Vec<_>>();
-                let forecasts=rows[0].model.forecast_action_batch(&priors,&irefs,&drefs,&vec![forecast_elapsed;proposal_ids.len()])?;
+                let irefs=native_intents.iter().collect::<Vec<_>>();let eligible=proposal_ids.iter().map(|&i|rows[i].pending_initial_task_evidence().is_none()).collect::<Vec<_>>();let selected=rows[0].model.refine_drive_batch(&priors,&irefs,&mut drives,&vec![forecast_elapsed;proposal_ids.len()],sample,&eligible)?;let drefs=drives.iter().collect::<Vec<_>>();
+                let forecasts=rows[0].model.forecast_missing_batch(&priors,&irefs,&drefs,&vec![forecast_elapsed;proposal_ids.len()],selected,None)?;
                 let frefs=forecasts.iter().collect::<Vec<_>>();
                 let scores=rows[0].model.intervention_logits_batch(&frefs).flatten(0,-1);
                 let eligible=proposal_ids.iter().enumerate().filter_map(|(j,&i)|if drives[j].length>0&&rows[i].pending_initial_task_evidence().is_none(){Some(j as i64)}else{None}).collect::<Vec<_>>();
