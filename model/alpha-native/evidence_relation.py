@@ -747,14 +747,14 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
                 stepstate=torch.where(mask,updated,stepstate)
                 gate=torch.where(participating[:,None],g,gate)
             if bool(thinking.any()):
-                internally=self.think(h)
+                internally=self.think(h,amplitude=(stay+1).to(h.dtype)) if h.ndim==5 and isinstance(self,MultimodeCoupledAlpha) else self.think(h)
                 stepstate=torch.where(thinking.reshape(B,*([1]*(h.ndim-1))),internally,stepstate)
             h=stepstate
             visits=visits+region.to(visits.dtype)
             cursor=torch.where(looking,(center+1).remainder(lengths.clamp_min(1)),cursor)
             physical=acquired_cost+thinking.to(h.dtype)*.5
             cost=cost+physical
-            logps.append((lp+looking.to(lp.dtype)*(loclp+wlp+plp+dlp))*alive)
+            logps.append((lp+looking.to(lp.dtype)*(loclp+wlp+plp+dlp)+thinking.to(lp.dtype)*dlp*int(h.ndim==5 and isinstance(self,MultimodeCoupledAlpha)))*alive)
             gates.append(gate);trace.append(h)
             actions.append(dict(mode=act,position=center,radius=radius,width=width,precision=prec,dwell=stay+1,features=features,region=region,phase=angle,physical_cost=physical,look=looking,alive=alive,mode_logits=mode,entropy=(ent+looking*(locent+we+pe+de))*alive))
             finished=finished|((act==2)&alive)
@@ -999,7 +999,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         endpoint=bounded_relation_endpoint(q,fraction*r)
         return rational_open_flow(X,endpoint_boost_coordinate(q,endpoint),b)
 
-    def couple_brain(self,h,transfer=None,*,internal=False):
+    def couple_brain(self,h,transfer=None,*,internal=False,time_scale=1.):
         eye=h[:,:120];b0=h[:,120:440];extra=h[:,440:]
         if transfer is None:transfer=self.transmission(h)
         else:
@@ -1020,6 +1020,11 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         left=ar[:,:,None]*self.tensor_unit[:,0,0]+torch.einsum('br,ira->bia',features,self.tensor_target)
         right=br[:,:,None,None]*self.tensor_unit[0]+torch.einsum('br,irxy->bixy',features,self.tensor_phase)
         phase=unit(right.tanh().reshape(-1,32));rate=self.tensor_exposure(features).sigmoid()*self.duration.tanh().abs()
+        if internal:
+            scale=torch.as_tensor(time_scale,device=h.device,dtype=h.dtype)
+            if scale.ndim==0:scale=scale.expand(len(h))
+            scale=scale.reshape(len(h),1).clamp_min(0.)
+            rate=rate*scale
         blocks=[]
         for start,rows in ((0,20),(20,20),(40,5)):
             source=(b0[:,start*8:(start+rows)*8] if start<40 else extra)
@@ -1028,7 +1033,19 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
             blocks.append(self.tensor_open(X,target,phase,rate))
         # Existing coupled right action on the actual extended matrices, not
         # eight separate scalar slices. The extra relation shares all modes.
-        closed=local_reorganize(torch.stack(blocks[:2],1))
+        pair=torch.stack(blocks[:2],1)
+        if internal:
+            # The closed right action also needs a zero-time identity.
+            # Cayley generator of the existing polar rotation: the same
+            # rotation at unit time, a norm-preserving varied-time action.
+            _,R,*_=local_reorganize(pair,details=True)
+            I=torch.eye(R.shape[-1],device=R.device,dtype=R.dtype)
+            omega=torch.linalg.solve((R+I).transpose(-1,-2),(R-I).transpose(-1,-2)).transpose(-1,-2)
+            omega=.5*(omega-omega.transpose(-1,-2))
+            pulse=scale[:,None,:,None]*omega
+            rotation=torch.linalg.solve(I-pulse,I+pulse)
+            closed=pair@rotation
+        else:closed=local_reorganize(pair)
         out=torch.cat((eye,self.fold_tensor(closed[:,0],20),self.fold_tensor(closed[:,1],20),self.fold_tensor(blocks[2],5)),1)
         return out,transfer,result
 
@@ -1036,7 +1053,8 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         return self.couple_brain(self.receive_eye(h,o),amplitude)[:2]
 
     def think(self,h,amplitude=1.):
-        return self.couple_brain(h,amplitude,internal=True)[0]
+        # Internal time is independent of the eye-to-brain transfer gate.
+        return self.couple_brain(h,internal=True,time_scale=amplitude)[0]
 
     def predict_observation(self,h):
         return self.future_readout(self.brain_projection(h)[:,120:])

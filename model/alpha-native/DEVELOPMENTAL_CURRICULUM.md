@@ -188,3 +188,15 @@ than fitted from stale exploratory-policy returns. Frozen mode analysis
 shows greater action distinction, but this first joint continuation
 still overpredicts action value and fails graduation. No formal weights
 were replaced.
+
+Native internal time audit: the previous multimode think(0), think(1)
+and think(4) were identical because the transfer gate was ignored in
+internal dynamics. Now the open-flow exposure uses actual internal time;
+the closed polar right action uses its skew Cayley coordinate with the
+same internal time, yielding identity at zero and preserving an
+orthogonal action for all finite times. The observation controller's
+existing dwell choice can select a variable internal time. This is not
+an exact general semigroup: phase/target/state and the coupled closed
+action change after successive steps. The initial real-world future
+prediction course failed to establish successful long-to-short transfer;
+do not compress inaccurate trajectories.
