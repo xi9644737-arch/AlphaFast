@@ -1,15 +1,5 @@
 /target/
-*.tmp
-/alpha_integration/
-/alpha_pair_integration/
-/alpha_gemm_audit/
-/alpha_recompute_integration/
-/alpha_history_recompute_integration/
-/alpha_E01_fused_integration/
-/alpha_E01_warp_policy_integration/
-/alpha_dense_backend_candidate/
-/alpha_dense_task_stream_integration/
-/alpha_dense_resident_integration/
 /private/
+*.tmp
 __pycache__/
 *.py[cod]

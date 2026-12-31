@@ -1,5 +1,4 @@
-//! Sole current Undefined runtime. Historical AlphaLang binary is explicit
-//! and cannot be reached as fallback. No Python process executes the model.
+//! Sole current Undefined runtime. No Python process executes the model.
 mod checkpoint;
 mod physical;
 mod field;
@@ -137,7 +136,7 @@ fn main_result()->Result<(),String>{
             println!("Candidate generation saved: {}; no active pointer changed.",dest.display());
             Ok(())
         },
-        _=>Err("Usage: undefined inspect CHECKPOINT_DIR | run PRIVATE_ROOT SOURCE | frozen-run CHECKPOINT_DIR SOURCE (explicit frozen audit) | migrate-info IMPORT_DIR NEW_DIR | migrate IMPORT_DIR NEW_DIR | learn-from PRIVATE_ROOT PARENT_GENERATION TASK_JSON NEW_GENERATION RECORD_JSONL | activate PRIVATE_ROOT GENERATION | learn PRIVATE_ROOT TASK_JSON NEW_GENERATION RECORD_JSONL; history: alpha".into())
+        _=>Err("Usage: undefined inspect CHECKPOINT_DIR | run PRIVATE_ROOT SOURCE | frozen-run CHECKPOINT_DIR SOURCE (explicit frozen audit) | migrate-info IMPORT_DIR NEW_DIR | migrate IMPORT_DIR NEW_DIR | learn-from PRIVATE_ROOT PARENT_GENERATION TASK_JSON NEW_GENERATION RECORD_JSONL | activate PRIVATE_ROOT GENERATION | learn PRIVATE_ROOT TASK_JSON NEW_GENERATION RECORD_JSONL".into())
     }
 }
 #[cfg(test)]
