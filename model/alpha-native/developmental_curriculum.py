@@ -144,6 +144,12 @@ def restore_course(a):
     d=torch.load(a.resume/'curriculum_optimizer.pt',map_location=device,weights_only=True)
     opt=MultimodeGradientOptimizer(d['lr'],d['beta1'],d['beta2'])
     opt.steps=d['steps'];opt.moments=d['moments']
+    if d.get('native_geometry_version',1)<2:
+        reset=('tensor_', 'brain_', 'intent_drive.', 'motor_return.', 'feedback_gate.',
+               'gaze_', 'observation_', 'view_uncertainty.', 'future_readout.',
+               'rec.', 'input_O','readout_W','extra_transfer.')
+        for k in list(opt.moments):
+            if k.startswith(reset):opt.moments.pop(k,None)
     if expanded:
         for k in ('tensor_world_intent','world_intent_bias'):opt.moments.pop(k,None)
     # A finite readout correction changed these coordinates outside the old

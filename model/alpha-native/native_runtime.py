@@ -274,7 +274,7 @@ def respond(model, state, questions, limit=40):
     ids = pad_sequence(seq, batch_first=True).to(state.device)
     h = state.expand(len(seq), *state.shape[1:])
     if hasattr(model,'form_expression_intent'):
-        acquisition=model.adaptive_observe(h,model.direction(ids),lengths)
+        acquisition=model.observe_text(h,questions)
         h=acquisition['state'];ready=acquisition['finished'].tolist()
         return express_from_state(model,h,ready,limit=limit)
     _,h,_=model.advance_directions(model.direction(ids),lengths,h,read=False)

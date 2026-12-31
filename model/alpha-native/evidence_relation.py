@@ -1047,7 +1047,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         z=self.interaction(scalar[:,120:440],observed+self.extra_transfer(scalar[:,440:]))
         z=z/(1+z.square().mean(-1,keepdim=True)).sqrt();ar,br=z.split((40,8),-1)
         active=h if not internal else torch.cat((torch.zeros_like(eye),h[:,120:]),1)
-        if not internal:
+        if not internal or endogenous is not None:
             # No mean-gate bypass: changing any blocked message coordinate or
             # a private eye direction in the readout kernel cannot affect this
             # brain step at fixed transmitted message and fixed brain state.
@@ -1076,14 +1076,14 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
             # The closed right action also needs a zero-time identity.
             # Cayley generator of the existing polar rotation: the same
             # rotation at unit time, a norm-preserving varied-time action.
-            _,R,*_=local_reorganize(pair,details=True)
+            _,R,*_=local_reorganize(pair,details=True,reference_scale=1.)
             I=torch.eye(R.shape[-1],device=R.device,dtype=R.dtype)
             omega=torch.linalg.solve((R+I).transpose(-1,-2),(R-I).transpose(-1,-2)).transpose(-1,-2)
             omega=.5*(omega-omega.transpose(-1,-2))
             pulse=scale[:,None,:,None]*omega
             rotation=torch.linalg.solve(I-pulse,I+pulse)
             closed=pair@rotation
-        else:closed=local_reorganize(pair)
+        else:closed=local_reorganize(pair,reference_scale=1.)
         out=torch.cat((eye,self.fold_tensor(closed[:,0],20),self.fold_tensor(closed[:,1],20),self.fold_tensor(blocks[2],5)),1)
         return out,transfer,result
 
@@ -1091,7 +1091,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # Forecast precedes observation. It is a learned next physical reading,
         # not the internal projection mismatch in tensor_open.
         predicted=self.predict_observation(h)
-        sigma=torch.nn.functional.softplus(self.view_uncertainty(self.brain_only_features(h)))+1e-4
+        sigma=torch.nn.functional.softplus(self.view_uncertainty(self.brain_only_features(h)))+1.
         innovation=o.detach()-predicted
         surprise=(sigma.log()+.5*(innovation/sigma).square()).mean(-1,keepdim=True)
         seen=self.receive_eye(h,o)
@@ -1102,6 +1102,9 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # is supplied to the brain's write decision.
         delivered_error=(message-predicted*gate).square().mean(-1,keepdim=True)
         logit=self.brain_write(torch.cat((self.brain_only_features(seen),message,delivered_error),-1))
+        # A learned zero-write action remains physically possible. Whole
+        # demonstration error provides dense policy credit even before any
+        # complete expression succeeds.
         write=torch.bernoulli(logit.sigmoid()).bool() if sample else logit>0
         t=torch.nn.functional.softplus(logit)*write
         updated=self.couple_brain(seen,gate,internal=False,time_scale=t)[0]
@@ -1140,6 +1143,26 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         span=torch.nn.functional.softplus(self.brain_duration(f))
         intent=self.couple_brain(h,internal=True,time_scale=span,endogenous=drive)[0]
         return intent,world,goal,other
+
+    def physical_text_packet(self,texts,like):
+        """Same reversible alphabet on exterior sight and speech, no learned
+        lookup identity. Words and intention are STILL learned in the native
+        state; raw bits never bypass eye acquisition or are copied to mouth."""
+        lens=torch.tensor([len(t) for t in texts],device=like.device,dtype=torch.long)
+        packet=like.new_zeros(len(texts),max(1,int(lens.max())),48)
+        for row,text in enumerate(texts):
+            code=2*self.motor_target(text,like)-1
+            if len(text):
+                # Two distinct orientations of the same physical bit stream.
+                # Spare lines carry no semantic category or task label.
+                a=torch.cat((code,code.new_ones(len(text),1),code.new_zeros(len(text),2)),1)
+                b=a.roll(7,dims=1)
+                packet[row,:len(text)]=torch.stack((a,b),-1).flatten(1)
+        return packet,lens
+
+    def observe_text(self,h,texts,*,sample=False,budget=None):
+        packet,lengths=self.physical_text_packet(texts,h)
+        return self.adaptive_observe(h,packet,lengths,sample=sample,budget=budget)
 
     def motor_signal(self,intent,slots):
         """Render the brain's intended outgoing field simultaneously at physical
@@ -1186,6 +1209,33 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         text=''.join(chr(i+1+(0x800 if i+1>=0xD800 else 0)) if i<0x110000-0x800-1 else '\ufffd' for i in packed)
         return text,bool(ends.numel()),valid,bits
 
+    def utterance_rate(self,root,intent,signal):
+        # Predicted risk if the intended action is realized vs natural future.
+        # This is NOT the measured risk of the actually decoded waveform.
+        # Both share the same brain and the same physical outcome criteria.
+        neutral=self.couple_brain(intent,internal=True,endogenous=signal.new_zeros(1,48))[0]
+        potential=self.whole_risk(root,intent)
+        natural=self.whole_risk(root,neutral)
+        gain=natural-potential
+        log_rate=signal[0,0]+gain.squeeze()
+        return torch.nn.functional.softplus(log_rate)+1e-6,potential,natural
+
+    def choose_expression_packet(self,root,intent,signal,*,sample=False):
+        rate,potential,natural=self.utterance_rate(root,intent,signal)
+        n=torch.poisson(rate) if sample else (rate+.5).floor()
+        count=min(int(n.detach()),len(signal))
+        bits=self.choose_motor_bits(signal,sample=sample)
+        # All physical positions are generated simultaneously; extent is one
+        # native learned act. The mouth cannot infer extent or alter bits.
+        bits[:,0]=torch.arange(len(signal),device=signal.device)<count
+        return bits,rate,n,potential,natural
+
+    def intent_potential_loss(self,root,intent,*,verified_demonstration_loss):
+        # Label is the realized listener loss of an actual teacher demo,
+        # strictly distinct from learner's own achieved outcome. This trains
+        # the intended communication objective, not the claim it was achieved.
+        return self.measured_expression_loss(root,intent,observed_loss=verified_demonstration_loss)
+
     def motor_efference(self,bits,n,ended,dtype):
         """Order-sensitive physical corollary discharge; includes failed
         codepoints and timeout separately. No real listener feedback here."""
@@ -1213,14 +1263,14 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
     def expression_candidate(self,h,slots,*,sample=False):
         intent,world,goal,other=self.form_expression_intent(h)
         signal=self.motor_signal(intent,slots)[0]
-        bits=self.choose_motor_bits(signal,sample=sample)
+        bits,rate,count,potential,intent_natural=self.choose_expression_packet(h,intent,signal,sample=sample)
         txt,ended,valid,bits=self.transduce_motor(bits)
         acted,baseline=self.motor_branch(h,intent,bits,len(txt),ended)
         rn=self.whole_risk(h,baseline);ra=self.whole_risk(h,acted)
         cont=self.brain_continue(self.brain_only_features(h))
         return dict(intent=intent,world=world,goal=goal,other=other,signal=signal,
                     text=txt,ended=ended,valid=valid,bits=bits,acted=acted,
-                    baseline=baseline,natural_risk=rn,action_risk=ra,continue_value=cont)
+                    baseline=baseline,natural_risk=rn,action_risk=ra,continue_value=cont,rate=rate,count=count,intent_risk=potential,intent_natural=intent_natural)
 
     def prospective_action_state(self,h,action_directions):
         prospective=h
@@ -1234,10 +1284,12 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         if intent is None:intent=self.form_expression_intent(h)[0]
         z=self.motor_signal(intent,len(text)+1)[0]
         drive=self.motor_target(text,z)
-        target=torch.cat((torch.ones_like(z[:-1,:1]),drive),1)
-        cost=torch.nn.functional.binary_cross_entropy_with_logits
-        # Inactive data lines at the terminal instant have no target.
-        return (cost(z[:-1],target) if text else z.sum()*0.)+cost(z[-1,0],z.new_zeros(()))
+        rate,_,_=self.utterance_rate(h,intent,z)
+        # Separate whole-message duration likelihood and data-line fidelity.
+        # Poisson mean is the conditional expected length, not character CE.
+        boundary=rate-len(text)*rate.log()
+        data=torch.nn.functional.binary_cross_entropy_with_logits(z[:-1,1:],drive) if text else z.sum()*0.
+        return data+boundary
 
     def measured_expression_loss(self,root,action_state,*,observed_loss):
         # No hypothetical branch labels. Use one measured continuation at a
@@ -1263,8 +1315,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         final reply of an episode can be sensed and returned to its caller."""
         h=plan['_state']
         if not text:return {'state':h,'finished':torch.zeros(1,device=h.device,dtype=torch.bool),'actions':[]}
-        ids=torch.tensor([self.encode(text)],device=h.device,dtype=torch.long)
-        return self.adaptive_observe(h,self.direction(ids),torch.tensor([ids.shape[1]],device=h.device),sample=sample,budget=budget)
+        return self.observe_text(h,[text],sample=sample,budget=budget)
 
     def learn_from_paired_paths(self,short,long,*,short_loss,long_loss,
                                 short_work,long_work,same_visible_history,goal_unchanged):
@@ -1287,6 +1338,15 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         adv=self.measured_compute_loss(short['_decision'],immediate_loss=short_loss,
                                        continued_loss=long_loss)
         return short_term+long_term+adv
+
+    def joint_observation_credit(self,episode,*,whole_imitation_loss,actual_loss,prior=None):
+        # Augment sparse binary external success by the actually verified
+        # demonstration loss at the independently acquired state. Same
+        # objective trains shared operators; no teacher choice of gaze.
+        value=whole_imitation_loss.detach()+actual_loss
+        if prior is None:prior=0.
+        if not episode['logp']:return value*0.
+        return (value-value.new_tensor(prior))*torch.stack(episode['logp']).sum()
 
     def measured_compute_loss(self,h,*,immediate_loss,continued_loss,actual_cost=0.):
         # Eq.27: only paired, actually completed continuations of the same
@@ -1381,19 +1441,15 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         c=self.expression_candidate(h,max_actions,sample=sample)
         gain=c['natural_risk']-c['action_risk']
         interrupted=False
-        willing=bool(gain.item()>0)
-        if sample and not interrupted:
-            willing=bool(torch.bernoulli(torch.sigmoid(gain)).item())
+        # One action decision: the brain's planned extent, modulated by its
+        # predicted intended-effect advantage. No separate hard gate that
+        # vetoes its physical attempts when current speech is imperfect.
         if sample:
-            # Score exactly the physical bits actually used by the sampled
-            # whole command, never a teacher-forced character sequence.
-            n=len(c['text']);z=c['signal'];bits=c['bits']
-            cost=torch.nn.functional.binary_cross_entropy_with_logits
-            boundary=z[:n+int(c['ended']),0]
-            policy.append(-cost(boundary,bits[:len(boundary),0].to(z),reduction='sum'))
-            if n:policy.append(-cost(z[:n,1:],bits[:n,1:].to(z),reduction='sum'))
-            if n:policy.append(torch.nn.functional.logsigmoid(gain if willing else -gain).sum())
-        executes=(not interrupted) and willing and bool(c['text'])
+            n=len(c['text']);z=c['signal'];bits=c['bits'];rate=c['rate'];count=c['count'].detach()
+            policy.append(count*rate.log()-rate-torch.lgamma(count+1))
+            if n:
+                policy.append(-torch.nn.functional.binary_cross_entropy_with_logits(z[:n,1:],bits[:n,1:].to(z),reduction='sum'))
+        executes=bool(c['text'])
         if executes:
             text=c['text'];finished=c['ended'];state=c['acted']
             effect=self.predict_actual_action_outcome(state,c['baseline'])
@@ -1408,7 +1464,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
                     world=c['world'][0].detach().tolist(),goal=c['goal'][0].detach().tolist(),
                     participant=c['other'][0].detach().tolist(),forecast=(c['world']+effect)[0].detach().tolist(),
                     natural_risk=float(c['natural_risk'].detach()),action_risk=float(c['action_risk'].detach()),
-                    thoughts=steps,score=float(gain.detach()),_state=state,_decision=h,_policy=policy,_clock=clock,_trajectory=thought_states)
+                    thoughts=steps,score=float(gain.detach()),intended_gain=float((c['intent_natural']-c['intent_risk']).detach()),extent=float(c['rate'].detach()),_state=state,_decision=h,_policy=policy,_clock=clock,_trajectory=thought_states)
 
     def propose_continuous_action(self,h):
         """One unlabelled native physical action direction, not a teacher's

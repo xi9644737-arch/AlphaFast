@@ -98,6 +98,38 @@ def run(a):
     def norm(name):return next(float(g.norm()) if g is not None else 0 for (n,_),g in zip(pairs,gradients) if n==name)
     ns={n:norm(n) for n in ('tensor_target','tensor_phase','brain_motor','brain_risk','intent_drive.weight','brain_continue.weight','motor_return.weight')}
     check('gradients_reach_native_and_motor',all(ns[n]>0 for n in ('tensor_target','tensor_phase','brain_motor','brain_risk','intent_drive.weight')),ns)
+    # Native extent likelihood has a useful derivative even if the
+    # deterministic physical packet is still empty on inherited weights.
+    intent=m.form_expression_intent(h)[0]
+    sig=m.motor_signal(intent,3)[0]
+    rate,_,_=m.utterance_rate(h,intent,sig)
+    length_loss=rate-2*rate.log()
+    dz=torch.autograd.grad(length_loss,sig,retain_graph=True)[0]
+    check('extent_gradient_before_correct_speech',dz[0,0]<0,float(dz[0,0]))
+    check('extent_ignores_wire_capacity',torch.allclose(rate,m.utterance_rate(h,intent,m.motor_signal(intent,9)[0])[0],atol=1e-6))
+    p,l=m.physical_text_packet(['A'+chr(0x6c34)+chr(0x10ffff)],h)
+    src=PhysicalObservationPacket(p,l)
+    ix=torch.tensor([1]);z=torch.tensor([0]);full=torch.tensor([2]);active=torch.tensor([True])
+    a0=src.acquire(ix,z,full,active,torch.zeros(1,24))
+    a1=src.acquire(ix,z,full,active,torch.full((1,24),torch.pi/2))
+    check('physical_input_two_phase_recovery',(a0.mean+a1.mean-p[:,1]).abs().max()<1e-6,float((a0.mean+a1.mean-p[:,1]).abs().max()))
+    from alpha import local_reorganize
+    torch.manual_seed(881)
+    X=torch.randn(1,2,10,8,dtype=torch.float64)
+    X=X/X.norm()
+    slopes=[]
+    for scale in (1e-1,1e-2,1e-3):
+        tiny=(X*scale).requires_grad_()
+        ys,R,*_=local_reorganize(tiny,details=True,reference_scale=1.)
+        v=torch.autograd.grad(R.square().sum()+R[0,0,0,1],tiny)[0]
+        slopes.append(float(v.norm()))
+    check('closure_small_state_derivative_decays',slopes[1]<slopes[0] and slopes[2]<slopes[1],slopes)
+    # Actual frozen 09b gradient including full imitation objective, not a
+    # training step. This probe uses one original demonstration solely as
+    # a numerical derivative fixture, never as a success claim.
+    original_demo=m.expression_demonstration_loss(h,'水')
+    g=torch.autograd.grad(original_demo,m.tensor_target,allow_unused=False)[0]
+    check('whole_imitation_native_gradient_finite',g.isfinite().all(),float(g.norm()))
     # Eq.35d differentiates through the actual stated virtual correction. A
     # scalar algebra fixture isolates the second-order term, not Alpha skill.
     from action_coordinate_correction import cross_experience_loss

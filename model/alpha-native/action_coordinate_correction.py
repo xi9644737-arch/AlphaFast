@@ -547,10 +547,11 @@ class MultimodeGradientOptimizer:
     def __init__(self,lr=.0003,beta1=.9,beta2=.98):
         self.lr=lr;self.beta1=beta1;self.beta2=beta2;self.steps=0;self.moments={}
 
-    def state_dict(self):return dict(coordinate_system='multimode_effective_gradient_v1',lr=self.lr,beta1=self.beta1,beta2=self.beta2,steps=self.steps,moments=copy.deepcopy(self.moments))
+    def state_dict(self):return dict(coordinate_system='multimode_effective_gradient_v1',native_geometry_version=2,lr=self.lr,beta1=self.beta1,beta2=self.beta2,steps=self.steps,moments=copy.deepcopy(self.moments))
 
     @torch.no_grad()
     def _direction(self,name,g,axes):
+        if not bool(g.abs().max()>0):return torch.zeros_like(g)
         old=self.moments.get(name)
         t=(old.get('t',self.steps) if old is not None else 0)+1
         m0=torch.zeros_like(g) if old is None else old['m']
@@ -591,8 +592,10 @@ class MultimodeGradientOptimizer:
             else:step=self._direction(name,g,self.tensor_axes.get(name,0))
             pieces.append(step.flatten())
         change=torch.cat(pieces)*self.lr
+        if float(raw@change)>=0 and bool(raw.norm()>0):
+            change=-raw/raw.norm()*change.norm()
         c.write(change);self.steps+=1
-        return dict(loss=float(loss.detach()),norm=float(change.norm()),tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))
+        return dict(loss=float(loss.detach()),norm=float(change.norm()),directional_derivative=float(raw@change),tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))
 
 def cross_experience_loss(model,teach_loss,attempt_without_answer,score_after_attempt,virtual_update):
     """Teaching-only Eq.35d. One set of weights; no deployed auxiliary model.

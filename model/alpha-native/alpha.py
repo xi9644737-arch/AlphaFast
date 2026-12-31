@@ -85,13 +85,13 @@ class CoupledRelationAlpha(ActionRelationAlpha):
   X=h.reshape(-1,self.n_relations,self.rel_m,self.k);z=self.rec(h*self.state_scale)+o;z=z/(1+z.square().mean(-1,keepdim=True)).sqrt();ar,br=torch.tanh(z).split((self.m,self.k),-1);ar=ar.reshape(-1,2,self.rel_m);br=br[:,None,:].expand(-1,2,-1);b=unit(br);target=ar/math.sqrt(self.rel_m);q=mv(X,b);residual=target-q;a=unit(residual);t=self.duration.tanh()*residual.norm(dim=-1,keepdim=True)*br.norm(dim=-1,keepdim=True)/math.sqrt(self.k);Y=open_flow(X,a,b,t)
   # Replaces earlier single-field internal reflection; all relations simultaneously evaluate each other's current composition. No added state, no historical path.
   return relation_action(Y).flatten(1)
-def local_reorganize(X,details=False,exposure=None):
+def local_reorganize(X,details=False,exposure=None,reference_scale=0.):
  Xj=X.flip(1);S=X.transpose(-1,-2)@X;Sj=S.flip(1);Q=Xj.transpose(-1,-2)@X;M=Q.transpose(-1,-2)@Q;K=S@M-M@S;K=.5*(K-K.transpose(-1,-2));W=S@Sj@S;W=.5*(W+W.transpose(-1,-2));I=torch.eye(X.shape[-1],device=X.device,dtype=X.dtype)
  # Rescale the valid quadratic bound to the current PSD magnitudes rather than its universal worst case.
  # For S<=uI, M<=vI the centered expansion gives G>=<K,D>-(uv/2)||D||².
  # Frobenius norms upper bound u,v. Also beta>=||W|| to keep the polar condition bounded.
  def fn(A):return A.square().sum((-1,-2),keepdim=True).clamp_min(1e-30).sqrt()
- beta=torch.maximum(fn(S)*fn(M),fn(W)).clamp_min(1e-12);increment=(W+K)/beta
+ beta=torch.maximum(fn(S)*fn(M),fn(W)).clamp_min(1e-12)+reference_scale;increment=(W+K)/beta
  if exposure is not None:increment=increment*exposure.unsqueeze(-1)
  A=I+increment;R=polar_stable(A);Y=X@R
  return (Y,R,beta,K,W,S,M) if details else Y
