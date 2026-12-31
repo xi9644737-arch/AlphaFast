@@ -337,7 +337,7 @@ fn batch_categorical(z:&Tensor,sample:bool)->(Tensor,Tensor){
 impl Model {
     pub fn new(parameters:BTreeMap<String,Tensor>,residual_strength:f64)->FieldResult<Self>{Self::new_at(parameters,residual_strength,9)}
     pub fn new_at(parameters:BTreeMap<String,Tensor>,residual_strength:f64,operator_version:u64)->FieldResult<Self>{
-        if !((6..=14).contains(&operator_version)||(16..=19).contains(&operator_version)){return Err("unsupported explicit native relation law".into())}
+        if !((6..=14).contains(&operator_version)||(16..=20).contains(&operator_version)){return Err("unsupported explicit native relation law".into())}
         let brain=if operator_version>=16{524}else{360};let view=brain+120;let expected=[("tensor_feedback",vec![16,view,2,2,2]),("tensor_eye_input",vec![120,if operator_version>=17{144}else{48},2,2,2]),("tensor_eye_feedback",vec![120,16,2,2,2]),("tensor_eye_output",vec![48,120,2,2,2]),("tensor_target",vec![45,16,2]),("tensor_phase",vec![8,16,2,2]),("tensor_brain_read",vec![2,2,2]),("brain_motor",vec![96,brain,2,2,2]),("observation_action.weight",vec![12,19]),("rec.weight",vec![48,320]),("tensor_world_intent",vec![6,2,brain,2,2,2])];
         for (k,sh) in expected{match parameters.get(k){Some(t) if t.size()==sh && finite(t)=>(),_=>return Err(format!("invalid native parameter {k}"))}}
         if operator_version>=16{for(k,sh)in [("tensor_expression_effect",vec![2,brain,2,2,2]),("brain_risk",vec![1,brain,2,2,2]),("future_readout.weight",vec![48,brain])]{if parameters.get(k).is_none_or(|t|t.size()!=sh||!finite(t)){return Err(format!("invalid native expanded read parameter {k}"))}}}
@@ -487,9 +487,47 @@ impl Model {
         let relation=if write{
             let c=Tensor::cat(&[drive,q.shallow_clone(),next.shallow_clone(),Tensor::ones([n,1],(h.kind(),h.device()))],1);
             let projected=bundle.map(|set|linear(&c,&set.targets,None));
-            let rates=projected.as_ref().map(|v|v.narrow(1,90,3)).unwrap_or_else(||linear(&c,self.p("query_w"),None)).softplus()*&span;
+            let kappa=projected.as_ref().map(|v|v.narrow(1,90,3)).unwrap_or_else(||linear(&c,self.p("query_w"),None)).softplus();
+            let rates=&kappa*&span;
+            // V20: separate the actually received message direction from its
+            // exposure. For x=h+Jm, next=f_tau(x)+alpha_h Jm, so the original
+            // V target contains alpha_h*T_i*m. Correct only that component,
+            // reusing the existing 48 columns T_i=V_ih J.
+            let receipt_projection=if self.operator_version>=20&&receipt{
+                let start=self.query_dimension()+90;
+                let t=if let Some(set)=bundle{set.targets.narrow(0,0,90).narrow(1,start,48)}else{
+                    Tensor::cat(&[self.p("query_V1").narrow(1,start,48),self.p("query_V2").narrow(1,start,48),self.p("query_V3").narrow(1,start,48)],0)
+                };
+                Some(linear(&external.narrow(1,0,48),&t,None))
+            }else{None};
+            let exposure=-(-&span).expm1();
             let mut b=Vec::new();let mut checks=vec![rates.isfinite().all(),rates.ge(0.).all()];if self.operator_version>=16{checks.push(valid_span);}for (i,start,rows,name) in [(0,120,20,"query_V1"),(1,280,20,"query_V2"),(2,440,5,"query_V3")]{
-                let x=&read.matrices[i];let raw=read.raw_axes.select(1,i as i64);let unit=read.units.select(1,i as i64);let u=projected.as_ref().map(|v|v.narrow(1,(i as i64)*40,rows*2)).unwrap_or_else(||linear(&c,self.p(name),None));let rate=rates.narrow(1,i as i64,1);let alpha=-(-&rate).expm1();if self.operator_version>=13{if let Some(ref mut k)=known{k[i].push((unit.shallow_clone(),u.shallow_clone(),alpha.shallow_clone()));}}b.push(fold(&if self.operator_version>=13{checks.push(x.isfinite().all());checks.push(raw.isfinite().all());checks.push(u.isfinite().all());let y=x+outer(&(&alpha*(u-&read.raw_reads[i])),&unit);checks.push(y.isfinite().all());y}else{ellipsoid_write(x,&raw,&u,&rate)?},rows));
+                let x=&read.matrices[i];let raw=read.raw_axes.select(1,i as i64);let unit=read.units.select(1,i as i64);let u=projected.as_ref().map(|v|v.narrow(1,(i as i64)*40,rows*2)).unwrap_or_else(||linear(&c,self.p(name),None));let rate=rates.narrow(1,i as i64,1);let alpha=-(-&rate).expm1();
+                let direct=receipt_projection.as_ref().map(|v|v.narrow(1,(i as i64)*40,rows*2));
+                if self.operator_version>=13{if let Some(ref mut k)=known{
+                    // For a known positive exposure, the equivalent target is
+                    // u-alpha_h*T*m+T*m/tau. At tau=0 the update is identity.
+                    let effective=if let Some(t)=&direct{let safe=span.where_self(&span.gt(0.),&Tensor::ones_like(&span));&u-&exposure*t+t/safe}else{u.shallow_clone()};
+                    k[i].push((unit.shallow_clone(),effective,alpha.shallow_clone()));
+                }}
+                b.push(fold(&if self.operator_version>=13{
+                    checks.push(x.isfinite().all());checks.push(raw.isfinite().all());checks.push(u.isfinite().all());
+                    let increment=&alpha*(&u-&read.raw_reads[i]);
+                    let increment=if let Some(t)=direct{
+                        // g=kappa*exprel(-kappa*tau), continuous at zero.
+                        // The small argument series has O(z^4) remainder,
+                        // below f64 roundoff here; no norm floor or gain cap.
+                        let k=kappa.narrow(1,i as i64,1).to_kind(Kind::Double);
+                        let z=&k*span.to_kind(Kind::Double);let small=z.abs().le(1e-4);
+                        let safe=z.where_self(&small.logical_not(),&Tensor::ones_like(&z));
+                        let regular=-(-&z).expm1()/safe;
+                        let series=Tensor::ones_like(&z)-&z*0.5+z.square()/6.-z.square()*&z/24.;
+                        let g=k*series.where_self(&small,&regular);
+                        let correction=(g-(&alpha*&exposure).to_kind(Kind::Double))*t.to_kind(Kind::Double);
+                        increment+correction.to_kind(h.kind())
+                    }else{increment};
+                    let y=x+outer(&increment,&unit);checks.push(y.isfinite().all());y
+                }else{ellipsoid_write(x,&raw,&u,&rate)?},rows));
             }if self.operator_version>=13&&!boolean(&Tensor::stack(&checks,0).all()){return Err("nonfinite free relation event or finite representation overflow".into())}Tensor::cat(&[h.narrow(1,0,120),b.remove(0),b.remove(0),b.remove(0)],1)
         }else{h.narrow(1,0,480)};
         let out=Tensor::cat(&[relation,next.reshape([n,self.query_dimension()/8,2,2,2])],1);if self.operator_version>=14{Ok(out)}else{Ok(out.where_self(&span.gt(0.).reshape([n,1,1,1,1]),h))}
@@ -1084,8 +1122,8 @@ impl Model {
         let amplitude=if self.operator_version>=14{
             // Norm at an exactly absent message has zero chosen subgradient;
             // avoid differentiating sqrt(0) after a zero transpose signal.
-            let sq=sum_last(&m.square());let positive=sq.gt(0.);
-            sq.where_self(&positive,&Tensor::ones_like(&sq)).sqrt()*positive.to_kind(m.kind())
+            let q=if self.operator_version>=20{m.to_kind(Kind::Double)}else{m.shallow_clone()};let sq=sum_last(&q.square());let positive=sq.gt(0.);
+            (sq.where_self(&positive,&Tensor::ones_like(&sq)).sqrt()*positive.to_kind(sq.kind())).to_kind(m.kind())
         }else{sum_last(&m.square()).sqrt()};
         if self.operator_version>=11{return self.query_event_record(h,m,&amplitude,true,true,None,bundle)}
         if !finite(&amplitude){return Err("nonfinite delivered signal".into())}
@@ -2064,6 +2102,50 @@ impl Model {
     }
     /// Frozen physical-receipt check only. No new model behavior is claimed
     /// from this fixture and no optimizer or persistent state is modified.
+    /// One frozen, non-training numerical witness for the V20 receipt law.
+    /// Uses the same inherited W, h and parameters, not external task labels.
+    pub fn verify_v20_weak_receipt(&self,h:&Tensor)->FieldResult<[f64;7]>{
+        if self.operator_version!=20||h.size()[0]<1{return Err("weak-receipt witness requires v20 frozen parent".into())}
+        tch::no_grad(||{
+            let state=h.narrow(0,0,1).detach();let d=self.query_dimension();let old=self.p("query_V1");
+            let t=Tensor::cat(&[old.narrow(1,d+90,48),self.p("query_V2").narrow(1,d+90,48),self.p("query_V3").narrow(1,d+90,48)],0);
+            let strongest=t.square().sum_dim_intlist(&[0i64][..],false,t.kind()).argmax(None,false).int64_value(&[]);
+            let direction=Tensor::arange(48,(Kind::Int64,state.device())).eq(strongest).to_kind(state.kind()).reshape([1,48]);
+            let zero_message=Tensor::zeros_like(&direction);
+            let fixed_zero=self.apply_message(&state,&zero_message)?;
+            let silent_thought=self.think(&state,0.137)?;
+            let zero_error=(&fixed_zero-&state).abs().max().double_value(&[]);
+            let thought_error=(silent_thought.narrow(1,120,360)-state.narrow(1,120,360)).abs().max().double_value(&[]);
+            // Actual fixed-H parameters, constructed opposite perturbations only
+            // to expose the small-message numerical order. No fabricated ACK.
+            let legacy=Self{parameters:self.parameters.iter().map(|(name,t)|(name.clone(),t.shallow_clone())).collect(),residual_strength:self.residual_strength,operator_version:19};
+            let relation=|x:&Tensor|x.narrow(1,120,360);
+            let mut slopes=[0.;4];let mut approx=0.;let mut target=0.;
+            for (j,eps) in [0.01f64,0.001].into_iter().enumerate(){
+                let m=&direction*eps;
+                let a=self.apply_message(&state,&m)?;let b=self.apply_message(&state,&(-&m))?;
+                let l=legacy.apply_message(&state,&m)?;let r=legacy.apply_message(&state,&(-&m))?;
+                slopes[2*j]=(&relation(&l)-&relation(&r)).norm().double_value(&[])/(2.*eps);
+                slopes[2*j+1]=(&relation(&a)-&relation(&b)).norm().double_value(&[])/(2.*eps);
+                if j==1{
+                    // Independent first-order coefficient at tau=0.
+                    let drive=state.narrow(1,480,d/8).reshape([1,d]);let read=self.query_read(&state,&drive);
+                    let c=Tensor::cat(&[drive.shallow_clone(),read.q.shallow_clone(),drive,Tensor::ones([1,1],(state.kind(),state.device()))],1);
+                    let k=linear(&c,self.p("query_w"),None).softplus();
+                    let mut rows=Vec::new();
+                    for (i,n) in [(0,40),(1,40),(2,10)]{let value=linear(&direction,&t.narrow(0,40*i,n),None)*k.narrow(1,i,1);rows.push(fold(&outer(&value,&read.units.select(1,i)),n/2));}
+                    let derivative=Tensor::cat(&rows,1);target=derivative.norm().double_value(&[]);
+                    approx=((relation(&a)-relation(&b))/(2.*eps)-&derivative).norm().double_value(&[]);
+                }
+            }
+            let report=[zero_error,thought_error,slopes[0],slopes[1],slopes[2],slopes[3],approx/(1.+target)];
+            if report.iter().any(|v|!v.is_finite())||zero_error!=0.||thought_error!=0.{return Err(format!("weak message identity/pure thought witness failed {report:?}"))}
+            // Report rather than claim a nonzero direction for every possible
+            // learned T or a universal epsilon accuracy in finite precision.
+            println!("native V20 frozen weak receipt: eps=.01/.001 old/new directional slopes {:?}; analytic coefficient norm {target:.9e}, relative finite-epsilon deviation {:.9e}; zero/think relation unchanged",slopes,report[6]);
+            Ok(report)
+        })
+    }
     pub fn verify_v17_physical_receipt(&self,h:&Tensor)->FieldResult<[f64;8]>{
         if self.operator_version!=17||h.size()[0]<1{return Err("physical receipt verification requires explicit v17".into())}
         use crate::physical::{PhysicalPacket,RawSource};

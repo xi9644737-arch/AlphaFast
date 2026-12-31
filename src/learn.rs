@@ -8,7 +8,7 @@ use tch::{no_grad, Kind, Tensor};
 type R<T> = Result<T, String>;
 const CHART: [&str;4] = ["code","rec.weight","sensor.weight","visual_residual"];
 const VERSION: &str = "physical_codec.version_counter";
-pub const NATIVE_GEOMETRY_VERSION:u64=19;
+pub const NATIVE_GEOMETRY_VERSION:u64=20;
 pub const NATIVE_COORDINATE_SYSTEM:&str="native_relation_event_direct_v2";
 pub const NATIVE_COVECTOR_SYSTEM:&str="native_relation_event_covector_v3";
 /// Kept as exact archival tensors in the 68-value checkpoint schema. None
@@ -261,12 +261,12 @@ pub fn migrate_native_v14(params:&mut BTreeMap<String,Tensor>,optimizer:&mut Opt
 pub fn migrate_native_v15(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState)->R<MigrationAudit>{migrate_warm_geometry(params,optimizer,15)}
 fn migrate_warm_geometry(params:&BTreeMap<String,Tensor>,optimizer:&mut OptimizerState,target:u64)->R<MigrationAudit>{
     let prior=optimizer.native_geometry_version;
-    let covector=(16..=19).contains(&target)&&prior==target&&optimizer.coordinate_system==NATIVE_COVECTOR_SYSTEM;
+    let covector=(16..=20).contains(&target)&&(prior==target||(target==20&&prior==19))&&optimizer.coordinate_system==NATIVE_COVECTOR_SYSTEM;
     if !(target-1..=target).contains(&prior)||(!covector&&optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM)||!live_native(params)||params.len()!=(if target>=19{83}else if target>=18{80}else{79}){return Err(format!("v{target} requires complete adjacent active geometry"))}
     let dormant:Vec<_>=DORMANT_PARAMETERS.iter().chain(V11_RETIRED.iter()).copied().collect();
     if dormant.iter().any(|n|params.get(*n).is_none_or(|t|t.requires_grad()))||optimizer.moments.keys().any(|n|dormant.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str())){return Err(format!("v{target} retired field must remain frozen"))}
     let template=params.get("query_A").ok_or("missing wide query relation")?;
-    if target==19{v19_eye_shapes(params)?;}
+    if target>=19{v19_eye_shapes(params)?;}
     for(n,sh)in QUERY_V13_SHAPES{if params.get(n).is_none_or(|t|t.size()!=sh||!t.requires_grad()||t.kind()!=template.kind()||t.device()!=template.device()||!finite(t)){return Err(format!("invalid v{target} inherited active coordinate {n}"))}}
     if !optimizer.lr.is_finite()||optimizer.lr<=0.||!optimizer.beta1.is_finite()||!optimizer.beta2.is_finite()||!(0. ..1.).contains(&optimizer.beta1)||!(0. ..1.).contains(&optimizer.beta2){return Err("invalid inherited warm optimizer hyperparameters".into())}
     for(name,m)in &optimizer.moments{
@@ -428,6 +428,13 @@ pub fn migrate_native_v19(params:&mut BTreeMap<String,Tensor>,optimizer:&mut Opt
     staged_opt.native_geometry_version=19;
     let mut audit=migrate_warm_geometry(&staged,&mut staged_opt,19)?;audit.previous_geometry=prior;
     *params=staged;*optimizer=staged_opt;Ok(audit)
+}
+/// V20 keeps the exact native storage and changes only the actual receipt
+/// transport law. Historical covectors are retained verbatim as prior;
+/// current revision12 calibrates from actual g only on accepted learning.
+pub fn migrate_native_v20(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState)->R<MigrationAudit>{
+    if !matches!(optimizer.native_geometry_version,19|20){return Err("v20 requires actual closed v19 parent or v20 continuation".into())}
+    migrate_warm_geometry(params,optimizer,20)
 }
 /// Log-density of exactly the sampled full physical decision. A deterministic
 /// component contributes no policy gradient; no alternate-policy probability.
@@ -1060,7 +1067,7 @@ fn risk_holdout_once(chart:&EffectiveChart,opt:&OptimizerState,e:&RiskConditionE
   // Select the prior only from original optimizer metadata, never current
   // targets or gradient. An incompatible/missing historical block means
   // an explicitly reported full identity metric for this diagnostic.
-  let compatible=opt.coordinate_system==NATIVE_COVECTOR_SYSTEM&&opt.moment_risk_revision==CURRENT_V18_RISK_REVISION&&
+  let compatible=opt.coordinate_system==NATIVE_COVECTOR_SYSTEM&&opt.moment_risk_revision==native_objective_revision(opt.native_geometry_version)&&
      [("brain_risk",vec![1,360,2,2,2],3usize),("brain_risk#native_h",vec![1,164,2,2,2],3),("brain_risk_bias",vec![],0)].iter().all(|(name,shape,axes)|opt.moments.get(*name).is_some_and(|m|m.t>0&&m.m.size()==*shape&&m.covariance.len()==*axes&&finite(&m.v)&&m.covariance.iter().all(finite)));
   let q=if compatible{report.prior_metric_source="historical pre-window revision-matched risk moments".into();risk_metric_map(&b,chart,&opt.moments,opt)?}else{report.prior_metric_source="identity: historical revision/coordinate block incompatible or missing".into();b.shallow_clone()};
   let gram=b.matmul(&q.transpose(0,1));sample_mem(&mut report);drop(q);drop(b);
@@ -1187,6 +1194,24 @@ fn signed_metric_correction(chart:&EffectiveChart,g:&Tensor,cov:&Tensor,moments:
  r.part_slopes_after=parts.iter().map(|(x,_)|dot(x,&after)).collect();r.directional_metric_after=signed_direction_metric(Some(e),&after);
  Ok((revised,r))
 }
+/// Current metric4: observe actual signed work without applying any fixed
+/// worst-global-phi curvature. At the frozen density reference phi''(0)=0;
+/// the same-history finite trial already evaluates the complete nonlinear J.
+/// The legacy L-weighted directional number is reported only as an unapplied
+/// historical diagnostic, never used to rotate or scale the proposal.
+fn signed_work_diagnostics(g:&Tensor,cov:&Tensor,e:&SignedMetricEvidence,scale:f64)->R<SignedCurvatureReport>{
+ let s=&e.gradient;let w=e.coefficient_mass;
+ if s.size()!=g.size()||!finite(s)||!w.is_finite()||w<=0.{return Err("unverified actual signed diagnostic support".into())}
+ let parts:Vec<(&Tensor,f64)>=if e.parts.is_empty(){vec![(s,w)]}else{e.parts.iter().map(|(x,m)|(x,*m)).collect()};
+ if parts.len()>3||parts.iter().any(|(x,m)|x.size()!=g.size()||!finite(x)||!m.is_finite()||*m<=0.){return Err("invalid actual signed partition support".into())}
+ let mass=parts.iter().map(|(_,m)|*m).sum::<f64>();let ss=Tensor::stack(&parts.iter().map(|(x,_)|x.shallow_clone()).collect::<Vec<_>>(),0);
+ let sum=ss.sum_dim_intlist(&[0i64][..],false,ss.kind());let aggregate_error=norm(&(&sum-s));
+ if (mass-w).abs()>1e-8*w.abs().max(1.)||aggregate_error>1e-4*(norm(s)+ss.norm().double_value(&[])).max(1e-20){return Err("actual signed partition does not reproduce aggregate support".into())}
+ let d=-cov*scale;let dense=g-s;let slopes=parts.iter().map(|(x,_)|precise_dot(x,&d)).collect::<Vec<_>>();
+ let ds=precise_dot(s,&d);let dd=precise_dot(&dense,&d);let dg=precise_dot(g,&d);
+ let legacy_q=signed_direction_metric(Some(e),&d);
+ Ok(SignedCurvatureReport{metric_revision:4,part_masses:parts.iter().map(|(_,m)|*m).collect(),part_norms:parts.iter().map(|(x,_)|norm(x)).collect(),part_slopes_before:slopes.clone(),part_slopes_after:slopes,accepted_part_slopes:None,directional_metric_before:legacy_q,directional_metric_after:legacy_q,applied:false,reason:"raw SPD and factual risk metric only; signed work recorded, legacy global bound diagnostic NOT applied or used for initial scale".into(),coefficient_mass:w,signed_gradient_norm:norm(s),joint_gradient_norm:norm(g),local_phi_curvature_bound:signed_phi_curvature(),metric_energy:0.,signed_slope_before:ds,signed_slope_after:ds,dense_slope_before:dd,dense_slope_after:dd,total_slope_before:dg,total_slope_after:dg,before_norm:norm(&d),after_norm:norm(&d),accepted_signed_slope:None,accepted_dense_slope:None})
+}
 /// These coordinates enter only the likelihood of factual, sampled
 /// observation/thought choices. Replay injects the already completed
 /// measurement, duration, and self-eye command receipt; it does not
@@ -1203,7 +1228,7 @@ fn risk6_policy_only(name:&str)->bool{
 fn native_covector_change(chart:&EffectiveChart,row:&Tensor,opt:&OptimizerState,evidence:Option<&MotorConditionEvidence>,signed:Option<&SignedMetricEvidence>,risk_evidence:Option<&RiskConditionEvidence>)->R<(Tensor,BTreeMap<String,Moment>,BTreeMap<String,CovectorDomain>,Option<MotorCurvatureReport>,Option<SignedCurvatureReport>,Option<RiskConditionalReport>)>{
  let legacy=opt.coordinate_system==NATIVE_COORDINATE_SYSTEM;
  if !legacy&&opt.coordinate_system!=NATIVE_COVECTOR_SYSTEM{return Err("unknown native covector chart".into())}
- let revised_risk=opt.native_geometry_version>=18&&opt.moment_risk_revision!=CURRENT_V18_RISK_REVISION;
+ let revised_risk=opt.native_geometry_version>=18&&opt.moment_risk_revision!=native_objective_revision(opt.native_geometry_version);
  // Revisions 5→6→7 change differentiable risk/terminal replay, not the
  // pure policy-coordinate history. Preserve those covectors and clocks;
  // other domains are separately calibrated against the current actual g.
@@ -1211,6 +1236,8 @@ fn native_covector_change(chart:&EffectiveChart,row:&Tensor,opt:&OptimizerState,
  // all old shared covectors are shape priors only, never preserved history.
  // Revision 10→11 changes the actual resource-credit units again: prior
  // covectors are calibrated against current real g, not relabeled as new evidence.
+ // Revision 11→12 replaces covered projection residuals with actual external
+ // matched-ACK residuals, so the same calibration rule applies to new true g.
  let preserve_policy=revised_risk&&!legacy&&opt.native_geometry_version==19&&CURRENT_V18_RISK_REVISION==7&&matches!(opt.moment_risk_revision,5|6);
  let mut moments=if legacy||revised_risk{BTreeMap::new()}else{clone_moments(&opt.moments)};
  if preserve_policy{
@@ -1248,7 +1275,11 @@ fn native_covector_change(chart:&EffectiveChart,row:&Tensor,opt:&OptimizerState,
  // Recompute the affected domain proposals after the positive mean-curvature
  // correction; all other domains preserve the same current metric direction.
  if curvature.as_ref().is_some_and(|r|r.applied){let i=chart.names.iter().position(|n|n=="brain_motor").ok_or("missing native motor chart")?;let b=chart.names.iter().position(|n|n=="brain_motor_bias").ok_or("missing native motor bias")?;let x=mapped[i].reshape(chart.base["brain_motor"].size());stats.get_mut("brain_motor").unwrap().proposed_norm=norm(&x.narrow(1,0,360))*s;stats.get_mut("brain_motor#native_h").unwrap().proposed_norm=norm(&x.narrow(1,360,164))*s;stats.get_mut("brain_motor_bias").unwrap().proposed_norm=norm(&mapped[b])*s;}
- let mut signed_report=None;if let Some(e)=signed{if let Ok((revised,proof))=signed_metric_correction(chart,row,&cov,&moments,opt,motor_correction.as_ref(),risk_correction.as_ref(),e,s){cov=revised;signed_report=Some(proof);}}
+ let mut signed_report=None;if let Some(e)=signed{
+   if opt.native_geometry_version>=20&&CURRENT_V18_RISK_REVISION>=12{
+     signed_report=signed_work_diagnostics(row,&cov,e,s).ok();
+   }else if let Ok((revised,proof))=signed_metric_correction(chart,row,&cov,&moments,opt,motor_correction.as_ref(),risk_correction.as_ref(),e,s){cov=revised;signed_report=Some(proof);}
+ }
  let change=-cov*s;if !finite(&change)||row.dot(&change).double_value(&[])>=0.{return Err("native actual covector metric lost strict descent".into())}
  if let (Some(r),Some(ev))=(risk_report.as_mut(),risk_evidence){if r.applied{r.slope_before*=s;r.curvature_before*=s*s;let(s1,h1,_)=risk_conditional_stats(ev,&risk_vectors(chart,&change)?);r.slope_after=s1;r.curvature_after=h1;}}
  refresh_proposed_domains(chart,&change,&mut stats);
@@ -1543,17 +1574,19 @@ fn finite_conditional_eta_step(chart:&EffectiveChart,e:&MotorConditionEvidence,e
 #[derive(Clone,Debug,serde::Serialize)]
 pub struct FiniteDirectionProposal{pub family:usize,pub support:usize,pub history_step:Option<u64>,pub similarity:f64,pub support_ratio:f64,pub reliability:f64,pub work:[f64;3],pub slope:f64,pub estimated_fixed_positive_metric:Option<f64>,pub signed_positive_metric:f64,pub historical_curvature:Option<f64>,pub historical_rest_curvature:Option<f64>,pub rest_scale:f64,pub initial_scale:f64}
 /// Propose the same true current joint direction, with only its current
-/// positive conditional/signed metric used for the first scalar trial.
+/// positive conditional metric used for the first scalar trial only in
+/// historical revisions. Current metric4 starts at scalar one, without a
+/// signed global-bound brake or historical direction factor.
 /// Aggregate cross-window work magnitudes cannot certify the same direction
 /// or Hessian, nor can a whole finite residual identify a subblock curvature.
 /// Historical records remain archival evidence, never a proposal factor.
-fn finite_direction_proposal(chart:&EffectiveChart,g:&Tensor,change:&Tensor,_base:&Tensor,hint:Option<FiniteDirectionHint>,_step:u64,e:Option<&MotorConditionEvidence>,signed:Option<&SignedMetricEvidence>,family:usize,_natural:bool)->R<(Tensor,FiniteDirectionProposal)>{
+fn finite_direction_proposal(chart:&EffectiveChart,g:&Tensor,change:&Tensor,_base:&Tensor,hint:Option<FiniteDirectionHint>,_step:u64,e:Option<&MotorConditionEvidence>,signed:Option<&SignedMetricEvidence>,family:usize,_natural:bool,metric_revision:u64)->R<(Tensor,FiniteDirectionProposal)>{
  let ix=finite_direction_slices(chart)?;let support=finite_support(e);let d=change.detach_copy();
  let slope=precise_dot(g,&d);let work=finite_domain_work(g,&d,&ix);
  let fixed=finite_fixed_risk(chart,&d,&ix,e);
- let signed_q=signed_direction_metric(signed,&d);
+ let signed_q=if metric_revision>=4{0.}else{signed_direction_metric(signed,&d)};
  let power=-slope;let estimate=fixed.unwrap_or(0.)+signed_q;
- let scale=if estimate.is_finite()&&estimate>0.&&power.is_finite()&&power>0.{(power/estimate).min(1.)}else{1.};
+ let scale=if metric_revision<4&&estimate.is_finite()&&estimate>0.&&power.is_finite()&&power>0.{(power/estimate).min(1.)}else{1.};
  if !finite(&d)||!slope.is_finite()||slope>=0.||!scale.is_finite()||scale<=0.{return Err("invalid finite current same-direction descent proposal".into())}
  Ok((d,FiniteDirectionProposal{family,support,history_step:hint.map(|h|h.step),similarity:0.,support_ratio:0.,reliability:0.,work,slope,estimated_fixed_positive_metric:fixed,signed_positive_metric:signed_q,historical_curvature:None,historical_rest_curvature:None,rest_scale:1.,initial_scale:scale}))
 }
@@ -1685,7 +1718,8 @@ where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>>,S:FnMut(&BTreeMap<
 }
 /// One coordinate sum of true globally weighted tile gradients; parameters
 /// must remain fixed for every tile. No retained tile graph or fabricated rows.
-pub const CURRENT_V18_RISK_REVISION:u64=11; // raw same-H joint NLL + actual processed-pair source resource credit (no hardware profile)
+pub const CURRENT_V18_RISK_REVISION:u64=12; // actual external matched-ACK wire feedback, raw NLL and intrinsic resource credit retained
+fn native_objective_revision(geometry:u64)->u64{match geometry{20=>CURRENT_V18_RISK_REVISION,19=>11,18=>5,_=>1}}
 pub struct JointGradientAccumulator{chart:EffectiveChart,sum:Option<Tensor>,signed_sum:Option<Tensor>,signed_parts:BTreeMap<usize,Tensor>,vjp:VjpReport}
 impl JointGradientAccumulator{
  pub fn new(params:&BTreeMap<String,Tensor>)->R<Self>{Ok(Self{chart:EffectiveChart::new(params)?,sum:None,signed_sum:None,signed_parts:BTreeMap::new(),vjp:VjpReport::default()})}
@@ -1768,8 +1802,8 @@ where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>> {
     }
 
 
-    if (16..=19).contains(&optimizer.native_geometry_version){v16_read_shapes(params,true)?;v17_eye_shape(params,optimizer.native_geometry_version>=17)?;if optimizer.native_geometry_version==19{v19_eye_shapes(params)?;}} if (11..=19).contains(&optimizer.native_geometry_version){if V11_RETIRED.iter().any(|n|params.get(*n).is_none_or(|t|t.requires_grad()))||optimizer.moments.keys().any(|n|V11_RETIRED.contains(&n.as_str()))||(if optimizer.native_geometry_version>=13{&QUERY_V13_SHAPES[..]}else{&QUERY_PARAMETER_SHAPES[..]}).iter().any(|(n,s)|params.get(*n).is_none_or(|t|!t.requires_grad()||t.size()!=*s)){return Err("invalid active native query optimizer coordinates".into());}} if live_native(params) && (!(9..=NATIVE_GEOMETRY_VERSION).contains(&optimizer.native_geometry_version) || (optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM && !((16..=19).contains(&optimizer.native_geometry_version)&&optimizer.coordinate_system==NATIVE_COVECTOR_SYSTEM)) || DORMANT_PARAMETERS.iter().any(|k|params.get(*k).map(|t|t.requires_grad()).unwrap_or(true)) || optimizer.moments.keys().any(|n|DORMANT_PARAMETERS.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str()))) {return Err("live native optimization requires explicit versioned native migration".into());} let chart=EffectiveChart::new(params)?;
-    let objective_revision=if optimizer.native_geometry_version>=18{CURRENT_V18_RISK_REVISION}else{1};let mut report=UpdateReport::rejected("no strict common improvement");report.finite_direction_hints=optimizer.line_trust.map(|h|h.filter(|v|v.risk_revision==objective_revision&&v.metric_revision==2));report.objective_names=groups.iter().map(|g|g.name.clone()).collect();report.objective_values=groups.iter().map(|g|g.loss.reshape([]).double_value(&[])).collect();
+    if (16..=20).contains(&optimizer.native_geometry_version){v16_read_shapes(params,true)?;v17_eye_shape(params,optimizer.native_geometry_version>=17)?;if optimizer.native_geometry_version>=19{v19_eye_shapes(params)?;}} if (11..=20).contains(&optimizer.native_geometry_version){if V11_RETIRED.iter().any(|n|params.get(*n).is_none_or(|t|t.requires_grad()))||optimizer.moments.keys().any(|n|V11_RETIRED.contains(&n.as_str()))||(if optimizer.native_geometry_version>=13{&QUERY_V13_SHAPES[..]}else{&QUERY_PARAMETER_SHAPES[..]}).iter().any(|(n,s)|params.get(*n).is_none_or(|t|!t.requires_grad()||t.size()!=*s)){return Err("invalid active native query optimizer coordinates".into());}} if live_native(params) && (!(9..=NATIVE_GEOMETRY_VERSION).contains(&optimizer.native_geometry_version) || (optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM && !((16..=20).contains(&optimizer.native_geometry_version)&&optimizer.coordinate_system==NATIVE_COVECTOR_SYSTEM)) || DORMANT_PARAMETERS.iter().any(|k|params.get(*k).map(|t|t.requires_grad()).unwrap_or(true)) || optimizer.moments.keys().any(|n|DORMANT_PARAMETERS.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str()))) {return Err("live native optimization requires explicit versioned native migration".into());} let chart=EffectiveChart::new(params)?;
+    let objective_revision=native_objective_revision(optimizer.native_geometry_version);let mut report=UpdateReport::rejected("no strict common improvement");report.finite_direction_hints=optimizer.line_trust.map(|h|h.filter(|v|v.risk_revision==objective_revision&&v.metric_revision==if objective_revision>=12{4}else{2}));report.objective_names=groups.iter().map(|g|g.name.clone()).collect();report.objective_values=groups.iter().map(|g|g.loss.reshape([]).double_value(&[])).collect();
     // The former per-coordinate ψ motor metric, two-plane proposal and
     // finite η remainder are not derivatives of raw joint NLL. Exclude
     // them entirely on revision10; old archived objective code is kept
@@ -1778,7 +1812,7 @@ where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>> {
     let motor_evidence=if objective_revision>=10{None}else{motor_evidence};
     let mode=if precomputed.is_some(){"joint".into()}else{std::env::var("UNDEFINED_LEARNING_MODE").unwrap_or_else(|_|if live_native(params){"joint".into()}else{"exact".into()})};
     if !matches!(mode.as_str(),"joint"|"exact"){return Err("unknown UNDEFINED_LEARNING_MODE".into())}
-    report.learning_mode=mode.clone(); let covector_chart=live_native(params)&&(16..=19).contains(&optimizer.native_geometry_version);report.bounded_score_reference=covector_chart&&reuse_exact_baseline; if covector_chart&&mode!="joint"{return Err("current native covector optimizer requires its single real joint objective".into())}
+    report.learning_mode=mode.clone(); let covector_chart=live_native(params)&&(16..=20).contains(&optimizer.native_geometry_version);report.bounded_score_reference=covector_chart&&reuse_exact_baseline; if covector_chart&&mode!="joint"{return Err("current native covector optimizer requires its single real joint objective".into())}
     let plan=if mode=="joint"{Some(JointEvidencePlan::new(report.objective_names.iter().cloned())?)}else{None};
     let joint_groups=if let Some(p)=&plan{report.joint_weights=p.weights.clone();vec![LossGroup{name:"actual_joint_evidence".into(),loss:p.score(groups)?}]}else{vec![]};
     let direction_groups=if plan.is_some(){&joint_groups[..]}else{groups};report.gradient_names=direction_groups.iter().map(|g|g.name.clone()).collect();
@@ -1804,7 +1838,7 @@ where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>> {
         let adaptive_norm=norm(&Tensor::cat(&pieces,0));let common_norm=norm(&common);
         let change=&common/common_norm*(optimizer.lr*adaptive_norm);
         (change,moments)};
-        let metric_revision=if report.risk_conditional.as_ref().is_some_and(|r|r.applied){3}else{2};
+        let metric_revision=if objective_revision>=12{4}else if report.risk_conditional.as_ref().is_some_and(|r|r.applied){3}else{2};
         report.finite_direction_hints=optimizer.line_trust.map(|h|h.filter(|v|v.risk_revision==objective_revision&&v.metric_revision==metric_revision).map(|mut v|{v.rest_curvature_per_work2=None;v}));
         let mut natural_rest_trust=None;let original_change=change.shallow_clone();
         let mut change=if covector_chart{if let Some(ev)=motor_evidence.as_ref(){match physical_natural_change(&chart,&rows.get(0),&change,optimizer,ev){Ok((d,r,t))=>{refresh_proposed_domains(&chart,&d,&mut report.covector_domains);report.physical_natural=Some(r);natural_rest_trust=t;d},Err(reason)=>{report.physical_natural_fallback=Some(reason);change}}}else{change}}else{change};
@@ -1853,7 +1887,7 @@ where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>> {
             let trial_direction=if structured_active{if original_eta_mode{"two_plane_original_eta"}else{"two_plane"}}else if natural_applied{if original_eta_mode{"natural_original_eta"}else{"natural"}}else{"v3"};
             let family=finite_direction_family(trial_direction);
             if covector_chart&&last_family!=Some(family){
-                if let Ok((d,proposal))=finite_direction_proposal(&chart,&rows.get(0),&change,&original_change,report.finite_direction_hints[family],optimizer.steps,motor_evidence.as_ref(),signed_evidence.as_ref(),family,natural_applied){
+                if let Ok((d,proposal))=finite_direction_proposal(&chart,&rows.get(0),&change,&original_change,report.finite_direction_hints[family],optimizer.steps,motor_evidence.as_ref(),signed_evidence.as_ref(),family,natural_applied,metric_revision){
                     change=d;next_scale=proposal.initial_scale;
                     if natural_applied{if let Some(n)=report.physical_natural.as_mut(){n.rest_scale=proposal.rest_scale;n.combined_slope=proposal.slope;}}
                     refresh_proposed_domains(&chart,&change,&mut report.covector_domains);report.finite_direction_proposals.push(proposal);

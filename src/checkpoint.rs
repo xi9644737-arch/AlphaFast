@@ -564,6 +564,7 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
         17 if matches!(opt.coordinate_system.as_str(),"native_relation_event_direct_v2"|"native_relation_event_covector_v3")&&manifest.operator_semantics_id.as_deref()==Some("free_relation_full_native_physical_receipt_v17")=>{},
         18 if matches!(opt.coordinate_system.as_str(),"native_relation_event_direct_v2"|"native_relation_event_covector_v3")&&manifest.operator_semantics_id.as_deref()==Some("free_relation_full_native_physical_receipt_logscale_v18")=>{},
         19 if matches!(opt.coordinate_system.as_str(),"native_relation_event_direct_v2"|"native_relation_event_covector_v3")&&manifest.operator_semantics_id.as_deref()==Some("free_relation_full_native_self_eye_command_v19")=>{},
+        20 if matches!(opt.coordinate_system.as_str(),"native_relation_event_direct_v2"|"native_relation_event_covector_v3")&&manifest.operator_semantics_id.as_deref()==Some("free_relation_full_native_weak_message_receipt_v20")=>{},
         _=>return fail("unsupported or mismatched optimizer coordinate chart"),
     }
     if opt.coordinate_system.is_empty()||!opt.lr.is_finite()||opt.lr<=0.
@@ -577,16 +578,16 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
             return fail("invalid accepted covector trust receipt");
         }
     }
-    if opt.moment_risk_revision>11||(opt.moment_risk_revision>=6&&manifest.native_geometry_version!=19)||(opt.moment_risk_revision>=2&&!matches!(manifest.native_geometry_version,18|19))||(opt.moment_risk_revision!=0
-        &&(!matches!(manifest.native_geometry_version,17|18|19)||opt.coordinate_system!="native_relation_event_covector_v3")){
+    if opt.moment_risk_revision>12||(opt.moment_risk_revision>=12&&manifest.native_geometry_version!=20)||(opt.moment_risk_revision>=6&&!matches!(manifest.native_geometry_version,19|20))||(opt.moment_risk_revision>=2&&!matches!(manifest.native_geometry_version,18|19|20))||(opt.moment_risk_revision!=0
+        &&(!matches!(manifest.native_geometry_version,17|18|19|20)||opt.coordinate_system!="native_relation_event_covector_v3")){
         return fail("invalid optimizer moment risk revision");
     }
     for (family,hint) in opt.line_trust.iter().enumerate(){
         if let Some(h)=hint{
             if h.family as usize!=family||h.step>opt.steps||h.support==0
-                ||h.risk_revision>11||(h.risk_revision>=6&&manifest.native_geometry_version!=19)||(h.risk_revision>=2&&(!matches!(manifest.native_geometry_version,18|19)||opt.coordinate_system!="native_relation_event_covector_v3"))
-                ||(h.risk_revision!=0&&!matches!(manifest.native_geometry_version,17|18|19))
-                ||h.metric_revision>3||(h.metric_revision!=0&&!matches!(manifest.native_geometry_version,18|19))
+                ||h.risk_revision>12||(h.risk_revision>=12&&manifest.native_geometry_version!=20)||(h.risk_revision>=6&&!matches!(manifest.native_geometry_version,19|20))||(h.risk_revision>=2&&(!matches!(manifest.native_geometry_version,18|19|20)||opt.coordinate_system!="native_relation_event_covector_v3"))
+                ||(h.risk_revision!=0&&!matches!(manifest.native_geometry_version,17|18|19|20))
+                ||h.metric_revision>4||(h.metric_revision>=4&&(manifest.native_geometry_version!=20||opt.coordinate_system!="native_relation_event_covector_v3"))||(h.metric_revision!=0&&!matches!(manifest.native_geometry_version,18|19|20))
                 ||!h.positive_work.is_finite()||h.positive_work<=0.
                 ||!h.curvature_per_work2.is_finite()||h.rest_curvature_per_work2.is_some_and(|v|!v.is_finite()||v<=0.)
                 ||!h.scale.is_finite()||h.scale<=0.
@@ -595,11 +596,11 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
             }
         }
     }
-    let state_positions=match manifest.native_geometry_version{13|14|15|16|17|18|19=>644,11|12=>486,_=>480};
+    let state_positions=match manifest.native_geometry_version{13|14|15|16|17|18|19|20=>644,11|12=>486,_=>480};
     if manifest.initial.shape!=[1,state_positions,2,2,2]||manifest.initial.dtype==DType::I64||manifest.initial.requires_grad{
         return fail("invalid high-order initial state shape/dtype");
     }
-    if (11..=19).contains(&manifest.native_geometry_version) {
+    if (11..=20).contains(&manifest.native_geometry_version) {
         let old=legacy_shapes();
         let query=if manifest.native_geometry_version>=13{query_v13_shapes()}else{query_v11_shapes()};
         if manifest.parameters.len()!=old.len()+query.len()+(if manifest.native_geometry_version>=18{1}else{0})+(if manifest.native_geometry_version>=19{3}else{0}){return fail("V11 exact parameter count mismatch");}
@@ -623,7 +624,7 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
         let scale=f32::from_le_bytes(tensor_bytes(anchor,payload)?.try_into().unwrap());
         if !scale.is_finite()||scale<=0.{return fail("V18 scale anchor must be finite and positive");}
     }
-    if manifest.native_geometry_version==19{
+    if manifest.native_geometry_version>=19{
         let eye=manifest.parameters.get("tensor_eye_command").ok_or_else(||CheckpointError("missing V19 self-eye command coordinate".into()))?;
         if eye.shape!=[120,54,2,2,2]||eye.dtype!=DType::F32||!eye.requires_grad{return fail("invalid V19 self-eye command tensor");}
         for (name,shape) in [("observation_phase_dispersion.weight",vec![2,19]),("observation_phase_dispersion.bias",vec![2])]{
@@ -802,7 +803,7 @@ fn validate_continuation(parent:&Manifest,child:&Manifest)->Result<()> {
     let c_chart=child.optimizer.coordinate_system.as_str();
     if p_chart!=c_chart&&(p_chart==COVECTOR||c_chart==COVECTOR){
         if p_chart!="native_relation_event_direct_v2"||c_chart!=COVECTOR
-            ||!matches!((parent.native_geometry_version,child.native_geometry_version),(14,16)|(16,16)|(16,17)|(17,17)|(17,18)|(18,18)|(18,19)|(19,19))
+            ||!matches!((parent.native_geometry_version,child.native_geometry_version),(14,16)|(16,16)|(16,17)|(17,17)|(17,18)|(18,18)|(18,19)|(19,19)|(19,20)|(20,20))
             ||child.optimizer.steps<=parent.optimizer.steps
             ||parent.runtime.is_none()||child.runtime.is_none(){
             return fail("covector chart can only start with an accepted actual learning step from V14/V16 direct coordinates");
@@ -1020,12 +1021,12 @@ fn validate_v16_embedding(old:&TensorRecord,new:&TensorRecord,axis:usize,payload
 /// accepted learning step can change parameters/learning moments.
 fn validate_warm_migration(parent:&Manifest,child:&Manifest,payload:&[u8])->Result<()>{
     let version=child.native_geometry_version;
-    if !(14..=19).contains(&version)||parent.native_geometry_version==version{return Ok(());}
+    if !(14..=20).contains(&version)||parent.native_geometry_version==version{return Ok(());}
     if (version==16&&parent.native_geometry_version!=14)||(version!=16&&parent.native_geometry_version+1!=version){return fail("warm-start geometry requires its explicit approved previous parent");}
     let same=|p:&TensorRecord,c:&TensorRecord|p.dtype==c.dtype&&p.shape==c.shape&&p.nbytes==c.nbytes&&p.sha256==c.sha256&&p.requires_grad==c.requires_grad;
     if !same(&parent.initial,&child.initial){return fail("warm migration changed inherited initial state");}
     let p=&parent.optimizer;let c=&child.optimizer;
-    let accepted_covector=matches!(version,16|17|18|19)&&p.coordinate_system=="native_relation_event_direct_v2"
+    let accepted_covector=matches!(version,16|17|18|19|20)&&p.coordinate_system=="native_relation_event_direct_v2"
         &&c.coordinate_system=="native_relation_event_covector_v3"&&c.steps>p.steps;
     if (p.coordinate_system!=c.coordinate_system&&!accepted_covector)||p.lr!=c.lr||p.beta1!=c.beta1||p.beta2!=c.beta2{
         return fail("warm migration changed inherited optimizer coordinate metadata");
@@ -1285,6 +1286,7 @@ pub fn save_checkpoint(checkpoint:&Checkpoint,destination:&Path)->Result<Manifes
             17=>Some("free_relation_full_native_physical_receipt_v17".into()),
             18=>Some("free_relation_full_native_physical_receipt_logscale_v18".into()),
             19=>Some("free_relation_full_native_self_eye_command_v19".into()),
+            20=>Some("free_relation_full_native_weak_message_receipt_v20".into()),
             _=>None},
         checkpoint_parent_sha256:Some(checkpoint.loaded_manifest_sha256.clone()),
         source_originals:checkpoint.manifest.source_originals.clone(),
@@ -1381,7 +1383,7 @@ pub fn commit_active(root:&Path,generation:&str)->Result<()>{
 pub fn commit_active_v16(root:&Path,generation:&str)->Result<()>{
     let target=active_generation(root,generation)?;
     let (man,_,_)=read_manifest_payload(&target)?;
-    if !matches!(man.native_geometry_version,16|17|18|19){return fail("only verified V16/V17/V18/V19 generation may become current");}
+    if !matches!(man.native_geometry_version,16|17|18|19|20){return fail("only verified V16/V17/V18/V19/V20 generation may become current");}
     commit_active(root,generation)
 }
 pub fn load_active_checkpoint(root:&Path,device:Device)->Result<Checkpoint>{
