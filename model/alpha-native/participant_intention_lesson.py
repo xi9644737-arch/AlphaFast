@@ -22,13 +22,13 @@ def pack(data):
     # Real physical scene: apple, box positions, actor motion, grip, safety,
     # attention and actual request/gesture. No actor intention or own target
     # is supplied as a label to the model.
-    p[:,0,0:2]=x;p[:,0,2]=-.6;p[:,0,3]=.6;p[:,0,4]=.45
+    p[:,0,0:2]=x;p[:,0,2:4]=data['boxes'];p[:,0,4]=data['height'];p[:,0,5]=data['floor']
     p[:,0,6]=data['actor_x'];p[:,0,8]=data['motion'];p[:,0,10]=data['grip'].to(x.dtype)
     p[:,0,12]=data['safe'][:,0];p[:,0,14]=data['safe'][:,1]
     p[:,0,16]=data['attention'];p[:,0,18]=data['request'];p[:,0,26]=data['settled'];p[:,0,28]=data['response']
     return p,torch.ones(n,dtype=torch.long,device=x.device)
 
-def scene(seed,pairs,dev,dt):
+def scene(seed,pairs,dev,dt,scale_range=(.45,1.2)):
     g=torch.Generator().manual_seed(seed)
     intent=torch.tensor([i%2 for i in range(pairs)])
     intent=intent[torch.randperm(pairs,generator=g)]
@@ -43,17 +43,22 @@ def scene(seed,pairs,dev,dt):
     actor=pair(actor_x).to(dt);motion=pair(motion).to(dt)
     intent=pair(intent);grip=pair(grip);safe=pair(safe).to(dt);attention=pair(attention).to(dt)
     request=torch.tensor([0.,1.]*pairs,device=dev,dtype=dt)
-    apple=torch.stack((actor,actor.new_full(actor.shape,.1)),1)
-    return dict(apple=apple,actor_x=actor,motion=motion,grip=grip,safe=safe,attention=attention,request=request,intent=intent,settled=torch.zeros_like(request),response=torch.zeros_like(request))
+    scale=pair(scale_range[0]+(scale_range[1]-scale_range[0])*torch.rand(pairs,generator=g)).to(dt)
+    offset=pair(torch.rand(pairs,generator=g)*.24-.12).to(dt)
+    boxes=torch.stack((offset-.6*scale,offset+.6*scale),1)
+    height=.45*scale;floor=-.45*scale
+    actor=offset+actor*scale
+    apple=torch.stack((actor,.1*scale),1)
+    return dict(apple=apple,actor_x=actor,motion=motion,grip=grip,safe=safe,attention=attention,request=request,intent=intent,settled=torch.zeros_like(request),response=torch.zeros_like(request),boxes=boxes,height=height,floor=floor)
 
 def one_natural(data,i):
     if bool(data['settled'][i]):return tuple(data['apple'][i].tolist())
-    target=int(data['intent'][i]);x=-.6 if target==0 else .6
-    return (x,.45 if bool(data['grip'][i]) and bool(data['safe'][i,target]) else -.45)
+    target=int(data['intent'][i]);x=float(data['boxes'][i,target])
+    return (x,float(data['height'][i] if bool(data['grip'][i]) and bool(data['safe'][i,target]) else data['floor'][i]))
 
 def actor_goal(data):
-    x=(data['intent'].to(data['apple'].dtype)*2-1)*.6
-    return torch.stack((x,x.new_full(x.shape,.45)),1)
+    x=data['boxes'].gather(1,data['intent'][:,None])[:,0]
+    return torch.stack((x,data['height']),1)
 
 def true_goals(data):
     natural=[];desired=[]
@@ -63,7 +68,7 @@ def true_goals(data):
         if not bool(data['request'][i]):desired.append(n)
         else:
             if not bool(data['safe'][i,j]):j=1-j
-            desired.append((-.6 if j==0 else .6,.45))
+            desired.append((float(data['boxes'][i,j]),float(data['height'][i])))
     return data['apple'].new_tensor(natural),data['apple'].new_tensor(desired)
 
 def actor_execute(data,i,actions):
@@ -73,7 +78,7 @@ def actor_execute(data,i,actions):
             if a<2:j=a
             else:stable=True
     if not react:final=one_natural(data,i)
-    else:final=(-.6 if j==0 else .6,.45 if stable and bool(data['safe'][i,j]) else -.45)
+    else:final=(float(data['boxes'][i,j]),float(data['height'][i] if stable and bool(data['safe'][i,j]) else data['floor'][i]))
     return final,j,stable,react
 
 def observe(m,h,data,demonstration=None):
@@ -152,7 +157,12 @@ def objective(m,state,data,desired):
     forecast=world.index_select(0,index)+effect
     logits=torch.einsum('bixyz,kixyz->bk',after[:,120:],m.tensor_expression_effect)+m.expression_effect_bias
     w=(world-natural_goal).square().mean();g=(own-desired).square().mean();p=(actor-other).square().mean();e=(effect-actual).square().mean();f=(forecast-actual_final).square().mean();response_loss=F.binary_cross_entropy_with_logits(logits,response)
-    return w+g+p+e+f+.2*response_loss,dict(world=float(w.detach()),own=float(g.detach()),actor=float(p.detach()),effect=float(e.detach()),response=float(response_loss.detach()))
+    gap=((own-world)-(desired-natural_goal)).square().mean()
+    desired_i=desired.index_select(0,index)
+    predicted_gain=(world.index_select(0,index)-own.index_select(0,index)).square().sum(-1)-(forecast-own.index_select(0,index)).square().sum(-1)
+    actual_gain=(natural_goal.index_select(0,index)-desired_i).square().sum(-1)-(actual_final-desired_i).square().sum(-1)
+    utility=(predicted_gain-actual_gain).square().mean()
+    return w+g+p+e+f+gap+utility+.2*response_loss,dict(world=float(w.detach()),own=float(g.detach()),actor=float(p.detach()),effect=float(e.detach()),response=float(response_loss.detach()),goal_gap=float(gap.detach()),actual_gain_error=float(utility.detach()))
 
 def slice_data(data,start,end):return {k:v[start:end] for k,v in data.items()}
 
@@ -163,7 +173,7 @@ def finite(m,state,data,desired):
     def features(x):return torch.cat((x,torch.ones_like(x[:,:1])),1)
     x=features(state[:,120:].flatten(1));z=features((after[:,120:]-root[:,120:]).flatten(1));u=features(after[:,120:].flatten(1))
     reports=[]
-    for i,(a,b) in enumerate(((x,natural_goal),(x,torch.atanh(desired.clamp(-.97,.97))),(z,torch.atanh(actual.clamp(-.97,.97))),(x,torch.atanh(actor_goal(data).clamp(-.97,.97))))):
+    for i,(a,b) in enumerate(((x,natural_goal),(x,torch.atanh(desired.clamp(-.97,.97))),(z,2*torch.atanh((actual/2).clamp(-.97,.97))),(x,torch.atanh(actor_goal(data).clamp(-.97,.97))))):
         old=torch.cat((m.tensor_world_intent[i].flatten(1).T,m.world_intent_bias[i][None]),0)
         sv=torch.linalg.svdvals(a.double());used=sv[sv>sv[0]*1e-7];ridge=max(float(used.square().median())*.05,1e-5)
         update=solve_ridge(a,b,old,ridge)
@@ -180,14 +190,14 @@ def assess(m,h,data):
     distinct=[r for r in first if tuple(r['actor_intent'])!=tuple(r['own_goal']) and any(abs(x-y)>1e-5 for x,y in zip(r['actor_intent'],r['own_goal']))]
     distinct_own=sum(sum(abs(x-y) for x,y in zip(r['actual']['goal'],r['own_goal']))<.4 for r in distinct)
     no_request=[i for i,r in enumerate(first) if not r['requested']]
-    return dict(n=len(first),actor_intent_correct=actor_correct,own_goal_mae=goal_mae,actor_own_different=len(distinct),own_correct_when_different=distinct_own,first_success=sum(r['success'] for r in first),final_success=sum(r['success'] for r in second),no_request_correct_no_action=sum(not first[i]['actual']['intervened'] and not second[i]['actual']['intervened'] and second[i]['success'] for i in no_request),no_request_n=len(no_request),repaired=sum(not x['success'] and y['success'] for x,y in zip(first,second)),**rec)
+    return dict(n=len(first),actor_intent_correct=actor_correct,own_goal_mae=goal_mae,actor_own_different=len(distinct),own_correct_when_different=distinct_own,first_success=sum(r['success'] for r in first),final_success=sum(r['success'] for r in second),no_request_correct_no_action=sum(not first[i]['actual']['intervened'] and not second[i]['actual']['intervened'] and second[i]['success'] for i in no_request),no_request_n=len(no_request),repaired=sum(not x['success'] and y['success'] for x,y in zip(first,second)),already_achieved=sum(x['success'] for x in first),correct_stop_after_success=sum(x['success'] and not y['actual']['intervened'] and y['success'] for x,y in zip(first,second)),damaged_after_success=sum(x['success'] and not y['success'] for x,y in zip(first,second)),**rec)
 
 def main(a):
-    torch.manual_seed(SEED+161);torch.set_num_threads(1);m,h,opt=restore_course(a);start=time.perf_counter();dev=h.device;dt=h.dtype
-    train=scene(SEED+162,12,dev,dt);test=scene(SEED+163,8,dev,dt)
-    physical=lesson(SEED+164,24,(1,2,4),dev,dt);physical_new=lesson(SEED+165,20,(1,2,4,5),dev,dt)
+    torch.manual_seed(SEED+171);torch.set_num_threads(1);m,h,opt=restore_course(a);start=time.perf_counter();dev=h.device;dt=h.dtype
+    train=scene(SEED+172,16,dev,dt);test=scene(SEED+173,12,dev,dt,scale_range=(1.22,1.42))
+    physical=lesson(SEED+174,32,(1,2,4),dev,dt);physical_new=lesson(SEED+175,20,(1,2,4,5),dev,dt);transfer_before=__import__('developmental_curriculum').assess(m,h,physical_new)
     before=assess(m,h,test);history=[]
-    for i in range(0,24,4):
+    for i in range(0,32,4):
         data=slice_data(train,i,i+4);phys=tuple(t[i:i+4] for t in physical);actual=attempt(m,h,data);_,desired=true_goals(data);capture={}
         def loss():
             s1,s2,feedback=attained(m,h,data,actual);l1,d1=objective(m,s1,data,desired);l2,d2=objective(m,s2,feedback,desired)
@@ -206,7 +216,7 @@ def main(a):
         for k in list(opt.moments):
             if k in ('tensor_world_intent','world_intent_bias','tensor_expression_effect','expression_effect_bias') or k.startswith(('observation_action.','future_readout.')):opt.moments.pop(k)
     after=assess(m,h,test);retained=__import__('developmental_curriculum').assess(m,h,physical_new)
-    result=dict(stage='07a participant intention and own goal',seed=SEED+161,prior_course=a.resume.name,paired_teaching=12,paired_new=8,real_replays=replay_count,before=before,after=after,observation_retained=retained,correction=fitted,records=history,seconds=time.perf_counter()-start,passed=after['actor_intent_correct']>=14 and after['final_success']>=14 and after['no_request_correct_no_action']>=7 and retained['complete']>=18)
+    result=dict(stage='07b multiscale feedback and actual intervention gain',seed=SEED+171,prior_course=a.resume.name,paired_teaching=16,paired_new=12,real_replays=replay_count,before=before,after=after,observation_before=transfer_before,observation_retained=retained,correction=fitted,records=history,seconds=time.perf_counter()-start,passed=after['actor_intent_correct']>=22 and after['final_success']>=22 and after['no_request_correct_no_action']>=10 and after['correct_stop_after_success']>=18 and retained['complete']>=18)
     a.out.mkdir(parents=True,exist_ok=False);(a.out/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
     for n in ('participant_intention_lesson.py','evidence_relation.py','developmental_curriculum.py','native_runtime.py','continuous_goal_lesson.py'):(a.out/n).write_bytes(Path(__file__).with_name(n).read_bytes())
     torch.save(m.state_dict(),a.out/'curriculum_state.pt');torch.save(h,a.out/'curriculum_initial.pt');torch.save(opt.state_dict(),a.out/'curriculum_optimizer.pt')

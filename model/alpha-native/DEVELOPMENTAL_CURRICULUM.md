@@ -142,3 +142,14 @@ comes from the brain's own earlier choice in the same event, rather than
 a teacher target substituted after feedback. The apple/box/request lesson
 has its own explicitly stated virtual objective, and is not a universal
 policy for assisting other people.
+
+After actual feedback, the brain compares a fresh natural future with candidate
+interventions relative to its own continuing goal. Observed effects already
+include ignored actions; do not multiply their predicted displacement by a
+second response probability. The deterministic course scores goal distance
+without a fixed action cost. For uncertain future worlds, expected outcome
+distributions rather than only a point forecast remain a research need.
+The multiscale lesson uses independent geometry and held-out sizes; joint
+feedback learns goal gap and outcome gain. A completed goal is not a command
+to perform another action. The lesson did not pass graduation; correct
+participant-intention inference does not imply successful control.

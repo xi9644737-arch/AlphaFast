@@ -122,7 +122,7 @@ def finite(m,state,data):
     def phi(t):return torch.cat((t,torch.ones_like(t[:,:1])),1)
     a=phi(state[:,120:].flatten(1));b=phi((after[:,120:]-root[:,120:]).flatten(1));c=phi(after[:,120:].flatten(1))
     report=[]
-    for i,(x,y) in enumerate(((a,natural(data)),(a,torch.atanh(data[4].clamp(-.97,.97))),(b,torch.atanh(actual.clamp(-.97,.97))))):
+    for i,(x,y) in enumerate(((a,natural(data)),(a,torch.atanh(data[4].clamp(-.97,.97))),(b,2*torch.atanh((actual/2).clamp(-.97,.97))))):
         old=torch.cat((m.tensor_world_intent[i].flatten(1).T,m.world_intent_bias[i][None]),0)
         sv=torch.linalg.svdvals(x.double());live=sv[sv>sv[0]*1e-7];ridge=max(float(live.square().median())*.05,1e-5)
         fitted=solve_ridge(x,y,old,ridge)

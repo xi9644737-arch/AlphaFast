@@ -126,7 +126,8 @@ def fit_world_goal_outcome(m,state,future,goals,rows):
     cs=[]
     for i,(x,y) in enumerate(zip((h,h,difference),target)):
         p=torch.cat((m.tensor_world_intent[i].flatten(1).T,m.world_intent_bias[i][None]),0)
-        if i>0:y=torch.atanh(y)
+        if i==1:y=torch.atanh(y)
+        elif i==2:y=2*torch.atanh(y/2)
         # Measurement-scaled regularisation of the actual attained-state
         # Gram system; no protected hidden addresses.
         sv=torch.linalg.svdvals(x.double());used=sv[sv>sv[0]*1e-7]

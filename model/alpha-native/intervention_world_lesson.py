@@ -117,7 +117,7 @@ def finite_feedback(m,state,data,rows):
     def features(h):return torch.cat((h,torch.ones_like(h[:,:1])),1)
     x=features(state[:,120:].flatten(1));z=features((after[:,120:]-root[:,120:]).flatten(1));u=features(after[:,120:].flatten(1))
     changes=[]
-    for i,(a,b) in enumerate(((x,natural(data)),(x,torch.atanh(data[4].clamp(-.97,.97))),(z,torch.atanh(move.clamp(-.97,.97))))):
+    for i,(a,b) in enumerate(((x,natural(data)),(x,torch.atanh(data[4].clamp(-.97,.97))),(z,2*torch.atanh((move/2).clamp(-.97,.97))))):
         prior=torch.cat((m.tensor_world_intent[i].flatten(1).T,m.world_intent_bias[i][None]),0)
         sv=torch.linalg.svdvals(a.double());used=sv[sv>sv[0]*1e-7]
         ridge=max(float(used.square().median())*.05,1e-5)

@@ -1128,7 +1128,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # Independent internal thought is included in the counterfactual
         # baseline, never mistaken for external motion.
         difference=prospective[:,120:]-baseline[:,120:]
-        return (torch.einsum('bixyz,kixyz->bk',difference,self.tensor_world_intent[2])+self.world_intent_bias[2]).tanh()
+        return 2*(0.5*(torch.einsum('bixyz,kixyz->bk',difference,self.tensor_world_intent[2])+self.world_intent_bias[2])).tanh()
 
     def plan_score(self,prospective,baseline,natural,goal,affinity):
         effect=self.predict_actual_action_outcome(prospective,baseline)
@@ -1142,12 +1142,11 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # Compare actual expected goal attainment without penalizing
         # intervention, speech, or the length of an action. Symbol affinity
         # can propose candidates but does not decide between futures.
-        # Expected result of intervention includes the listener failing to
-        # understand: in that branch the world follows its natural future.
-        # Both branches are compared to the SAME desired external state.
-        natural_error=(natural-goal).square().sum(-1)
-        expected=understood*mismatch+(1-understood)*natural_error
-        score=-expected
+        # The displacement is trained on observed outcomes, including
+        # ignored interventions. Multiplying it by response probability again
+        # would count failed responses twice. The response prediction remains
+        # separately learnable, but does not double-discount actual effects.
+        score=-mismatch
         return score,effect,completion
 
     def plan_expression(self,h,legal_fn,*,max_actions,beam_width=5,proposal_width=16,thought_budget=1):
@@ -1251,7 +1250,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
                 count+=len(paths)
         records=[dict(actions=chosen[i],thoughts=chosen_thought[i],world=world[i].tolist(),
                       goal=goal[i].tolist(),other_intent=inferred_other[i].tolist(),effect=best_effect[i].tolist(),forecast=best_future[i].tolist(),
-                      intervened=bool(chosen[i]),score=float(best_score[i]),plans=count)
+                      intervened=bool(chosen[i]),score=float(best_score[i]),natural_score=float(natural_score[i]),expected_gain=float(best_score[i]-natural_score[i]),plans=count)
                  for i in range(B)]
         return records
 
