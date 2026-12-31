@@ -153,3 +153,14 @@ The multiscale lesson uses independent geometry and held-out sizes; joint
 feedback learns goal gap and outcome gain. A completed goal is not a command
 to perform another action. The lesson did not pass graduation; correct
 participant-intention inference does not imply successful control.
+
+A contingent episode can include an actual inquiry, waiting, action, and
+stopping. The native field predicts the longer-horizon improvement over
+no further intervention, rather than only immediate displacement. The
+course makes real virtual responses available only after an inquiry.
+Verified teacher counterfactual continuations supervise return moments;
+this does not yet establish that the learner's own subsequent policy
+will produce the teacher's achieved returns. In the first held-out
+causal-family experiment, that mismatch and shared-state interference
+left graduation unsuccessful. Source is experimental; no formal
+checkpoint was replaced.

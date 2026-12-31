@@ -119,7 +119,7 @@ def restore_course(a):
         pass
     elif previous['stage']=='02a imitate one sign' and not previous['passed']:
         pass
-    elif previous['stage'].startswith(('03a contextual expression','03b contextual direction','04a composite direction','04b partial consequence','04c modest sample growth','05a world goals and whole actions','05b causal action difference','05c counterfactual concept and frame','06a natural and intervened future','06b continuous outcome choice','06c nonverbal graduation trial','06d goal maintenance after feedback','07a participant intention and own goal','07b multiscale feedback and actual intervention gain')):
+    elif previous['stage'].startswith(('03a contextual expression','03b contextual direction','04a composite direction','04b partial consequence','04c modest sample growth','05a world goals and whole actions','05b causal action difference','05c counterfactual concept and frame','06a natural and intervened future','06b continuous outcome choice','06c nonverbal graduation trial','06d goal maintenance after feedback','07a participant intention and own goal','07b multiscale feedback and actual intervention gain','07c contingent long horizon')):
         pass
     else:raise ValueError('course transition is not appropriate')
     device='cuda' if torch.cuda.is_available() else 'cpu'
@@ -129,9 +129,9 @@ def restore_course(a):
     # supervised participant-intention role; preserve all learned roles.
     expanded=False
     for key in ('tensor_world_intent','world_intent_bias'):
-        if key in state and state[key].shape[0]==3:
-            fresh=m.state_dict()[key].clone()
-            fresh[:3].copy_(state[key]);state[key]=fresh;expanded=True
+        if key in state and state[key].shape[0]<m.state_dict()[key].shape[0]:
+            fresh=torch.zeros_like(m.state_dict()[key]);n=state[key].shape[0]
+            fresh[:n].copy_(state[key]);state[key]=fresh;expanded=True
     incompat=m.load_state_dict(state,strict=False)
     if set(incompat.missing_keys)-{'tensor_world_intent','world_intent_bias'} or incompat.unexpected_keys:
         raise ValueError(f'unexpected migration mismatch: {incompat}')

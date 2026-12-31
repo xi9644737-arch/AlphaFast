@@ -920,8 +920,8 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # External physical coordinates, not a semantic subdivision of the
         # brain. Roles: future world observation, desired outcome, and
         # predicted actual outcome of a complete contemplated action.
-        self.tensor_world_intent=tparam(4,2,360,2,2,2)
-        self.world_intent_bias=nn.Parameter(torch.zeros(4,2))
+        self.tensor_world_intent=tparam(5,2,360,2,2,2)
+        self.world_intent_bias=nn.Parameter(torch.zeros(5,2))
 
         self.tensor_exposure=nn.Linear(r,1)
         self.register_buffer('tensor_unit',torch.zeros(2,2,2))
@@ -1205,6 +1205,29 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         score,ids,thoughts,complete,effect,affinity=terminal[0]
         forecast=(world[0]+world.new_tensor(effect)).tolist()
         return dict(ids=ids,stopped=True,intervened=bool(ids),goal=goal[0].tolist(),world=world[0].tolist(),forecast=forecast,effect=effect,thoughts=thoughts,considered=considered,plans=len(terminal),completion=complete if ids else None,score=score,alternatives=[dict(ids=x[1],forecast=(world[0]+world.new_tensor(x[4])).tolist(),effect=x[4],score=x[0],thoughts=x[2],stopped=True,intervened=bool(x[1])) for x in terminal[:4]])
+
+    def preview_episode_actions(self,h,available):
+        # Stop commits no new physical action; every other choice uses
+        # the same native action evolution. Inquiry is one of those choices.
+        # Value is measured against actual no-further-intervention outcomes.
+        if available.ndim != 2 or available.shape[1] != self.m+self.k:
+            raise ValueError('invalid physical action interface')
+        b=len(h);k=len(available)
+        roots=h[:,None].expand(b,k,*h.shape[1:]).reshape(b*k,*h.shape[1:])
+        directions=available[None].expand(b,-1,-1).reshape(b*k,1,-1)
+        next_states=self.prospective_action_state(roots,directions).reshape(b,k,*h.shape[1:])
+        states=torch.cat((h[:,None],next_states),1)
+        change=states[:,:,120:]-h[:,None,120:]
+        # Two observed long-horizon return moments, not an immediate
+        # next-character or response-success classifier.
+        moments=torch.einsum('bnixyz,kixyz->bnk',change,self.tensor_world_intent[4])
+        return states,moments
+
+    def plan_episode_action(self,h,available):
+        state,moments=self.preview_episode_actions(h,available)
+        chosen=moments[:,:,0].argmax(1)
+        attained=state[torch.arange(len(h),device=h.device),chosen]
+        return chosen,attained,moments
 
     def plan_physical_actions(self,h,available,*,horizon=2,thought_budget=1,continuing_intent=None):
         """Goal-directed nonverbal action through physical affordances.
