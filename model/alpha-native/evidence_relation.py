@@ -758,7 +758,7 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
                 observation=observation+self.position_effect(torch.cat((acquired.position,lengths.to(h.dtype).log1p()[:,None]),1))
                 if hasattr(self,'observation_write'):
                     updated,g,ev=self.observation_write(stepstate,observation,sample=sample)
-                    measurement.append(dict(**ev,active=participating))
+                    measurement.append(dict(**ev,active=participating,physical_mean=acquired.mean.detach(),physical_region=acquired.region.detach(),physical_phase=angle.detach(),prior_state=stepstate,post_state=updated))
                     wlp_sum=wlp_sum+ev['write_logp']*participating
                 else:updated,g=self.advance_with_gate(stepstate,observation)
                 updated=self.with_observation_phase(updated,angle+self.observation_phase_feedback(observation))
@@ -1141,6 +1141,93 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
 
     def predict_observation(self,h):
         return self.future_readout(self.brain_projection(h)[:,120:])
+
+    def forecast_physical_field(self,h,positions):
+        """Same brain/future_readout predicts a whole physical field at
+        available coordinates. No new head or assigned semantic dimensions.
+        At position zero the map equals the existing numerical forecast.
+        The independent phase carriers expose all tensor components.
+        """
+        if positions.ndim!=1:raise ValueError('expected physical coordinates')
+        x=h[:,120:].reshape(len(h),360,4,2)
+        w=self.tensor_brain_read.reshape(4,2)
+        # The physical phase basis indexes locations, never task meaning.
+        j=torch.arange(1440,device=h.device,dtype=h.dtype).reshape(360,4)
+        freq=math.pi*torch.exp(-math.log(1024.)*j/1439.)
+        phase=positions.to(h)[:,None,None]*freq
+        c,d=phase.cos(),phase.sin()
+        p=x[...,0]*w[:,0]+x[...,1]*w[:,1]
+        q=x[...,0]*w[:,1]-x[...,1]*w[:,0]
+        f=torch.einsum('lsk,bsk->bls',c,p)+torch.einsum('lsk,bsk->bls',d,q)
+        return self.future_readout(f)
+
+    def verified_acquisition_loss(self,initial,episode,external_packet,lengths):
+        """Joint sensor curriculum signal only AFTER the autonomous attempt.
+        No true unobserved value enters state or action selection. The actual
+        environment discloses its physical packet to the teacher for scoring.
+        Returns direct proper prediction losses plus a separate actual
+        post-vs-prior value for the sampled acquisition policy.
+        """
+        if external_packet.ndim!=3 or external_packet.shape[0]!=len(initial):raise ValueError('bad external feedback packet')
+        values=external_packet.detach()
+        positions=torch.arange(values.shape[1],device=values.device,dtype=values.dtype)
+        valid=positions[None,:]<lengths[:,None]
+        actual_scale=(values.square()*valid[:,:,None]).sum((1,2))/(valid.sum(1)*values.shape[2]).clamp_min(1)
+        scale=1+actual_scale
+        def whole(h):
+            prediction=self.forecast_physical_field(h,positions)
+            return (((prediction-values).square()*valid[:,:,None]).sum((1,2))/(valid.sum(1)*values.shape[2]).clamp_min(1))/scale
+        prior=whole(initial);terminal=whole(episode['state'])
+        direct=.5*(prior+terminal).mean()
+        local=[]
+        for step in episode['actions']:
+            for m in step.get('measurements',()):
+                active=m['active'];region=m['physical_region'];angle=m['physical_phase']
+                if not bool(active.any()):continue
+                # Only compare predictions of the actual selected region and
+                # phase, at the same physical measurement. No extra acquisition.
+                def project(s):
+                    p=self.forecast_physical_field(s,positions).reshape(len(s),len(positions),24,2)
+                    u=torch.stack((angle.cos(),angle.sin()),-1)
+                    y=(p*u[:,None]).sum(-1,keepdim=True)*u[:,None]
+                    y=y.flatten(2)
+                    return (y*region[:,:,None]).sum(1)/region.sum(1).clamp_min(1)[:,None]
+                target=m['physical_mean']
+                before=project(m['prior_state']);after=project(m['post_state'])
+                ls=1+target.square().mean(-1)
+                pre=(before-target).square().mean(-1)/ls
+                post=(after-target).square().mean(-1)/ls
+                local.append(.5*(pre[active]+post[active]).mean())
+        local_loss=torch.stack(local).mean() if local else direct*0.
+        # The policy receives the full-domain outcome even on zero reads;
+        # the local supervised information MUST NOT be a reward for looking.
+        logps=episode['logp']
+        if logps:
+            score=torch.stack(logps).sum(0)
+            credit=((terminal-prior).detach()*score).mean()
+        else:credit=direct*0.
+        return dict(loss=direct+local_loss,whole_loss=direct,local_loss=local_loss,
+                    prior=prior,terminal=terminal,credit=credit,
+                    predicted=self.forecast_physical_field(episode['state'],positions),
+                    target=values,valid=valid)
+
+    @staticmethod
+    def physical_distinction_loss(records):
+        # Real external observations compared at corresponding physical
+        # offsets. Shared physical biases cancel; no latent-state targets.
+        if not records:raise ValueError('empty physical teaching group')
+        zero=records[0]['loss']*0.;pair=[]
+        for i,a in enumerate(records):
+            for b in records[:i]:
+                n=min(a['target'].shape[1],b['target'].shape[1])
+                if len(a['target'])!=1 or len(b['target'])!=1:raise ValueError('one experience per record')
+                ok=a['valid'][0,:n]&b['valid'][0,:n]
+                y=(a['target'][0,:n]-b['target'][0,:n])[ok]
+                pred=(a['predicted'][0,:n]-b['predicted'][0,:n])[ok]
+                if not y.numel() or not bool((y!=0).any()):continue
+                pair.append((pred-y).square().mean()/(1+y.square().mean()))
+        return torch.stack(pair).mean() if pair else zero
+
 
     def brain_only_features(self,h):
         return torch.einsum('bixyz,rixyz->br',h[:,120:],self.tensor_feedback[:,120:])

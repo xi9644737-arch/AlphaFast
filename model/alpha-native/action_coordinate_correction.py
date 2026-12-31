@@ -580,9 +580,53 @@ class MultimodeGradientOptimizer:
         if float((direction*g).sum())<0:direction=g/(g.square().mean().sqrt()+1e-8)
         return -direction
 
+    @staticmethod
+    def common_direction(rows):
+        """Min-norm convex combination of unit objective covectors.
+        Scale-invariant across independently verified outcome channels.
+        Work only in actual effective parameter chart, NEVER freeze states.
+        """
+        norms=rows.norm(dim=1)
+        if not norms.numel() or not bool((norms>0).any()):return rows.sum(0)*0.,norms
+        active=norms>1e-12;U=rows[active]/norms[active,None]
+        G=(U@U.T).double();k=len(G);best=None
+        # Exact small active-set simplex minimization, including boundary
+        # faces. Singular faces have an arbitrarily tiny ridge for solve;
+        # true (unregularized) norm and slopes are always checked below.
+        if k>8:raise ValueError('combine related losses into at most eight external outcome groups')
+        for bits in range(1,1<<k):
+            idx=[i for i in range(k) if bits&(1<<i)]
+            K=G[idx][:,idx]
+            one=torch.ones(len(idx),device=G.device,dtype=G.dtype)
+            w=torch.linalg.solve(K+1e-12*torch.eye(len(idx),device=G.device,dtype=G.dtype),one)
+            w=w/w.sum()
+            if bool((w< -1e-8).any()):continue
+            w=w.clamp_min(0);w=w/w.sum()
+            v=w@K@w
+            if best is None or float(v)<best[0]:
+                full=G.new_zeros(k);full[idx]=w;best=(float(v),full)
+        if best is None:return None,norms
+        out=best[1].to(U)@U
+        if not bool((U@out>=-1e-7).all()):return None,norms
+        return -out,norms
+
     def step(self,model,objective):
-        c=ActionCoordinates(model);loss=objective();raw=c.row(loss,retain_graph=False)
-        if not torch.isfinite(raw).all():raise FloatingPointError('nonfinite tensor gradient')
+        c=ActionCoordinates(model);loss=objective();groups=None
+        if isinstance(loss,dict):
+            if not loss or any(v.ndim!=0 for v in loss.values()):raise ValueError('named scalar verified outcome losses')
+            groups=list(loss)
+            rows=torch.stack([c.row(v,retain_graph=i+1<len(groups)).detach() for i,v in enumerate(loss.values())])
+            if not rows.isfinite().all():raise FloatingPointError('nonfinite joint gradient')
+            direction,norms=self.common_direction(rows)
+            reported={k:float(v.detach()) for k,v in loss.items()}
+            if direction is None or float(direction.norm())<1e-8:
+                return dict(loss=sum(reported.values()),groups=reported,gradient_norms=norms.tolist(),norm=0.,
+                            accepted=False,reason='no resolvable common first-order descent')
+            # Gradient with sign convention compatible with block optimizer.
+            raw=-direction
+        else:
+            raw=c.row(loss,retain_graph=False)
+            if not torch.isfinite(raw).all():raise FloatingPointError('nonfinite tensor gradient')
         names={id(p):n for n,p in model.named_parameters()};pieces=[];off=0
         for i,p in enumerate(c.params):
             g=raw[off:off+p.numel()].view_as(p);off+=p.numel();name=names[id(p)]
@@ -594,6 +638,20 @@ class MultimodeGradientOptimizer:
         change=torch.cat(pieces)*self.lr
         if float(raw@change)>=0 and bool(raw.norm()>0):
             change=-raw/raw.norm()*change.norm()
+        if groups is not None:
+            # The tensor-axis preconditioner/momentum is a proposal, not
+            # entitled to turn any actual outcome channel uphill.
+            active=norms>1e-12
+            slopes=rows@change
+            if bool((slopes[active]>1e-10).any()):
+                change=direction/direction.norm()*change.norm()
+                slopes=rows@change
+            if bool((slopes[active]>1e-10).any()):
+                return dict(loss=sum(reported.values()),groups=reported,gradient_norms=norms.tolist(),norm=0.,
+                            accepted=False,reason='numeric conflict in common descent',slopes=slopes.tolist())
+            c.write(change);self.steps+=1
+            return dict(loss=sum(reported.values()),groups=reported,gradient_norms=norms.tolist(),
+                        norm=float(change.norm()),accepted=True,slopes=slopes.tolist(),tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))
         c.write(change);self.steps+=1
         return dict(loss=float(loss.detach()),norm=float(change.norm()),directional_derivative=float(raw@change),tensor_blocks=len([n for n in self.moments if n in self.tensor_axes]))
 

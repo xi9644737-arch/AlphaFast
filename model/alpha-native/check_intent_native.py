@@ -148,6 +148,34 @@ def run(a):
     check('distinction_cancels_common_bias',torch.equal(ga+gb,torch.zeros_like(ga)))
     check('distinction_directions',ga[0,0]<0 and ga[0,1]>0 and gb[0,0]>0 and gb[0,1]<0,[ga.tolist(),gb.tolist()])
     check('distinction_group_loss',abs(float(contrast.detach())-math.log(2))<1e-6)
+    # A zero-look branch cannot claim physical information. An actual
+    # acquired region supplies an independent dense prediction target.
+    # Demonstrated trajectories here are numerical contract probes ONLY.
+    grad=[];rec=[]
+    for text in ('请读“水”。','请读“火”。'):
+        packet,lens=m.physical_text_packet([text],h)
+        stop=m.adaptive_observe(h,packet,lens,budget=1,demonstration=[dict(mode=2)])
+        z=m.verified_acquisition_loss(h,stop,packet,lens)
+        check('zero_look_no_information_gain_'+str(len(rec)),torch.equal(z['prior'],z['terminal']) and float(z['credit'].detach())==0.)
+        seen=m.adaptive_observe(h,packet,lens,budget=2,demonstration=[dict(mode=0,center=3,width=0,precision=2,stay=0),dict(mode=2)])
+        d=m.verified_acquisition_loss(h,seen,packet,lens)
+        rec.append(d)
+        gs=torch.autograd.grad(d['loss'],(m.future_readout.weight,m.tensor_target,m.tensor_eye_input),retain_graph=True)
+        grad.append(gs)
+        check('real_acquisition_direct_gradient_'+str(len(rec)),all(g.isfinite().all() and g.norm()>0 for g in gs),[float(g.norm()) for g in gs])
+    contrast=m.physical_distinction_loss(rec)
+    gc=torch.autograd.grad(contrast,m.future_readout.weight)[0]
+    check('physical_difference_vjp_finite',gc.isfinite().all() and gc.norm()>0,float(gc.norm()))
+    delta=[float((a-b).norm()) for a,b in zip(*grad)]
+    check('two_real_acquisitions_distinct_gradients',all(x>0 for x in delta),delta)
+    check('position_zero_preserves_original_forecast',torch.allclose(m.forecast_physical_field(h,h.new_zeros(1))[:,0],m.predict_observation(h),atol=1e-6))
+    from action_coordinate_correction import MultimodeGradientOptimizer
+    rows=torch.tensor([[100.,0.,0.],[0.,.001,0.],[0.,0.,1.]])
+    d,n=MultimodeGradientOptimizer.common_direction(rows)
+    check('joint_descent_all_channels',d is not None and bool((rows@d<0).all()),(rows@d).tolist())
+    conflict=torch.tensor([[1.,0.],[-1.,0.]])
+    d,_=MultimodeGradientOptimizer.common_direction(conflict)
+    check('joint_descent_conflict_not_fabricated',d is None or float(d.norm())<1e-6)
     # Eq.35d differentiates through the actual stated virtual correction. A
     # scalar algebra fixture isolates the second-order term, not Alpha skill.
     from action_coordinate_correction import cross_experience_loss
