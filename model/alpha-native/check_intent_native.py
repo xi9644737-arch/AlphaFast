@@ -1,5 +1,5 @@
 """Offline structural contract, never a language lesson. Does not save/change weights."""
-import argparse,json,hashlib,types
+import argparse,json,hashlib,types,math
 from pathlib import Path
 import torch
 from native_runtime import PRIVATE,express_from_state,respond
@@ -103,7 +103,7 @@ def run(a):
     intent=m.form_expression_intent(h)[0]
     sig=m.motor_signal(intent,3)[0]
     rate,_,_=m.utterance_rate(h,intent,sig)
-    length_loss=rate-2*rate.log()
+    length_loss=rate-(rate.detach().ceil()+1)*rate.log()
     dz=torch.autograd.grad(length_loss,sig,retain_graph=True)[0]
     check('extent_gradient_before_correct_speech',dz[0,0]<0,float(dz[0,0]))
     check('extent_ignores_wire_capacity',torch.allclose(rate,m.utterance_rate(h,intent,m.motor_signal(intent,9)[0])[0],atol=1e-6))
@@ -130,6 +130,24 @@ def run(a):
     original_demo=m.expression_demonstration_loss(h,'水')
     g=torch.autograd.grad(original_demo,m.tensor_target,allow_unused=False)[0]
     check('whole_imitation_native_gradient_finite',g.isfinite().all(),float(g.norm()))
+    # The actual sampled policy can acquire novel information; masks remain
+    # purely physical. No forced reads in autonomous inference.
+    prior=torch.tensor([[-2.262895,-1.12478,3.242648]],requires_grad=True)
+    corrected=m.exploratory_observation_logits(prior);p0=prior.softmax(-1);p1=corrected.softmax(-1)
+    check('acquisition_exploration_no_argmax_change',prior.argmax()==corrected.argmax())
+    check('acquisition_exploration_probability',p1[0,0]>p0[0,0],[float(p0[0,0].detach()),float(p1[0,0].detach())])
+    mask=torch.tensor([[0.,-torch.inf,2.]])
+    check('physical_mask_preserved',m.exploratory_observation_logits(mask)[0,1]==-torch.inf)
+    check('acquisition_policy_gradient_finite',torch.autograd.grad(p1[0,0],prior)[0].isfinite().all())
+    # Opposite known data lines on a common shared physical coordinate.
+    # Pairwise loss removes common bias exactly and supplies opposing gradients.
+    A=torch.tensor([[.25,.4]],requires_grad=True);B=torch.tensor([[.25,.4]],requires_grad=True)
+    q=A.new_tensor(1.);X=[dict(data=A,target=A.new_tensor([[1.,0.]]),rate=q,length=1),
+                           dict(data=B,target=B.new_tensor([[0.,1.]]),rate=q,length=1)]
+    contrast,credits=m.joint_distinction_loss(X);ga,gb=torch.autograd.grad(contrast,(A,B))
+    check('distinction_cancels_common_bias',torch.equal(ga+gb,torch.zeros_like(ga)))
+    check('distinction_directions',ga[0,0]<0 and ga[0,1]>0 and gb[0,0]>0 and gb[0,1]<0,[ga.tolist(),gb.tolist()])
+    check('distinction_group_loss',abs(float(contrast.detach())-math.log(2))<1e-6)
     # Eq.35d differentiates through the actual stated virtual correction. A
     # scalar algebra fixture isolates the second-order term, not Alpha skill.
     from action_coordinate_correction import cross_experience_loss

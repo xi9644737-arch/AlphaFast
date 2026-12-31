@@ -677,6 +677,20 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
         change=self.observation_phase_step(self.observation_features(h))
         return self.observation_phase(h)+change
 
+    @staticmethod
+    def exploratory_observation_logits(logits):
+        """Training policy uses a centered spread-aware temperature. It
+        changes no inference argmax, no observation address availability and
+        no state geometry. Learned decisions are sampled with their ACTUAL
+        probability, not the old near-deterministic policy probability."""
+        mask=torch.isfinite(logits)
+        n=mask.sum(-1,keepdim=True).clamp_min(1)
+        safe=torch.where(mask,logits,torch.zeros_like(logits))
+        mu=safe.sum(-1,keepdim=True)/n
+        v=torch.where(mask,(safe-mu).square(),torch.zeros_like(safe)).sum(-1,keepdim=True)/n
+        temp=(1+v).sqrt()
+        return torch.where(mask,(safe-mu)/temp,logits)
+
     def adaptive_observe(self,h,packet,lengths,*,sample=False,budget=None,demonstration=None):
         """One physical observation policy, including repeated and finer reads.
 
@@ -697,7 +711,8 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
         cost=h.new_zeros(B);trace=[];actions=[];logps=[];gates=[]
         cursor=torch.zeros(B,device=h.device,dtype=torch.long)
         def choose(logits,demonstrated=None):
-            dist=torch.distributions.Categorical(logits=logits)
+            actual_logits=self.exploratory_observation_logits(logits) if sample else logits
+            dist=torch.distributions.Categorical(logits=actual_logits)
             if demonstrated is None:v=dist.sample() if sample else logits.argmax(-1)
             else:
                 v=torch.as_tensor(demonstrated,dtype=torch.long,device=logits.device).expand(logits.shape[0])
@@ -1291,6 +1306,48 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         data=torch.nn.functional.binary_cross_entropy_with_logits(z[:-1,1:],drive) if text else z.sum()*0.
         return data+boundary
 
+    def whole_demonstration_coordinates(self,h,text,*,intent=None):
+        """Only for after-attempt supervised teaching. No hidden label enters
+        the intent calculation. Physical data and real length are distinct."""
+        if intent is None:intent=self.form_expression_intent(h)[0]
+        z=self.motor_signal(intent,len(text)+1)[0]
+        rate,_,_=self.utterance_rate(h,intent,z)
+        return dict(data=z[:-1,1:],target=self.motor_target(text,z),rate=rate,length=len(text))
+
+    @staticmethod
+    def joint_distinction_loss(records):
+        """Shared native action must explain DIFFERENT verified outcomes.
+        Compare physical bit differences at common actually demonstrated
+        positions. No semantic labels, no hidden-state similarity or
+        absolute per-sample memory. Return mean loss and individual credit.
+        A common logit displacement cancels exactly in pair contrasts."""
+        if not records:raise ValueError('empty verified teaching group')
+        exemplar=records[0]['rate']
+        data=[exemplar*0 for _ in records];pairs=[]
+        for i in range(len(records)):
+            a=records[i]
+            for j in range(i):
+                b=records[j];n=min(a['length'],b['length']);terms=[]
+                if n:
+                    diff=a['target'][:n]-b['target'][:n]
+                    mask=diff!=0
+                    if bool(mask.any()):
+                        margin=(a['data'][:n]-b['data'][:n])*diff
+                        terms.append(torch.nn.functional.softplus(-margin[mask]).mean())
+                if a['length']!=b['length']:
+                    sign=1. if a['length']>b['length'] else -1.
+                    gap=sign*(a['rate'].log()-b['rate'].log())
+                    terms.append(torch.nn.functional.softplus(-gap))
+                if terms:
+                    cost=torch.stack(terms).mean()
+                    pairs.append(cost)
+                    for k in (i,j):data[k]=data[k]+cost
+        if not pairs:return exemplar*0,torch.stack(data)
+        # If per-row policy terms are subsequently averaged, this factor
+        # gives exactly the derivatives of the group mean over valid pairs.
+        per=torch.stack(data)*len(records)/len(pairs)
+        return torch.stack(pairs).mean(),per
+
     def measured_expression_loss(self,root,action_state,*,observed_loss):
         # No hypothetical branch labels. Use one measured continuation at a
         # time, including when the actual action was nonintervention.
@@ -1347,6 +1404,18 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         if prior is None:prior=0.
         if not episode['logp']:return value*0.
         return (value-value.new_tensor(prior))*torch.stack(episode['logp']).sum()
+
+    @staticmethod
+    def paired_observation_credit(left,right,*,left_loss,right_loss):
+        """Two independently sampled actually observed paths from the SAME
+        initial evidence/goal, not a teacher-mandated reading sequence.
+        Both outcomes must be scored from actual feedback/demonstration.
+        Opposite-path score is an action-independent control variate.
+        """
+        d=(left_loss-right_loss).detach()
+        def score(ep):
+            return torch.stack(ep['logp']).sum() if ep['logp'] else d*0
+        return .5*d*(score(left)-score(right))
 
     def measured_compute_loss(self,h,*,immediate_loss,continued_loss,actual_cost=0.):
         # Eq.27: only paired, actually completed continuations of the same
