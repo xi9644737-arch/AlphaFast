@@ -58,6 +58,7 @@ pub enum EventKind {
     ActualObservationAcquisitionCredit {decision:Id,source:Id,novelty_weight:f64,sample_cost:f64,eta:f64,baseline:f64,baseline_count:usize,coefficient:f64},
     ActualSensorDeviceCost{decision:Id,source:Id,completed:bool,physical_start:f64,physical_end:f64,exposure:f64,readout_service:f64,consumed_time:f64,reference_frame_time:f64,frame_cost:f64,pair_capacity_cost:f64,legacy_sample_cost:Option<f64>,profile_sha256:String},
     ActualObservationServiceCredit{decision:Id,source:Id,novelty_weight:f64,frame_cost:f64,pair_capacity_cost:f64,eta:f64,baseline:f64,baseline_count:usize,coefficient:f64},
+    ActualSensorWorkCost{decision:Id,source:Id,completed:bool,processed_pairs:usize,frame_cost:f64,legacy_sample_cost:Option<f64>},
     PhysicalConstraintNovelty {decision:Id,source:Id,global_pairs:Vec<u64>,versions:Vec<u64>,before:Vec<Option<usize>>,after:Vec<Option<usize>>,weights:Vec<f64>,total_weight:f64},
     ObservationExpressionCredit {decision:Id,source:Id,pairs:usize,complete:bool,pre_error:f64,post_error:f64,gain:f64},
     AutonomousFeedbackYield,
@@ -72,10 +73,13 @@ pub enum EventKind {
     SensorPhysicalCaptured{decision:Id,source:Id,pairs:Vec<u64>,versions:Vec<u64>,request_pairs:usize,request_end:Option<u64>,exposure:f64,readout_service:f64,physical_ready:f64},
     SensorBrainReceived{decision:Id,source:Id,pairs:Vec<u64>,physical_ready:f64,state_fault:Option<String>},
     NativeServiceStarted{operation:String,finish:f64},
+    NativeEventStarted{operation:String},
+    NativeEventCompleted{operation:String,started_seq:u64},
+    SensorWorkRequested{decision:Id,source:Id,request_pairs:usize,request_end:Option<u64>},
     NativeServiceCompleted{operation:String,start:f64,finish:f64},
     SensorServiceScheduled{decision:Id,source:Id,ready:f64,request_pairs:usize,request_end:Option<u64>,readout_service:f64},
     OutputServiceScheduled{ticket:Id,action:Id,ready:f64},
-    AckBrainReceived{action:Id,accepted:usize,physical_ready:f64,state_fault:Option<String>},
+    AckBrainReceived{#[serde(default)] ticket:Id,action:Id,accepted:usize,physical_ready:f64,state_fault:Option<String>},
     AckPhysicalCaptured{ticket:Id,action:Id,pairs:usize,physical_ready:f64},
     ObserveRequested { decision:Id, source:Id, center:usize, radius:usize, precision:f64, duration:f64 },
     Measured { decision:Id, source:Id, pairs:Vec<usize>, cost:f64, duration:f64, persisted:bool, phase:Vec<f64>, received_norm:f64, samples:usize, precision:f64, terminal_boundary:Option<u64>, global_pairs:Vec<u64>, versions:Vec<u64>, measured_values:Vec<f64> },
@@ -161,7 +165,7 @@ fn intersect_actual_constraints(source:&mut Source,m:&Measurement,support:&[Opti
 }
 struct InformationEvidence {later:Id,control:Control,source_len:usize,pair_offset:u64,indices:Vec<i64>,weights:Vec<f64>,target:Tensor,valid:Tensor,bound:f64}
 struct PendingInformationCredit {prior:Id,epoch:u64,evidence:Arc<InformationEvidence>}
-struct Looking { command:Option<Tensor>,request_len:usize,request_boundary:Option<PhysicalBoundary>,readout_service:f64,reference_frame_time:Option<f64>,teacher:Option<BTreeSet<usize>>,request_state:Tensor,prefix:Option<Arc<PrefixTape>>,prefix_len:usize,id:Id, source:Id, control:Control, start:f64, ready:f64, prediction:Tensor, prediction_seq:u64, prediction_epoch:u64, originating_forecast:Option<(Id,u64,Tensor)> }
+struct Looking { command:Option<Tensor>,request_len:usize,request_boundary:Option<PhysicalBoundary>,readout_service:f64,intrinsic_work:bool,teacher:Option<BTreeSet<usize>>,request_state:Tensor,prefix:Option<Arc<PrefixTape>>,prefix_len:usize,id:Id, source:Id, control:Control, start:f64, ready:f64, prediction:Tensor, prediction_seq:u64, prediction_epoch:u64, originating_forecast:Option<(Id,u64,Tensor)> }
 struct Proposed { action:Id, block:PhysicalBlock, codec:PhysicalCodec, ended:bool }
 struct Committed { proposal:Proposed, acknowledged:usize, actual_fragments:Vec<Tensor> }
 struct Flight { ticket:Id, action:Id, offset:usize, count:usize, issued:f64 }
@@ -172,8 +176,8 @@ pub struct Emission { pub ticket:Id, pub action:Id, pub pair_offset:u64, pub blo
 /// Actual sent waveform snapshot; accessors always return detached copies.
 struct Sent { action:Id, offset:u64, version:u64, carrier:Tensor }
 pub struct SentView { pub action:Id, pub offset:u64, pub version:u64, pub carrier:Tensor }
-struct PreparedAck {action:Id,accepted:usize,complete:bool,frame:Tensor,elapsed:f64,captured_at:f64}
-enum ServiceReceipt{Eye(PreparedObservation),Mouth(PreparedAck,PortDelivery)}
+struct PreparedAck {ticket:Id,action:Id,accepted:usize,complete:bool,frame:Tensor,elapsed:f64,captured_at:f64}
+enum ReadyReceipt{Eye(PreparedObservation),Mouth(PreparedAck,PortDelivery)}
 pub struct PortDelivery { pub action:Id, pub accepted:usize, pub complete:bool, pub text:String, pub valid:Option<bool>, pub stream_end:bool, pub state_fault:Option<String> }
 
 /// Forecasts are registered at proposal time, before physical output or future
@@ -301,7 +305,7 @@ pub struct Session {
     next_id:Id, epoch:u64, next_input_pair:u64, information_codec_version:u64,
     event_base:u64, history_sha256:String, closed_actual_ids:BTreeSet<Id>, port_open:bool,
     sent_base:u64,retired_ack_sha256:Option<String>,
-    device_service_sha:Option<String>,service_eye_frame:Option<f64>,terminal:Option<Id>,trial_start:Option<(u64,[(Option<f64>,usize);2])>,trial_correction:bool,risk_slot_bound:Option<usize>,trial_output_origin:u64,terminal_preference_anchors:Vec<TerminalPreferenceAnchor>,task_input:Option<Id>,task_input_received:bool,correction_feedback_source:Option<Id>,correction_feedback_received:bool,motor_cv_scope:Option<MotorCvScope>,motor_cv_registered:BTreeMap<Id,RegisteredMotorCv>,
+    device_service_sha:Option<String>,causal_event_frontier:bool,terminal:Option<Id>,trial_start:Option<(u64,[(Option<f64>,usize);2])>,trial_correction:bool,risk_slot_bound:Option<usize>,trial_output_origin:u64,terminal_preference_anchors:Vec<TerminalPreferenceAnchor>,task_input:Option<Id>,task_input_received:bool,correction_feedback_source:Option<Id>,correction_feedback_received:bool,motor_cv_scope:Option<MotorCvScope>,motor_cv_registered:BTreeMap<Id,RegisteredMotorCv>,
     replay_initial_working:Tensor, replay_initial_persistent:Tensor, replay_ops:Vec<ReplayOp>,
 }
 
@@ -1817,7 +1821,7 @@ impl Session {
         let persistent=persistent.unwrap_or_else(||working.shallow_clone());
         if !state_ok(&working)||!matching_state(&persistent,&working)||(if model.operator_version>=13{working.size()!=[1,644,2,2,2]}else if model.operator_version>=11{working.size()!=[1,486,2,2,2]}else{working.size()!=[1,480,2,2,2]}){return Err("native relationship state layout does not match explicit operator version".into());}
         let replay_initial_working=snapshot(&working);let replay_initial_persistent=snapshot(&persistent);
-        let information_codec_version=match shared_codec_version{Some(v)=>v,None=>model.codec()?.version};let mut s=Self{model,working,persistent,clocks:Clocks::default(),sources:BTreeMap::new(),looking:None,proposal:None,committed:None,flight:None,sent:Vec::new(),port:Utf8Port::new(),actuals:BTreeMap::new(),predictions:BTreeMap::new(),origins:BTreeMap::new(),credits:Vec::new(),credit_epoch:Vec::new(),outcomes:Vec::new(),historical_loss_sum:0.,historical_loss_count:0,historical_physical_policy_loss_sum:0.,historical_physical_policy_loss_count:0,measurements:Vec::new(),pending_information_credit:Vec::new(),pending_expression_credit:Vec::new(),learned_outcomes:BTreeSet::new(),events:Vec::new(),deferred_enabled:false,deferred:Vec::new(),hashed_events:0,next_id:1,epoch,next_input_pair:0,information_codec_version,event_base:0,history_sha256:format!("{:x}",Sha256::digest([])),closed_actual_ids:BTreeSet::new(),port_open:false,sent_base:0,retired_ack_sha256:None,device_service_sha:None,service_eye_frame:None,terminal:None,trial_start:None,trial_correction:false,risk_slot_bound:None,trial_output_origin:0,terminal_preference_anchors:Vec::new(),task_input:None,task_input_received:false,correction_feedback_source:None,correction_feedback_received:false,motor_cv_scope:None,motor_cv_registered:BTreeMap::new(),replay_initial_working,replay_initial_persistent,replay_ops:Vec::new()};
+        let information_codec_version=match shared_codec_version{Some(v)=>v,None=>model.codec()?.version};let mut s=Self{model,working,persistent,clocks:Clocks::default(),sources:BTreeMap::new(),looking:None,proposal:None,committed:None,flight:None,sent:Vec::new(),port:Utf8Port::new(),actuals:BTreeMap::new(),predictions:BTreeMap::new(),origins:BTreeMap::new(),credits:Vec::new(),credit_epoch:Vec::new(),outcomes:Vec::new(),historical_loss_sum:0.,historical_loss_count:0,historical_physical_policy_loss_sum:0.,historical_physical_policy_loss_count:0,measurements:Vec::new(),pending_information_credit:Vec::new(),pending_expression_credit:Vec::new(),learned_outcomes:BTreeSet::new(),events:Vec::new(),deferred_enabled:false,deferred:Vec::new(),hashed_events:0,next_id:1,epoch,next_input_pair:0,information_codec_version,event_base:0,history_sha256:format!("{:x}",Sha256::digest([])),closed_actual_ids:BTreeSet::new(),port_open:false,sent_base:0,retired_ack_sha256:None,device_service_sha:None,causal_event_frontier:false,terminal:None,trial_start:None,trial_correction:false,risk_slot_bound:None,trial_output_origin:0,terminal_preference_anchors:Vec::new(),task_input:None,task_input_received:false,correction_feedback_source:None,correction_feedback_received:false,motor_cv_scope:None,motor_cv_registered:BTreeMap::new(),replay_initial_working,replay_initial_persistent,replay_ops:Vec::new()};
         s.record(EventKind::SessionBegin); Ok(s)
     }
     fn id(&mut self)->R<Id> { let id=self.next_id;self.next_id=self.next_id.checked_add(1).ok_or("runtime id exhausted")?;Ok(id) }
@@ -2115,7 +2119,7 @@ impl Session {
         let first=self.sent.iter().filter(|s|actual_ids.contains(&s.action)).min_by_key(|s|s.offset);if first.is_some_and(|s|s.offset!=output_offset){return Ok(false);}
         let first_action=first.map(|s|s.action).or(final_action);
                 let h_received=self.events.iter().filter_map(|ev|match &ev.kind{EventKind::SensorBrainReceived{decision,source:s,state_fault:None,..} if *s==source=>Some((*decision,ev.seq)),_=>None}).collect::<BTreeMap<_,_>>();
-        let legacy_receipt=self.device_service_sha.is_none();let h_seq=|m:&ObservationTrace|h_received.get(&m.decision).copied().or_else(||legacy_receipt.then_some(m.measured_seq));
+        let legacy_receipt=!self.causal_event_frontier;let h_seq=|m:&ObservationTrace|h_received.get(&m.decision).copied().or_else(||legacy_receipt.then_some(m.measured_seq));
         let seen_before=|a:Id|self.predictions.get(&a).is_some_and(|p|self.measurements.iter().any(|m|m.source==source&&h_seq(m).is_some_and(|seq|seq<p.seq)&&m.valid.any().int64_value(&[])!=0));
         let legacy=first_action.filter(|&a|seen_before(a)&&self.predictions.get(&a).is_some_and(|p|p.drive_pair_offset==output_offset));
         let mut wire=Vec::new();for sent in self.sent.iter().filter(|s|actual_ids.contains(&s.action)&&s.version==codec.version){
@@ -2129,7 +2133,7 @@ impl Session {
         let first_effect=actual_ids.iter().filter_map(|id|self.actuals.get(id)).map(|a|a.first_seq).min().unwrap_or(0);let ids=self.measurements.iter().filter(|m|m.source==source&&m.epoch==self.epoch).map(|m|(m.decision,m.measured_seq<first_effect)).collect::<BTreeMap<_,_>>();
         let received=&h_received;
         let proof_times=self.measurements.iter().filter(|m|m.source==source&&m.epoch==self.epoch).filter_map(|m|{
-            received.get(&m.decision).copied().or_else(||self.device_service_sha.is_none().then_some(m.measured_seq)).map(|seq|(m.decision,seq))
+            received.get(&m.decision).copied().or_else(||(!self.causal_event_frontier).then_some(m.measured_seq)).map(|seq|(m.decision,seq))
         }).collect::<BTreeMap<_,_>>();
         let mut past=Vec::new();let mut relative_events=Vec::new();let mut gains=Vec::new();let mut new_certificates=BTreeMap::new();let mut snapshots=Vec::new();let mut available_sets:BTreeMap<usize,AcquiredSubset>=BTreeMap::new();let mut available_edges=BTreeMap::new();let mut proof_ids=BTreeSet::new();for op in &mut self.replay_ops{if let ReplayOp::SensorComplete{decision,measurement,echo_teacher,relative_teacher,acquired_subsets,verified_teacher,..}=op{if ids.contains_key(decision)&&proof_times.contains_key(decision){
             // This is a supervised target attachment only, not a change of
@@ -2274,7 +2278,7 @@ impl Session {
 
         let metadata=available.iter().find(|x|x.id==source).ok_or("actual selected source disappeared")?;
         let latents=control.latent.as_ref().map(|l|[&l.extent,&l.resolution,&l.span,&l.phase].into_iter().map(|t|t.detach()).collect::<Vec<_>>()).unwrap_or_default();
-        let event=EventKind::ObservationChoice{source,mode:control.mode,covered:metadata.covered,information_rate:metadata.information_rate,source_cost:self.service_eye_frame.map(|_|metadata.cost),age:metadata.age,relation:metadata.relation,center:control.center,radius:control.radius,precision:control.precision,duration:control.duration,sampled:sample,raw_latents:vec![]};
+        let event=EventKind::ObservationChoice{source,mode:control.mode,covered:metadata.covered,information_rate:metadata.information_rate,source_cost:self.causal_event_frontier.then_some(metadata.cost),age:metadata.age,relation:metadata.relation,center:control.center,radius:control.radius,precision:control.precision,duration:control.duration,sampled:sample,raw_latents:vec![]};
         if latents.is_empty(){self.record(event);}else{self.deferred_record(event,DeferredFields::Latents(latents))?;}
         let policy=ObservationPolicy{source,available,control:control.snapshot(),source_sampled:sample};
         match control.mode {
@@ -2308,8 +2312,8 @@ impl Session {
             }else{None}
         }else{None};
         let teacher=teacher_meta.as_ref().map(|(_,_,_,m)|m.clone());
-        let readout_service=if let Some(t)=self.service_eye_frame{let lo=control.center.saturating_sub(control.radius);let hi=control.center.saturating_add(control.radius).min(source_len-1);let frames=(pair_offset+hi as u64)/DEVICE_PAIRS as u64-(pair_offset+lo as u64)/DEVICE_PAIRS as u64+1;frames as f64*t}else{0.};
-        let ready=time+control.duration+readout_service;if !ready.is_finite(){return Err("sensor time overflow".into());}
+        let readout_service=0.; // only a legacy audit field; no fabricated service delay
+        let ready=if self.causal_event_frontier{time}else{time+control.duration};if !ready.is_finite(){return Err("sensor time overflow".into());}
         let id=self.id()?;
         let seq=self.record(EventKind::ObserveRequested{decision:id,source,center:control.center,radius:control.radius,precision:control.precision,duration:control.duration});
         let (prediction,originating_forecast)=if let Some(v)=predicted{v}else{let prediction=self.model.predict_measurement_pairs(&self.working,&control,source_len,pair_offset)?;
@@ -2324,9 +2328,9 @@ impl Session {
         self.credit(id,seq,control.logp.shallow_clone());self.replay_ops.push(ReplayOp::SensorRequest{decision:id,policy,control:control.snapshot(),source_len,pair_offset,cause,teacher:teacher.clone()});
         if let Some((original,total,covered,novel))=teacher_meta{self.record(EventKind::AcquiredTeacherRequest{decision:id,source,original_source:original,original_covered:covered,original_pairs:total,novel_requested:novel.len()});}
         let coordinates=if self.model.operator_version>=19{Some(self.model.sensor_command_coordinates(&self.working,&control,source_len,true)?)}else{None};
-        self.looking=Some(Looking{command:coordinates.as_ref().map(Tensor::shallow_clone),request_len:source_len,request_boundary,readout_service,reference_frame_time:self.service_eye_frame,teacher,request_state:snapshot(&self.working),prefix:None,prefix_len:self.replay_ops.len().saturating_sub(1),id,source,control,start:time,ready,prediction,prediction_seq:seq,prediction_epoch:self.epoch,originating_forecast});
-        if self.service_eye_frame.is_some(){self.record(EventKind::SensorServiceScheduled{decision:id,source,ready,request_pairs:source_len,request_end:request_boundary.map(|b|b.end_pair),readout_service});}
-        if let Some(c)=coordinates{if !(defer_command&&self.service_eye_frame.is_some()){self.record_sensor_command(id,source,true,"actual_request",c,defer_command)?;}}Ok(id)
+        self.looking=Some(Looking{command:coordinates.as_ref().map(Tensor::shallow_clone),request_len:source_len,request_boundary,readout_service,intrinsic_work:self.causal_event_frontier,teacher,request_state:snapshot(&self.working),prefix:None,prefix_len:self.replay_ops.len().saturating_sub(1),id,source,control,start:time,ready,prediction,prediction_seq:seq,prediction_epoch:self.epoch,originating_forecast});
+        if self.causal_event_frontier{self.record(EventKind::SensorWorkRequested{decision:id,source,request_pairs:source_len,request_end:request_boundary.map(|b|b.end_pair)});}
+        if let Some(c)=coordinates{if !(defer_command&&self.causal_event_frontier){self.record_sensor_command(id,source,true,"actual_request",c,defer_command)?;}}Ok(id)
     }
     fn record_sensor_command(&mut self,decision:Id,source:Id,open:bool,reason:&str,coordinates:Tensor,defer:bool)->R<()>{
         let coordinates=snapshot(&coordinates);
@@ -2394,41 +2398,34 @@ impl Session {
         for (i,j,gain,weight,count,event) in settled{let m=&mut rows[i].measurements[j];m.info_gain_sum+=gain;m.info_weight+=weight;m.info_count+=count;rows[i].record(event);}
         for row in rows{row.pending_information_credit.clear();}Ok(())
     }
-    // Device cost uses the immutable reference frame, independent of
-    // quantization and of later native H receipt. No hidden physical values.
-    fn charge_sensor_device(&mut self,l:&Looking,physical_end:f64,completed:bool,legacy_sample_cost:Option<f64>)->R<Option<(f64,f64)>>{
-        let Some(reference)=l.reference_frame_time else{return Ok(None)};
-        let sha=self.device_service_sha.as_ref().ok_or("actual sensor service profile missing")?.clone();
-        if !reference.is_finite()||reference<=0.||!physical_end.is_finite()||physical_end<l.start{return Err("invalid actual sensor service elapsed".into())}
-        let planned=l.control.duration+l.readout_service;
-        let consumed=if completed{planned}else{physical_end-l.start};
-        if !consumed.is_finite()||consumed<0.||consumed>planned+1e-8*(1.+planned)||completed!=legacy_sample_cost.is_some(){return Err("invalid actual sensor service completion cost".into())}
-        let exposure=if completed{l.control.duration}else{consumed.min(l.control.duration)};
-        let readout_service=if completed{l.readout_service}else{(consumed-exposure).max(0.)};
-        let frame_cost=consumed/reference;let pair_capacity_cost=DEVICE_PAIRS as f64*frame_cost;
-        if !frame_cost.is_finite()||!pair_capacity_cost.is_finite(){return Err("nonfinite actual sensor device cost".into())}
-        let src=self.sources.get_mut(&l.source).ok_or("actual cost source withdrawn")?;src.cost+=frame_cost;
-        if !src.cost.is_finite(){return Err("nonfinite cumulative actual sensor service".into())}
-        self.record(EventKind::ActualSensorDeviceCost{decision:l.id,source:l.source,completed,physical_start:l.start,physical_end,exposure,readout_service,consumed_time:consumed,reference_frame_time:reference,frame_cost,pair_capacity_cost,legacy_sample_cost,profile_sha256:sha});
-        Ok(Some((frame_cost,pair_capacity_cost)))
+    // Real intrinsic physical readout work, not fabricated latency. Each
+    // processed pair costs one pair of work, independent of q or d.
+    fn charge_sensor_work(&mut self,l:&Looking,physical_end:f64,completed:bool,processed_pairs:usize,legacy_sample_cost:Option<f64>)->R<Option<(f64,f64)>>{
+        if !l.intrinsic_work{return Ok(None)}
+        if !physical_end.is_finite()||physical_end<l.start||completed!=(processed_pairs>0)||completed!=legacy_sample_cost.is_some(){return Err("invalid actual sensor work receipt".into())}
+        let pair_cost=processed_pairs as f64;let frame_cost=pair_cost/DEVICE_PAIRS as f64;
+        let src=self.sources.get_mut(&l.source).ok_or("actual work source withdrawn")?;src.cost+=frame_cost;
+        if !src.cost.is_finite(){return Err("nonfinite cumulative actual sensor work".into())}
+        self.record(EventKind::ActualSensorWorkCost{decision:l.id,source:l.source,completed,processed_pairs,frame_cost,legacy_sample_cost});
+        Ok(Some((frame_cost,pair_cost)))
     }
     fn prepare_observation(&mut self,decision:Id,time:f64,measured:Option<Measurement>,defer_command:bool,capture_only:bool)->R<PreparedObservation>{
         self.time(time)?;
         let l=self.looking.as_ref().ok_or("no physical observation outstanding")?;
         if l.id!=decision||time<l.ready{return Err("observation completion is not actually due".into());}
-        let l=self.looking.take().unwrap();
+        let mut l=self.looking.take().unwrap();if capture_only&&l.intrinsic_work{l.ready=time;}
         let src=self.sources.get_mut(&l.source).ok_or("actual source removed")?;
         let known_before=src.visited.iter().map(|&i|src.pair_offset+i as u64).collect::<BTreeSet<_>>();
         let measurement_result=if let Some(m)=measured{Ok(m)}else{src.packet.acquire(l.control.center,l.control.radius,l.control.precision,Some(&l.control.phase),l.control.duration)};
-        let measurement=match measurement_result{Ok(m)=>m,Err(e)=>{self.clocks.eye+=l.control.duration;self.charge_sensor_device(&l,l.ready,false,None)?;if self.model.operator_version>=19{let c=-l.command.as_ref().ok_or("missing open physical sensor command")?;self.record_sensor_command(l.id,l.source,false,"actual_device_failure",c,false)?;}return Err(e)}};
-        if !capture_only{for p in &measurement.region {src.visited.insert(*p);}if l.reference_frame_time.is_none(){src.cost+=measurement.sample_cost;}src.evidence=Some(snapshot(&measurement.mean));}
+        let measurement=match measurement_result{Ok(m)=>m,Err(e)=>{self.clocks.eye+=l.control.duration;self.charge_sensor_work(&l,l.ready,false,0,None)?;if self.model.operator_version>=19{let c=-l.command.as_ref().ok_or("missing open physical sensor command")?;self.record_sensor_command(l.id,l.source,false,"actual_device_failure",c,false)?;}return Err(e)}};
+        if !capture_only{for p in &measurement.region {src.visited.insert(*p);}if !l.intrinsic_work{src.cost+=measurement.sample_cost;}src.evidence=Some(snapshot(&measurement.mean));}
         self.clocks.eye+=l.control.duration;
         let len=if capture_only{l.request_len}else{src.packet.pair_count()};let pair_offset=src.pair_offset;let demonstration=src.demonstration;let is_teacher=src.demonstration.is_some()||src.teacher_original.is_some();let wire_teacher=src.wire_teacher.iter().map(WireTeacher::snapshot).collect();let echo_teacher=src.echo_teacher.clone();
         let presentation=if src.epoch==self.epoch{src.raw.as_ref().map(|raw|Presentation{raw:raw.clone(),pair_offset:src.pair_offset,center:l.control.center,radius:l.control.radius,precision:l.control.precision,dictionary_cached:src.dictionary_cached,request_boundary:if capture_only{l.request_boundary}else{None}})}else{None};
         if capture_only{
             self.record(EventKind::SensorPhysicalCaptured{decision:l.id,source:l.source,pairs:measurement.pairs.global_pairs.clone(),versions:measurement.pairs.versions.clone(),request_pairs:l.request_len,request_end:l.request_boundary.map(|b|b.end_pair),exposure:l.control.duration,readout_service:l.readout_service,physical_ready:l.ready});
         }
-        let service_cost=self.charge_sensor_device(&l,l.ready,true,Some(measurement.sample_cost))?;
+        let service_cost=self.charge_sensor_work(&l,l.ready,true,measurement.samples,Some(measurement.sample_cost))?;
         if !capture_only&&self.model.operator_version>=19{let c=-l.command.as_ref().ok_or("missing open physical sensor command")?;self.record_sensor_command(l.id,l.source,false,"completed",c,defer_command)?;}
         Ok(PreparedObservation{look:l,measurement,service_cost,known_before,novelty:Vec::new(),len,pair_offset,demonstration,is_teacher,wire_teacher,echo_teacher,presentation})
     }
@@ -2491,7 +2488,7 @@ impl Session {
         Ok(measurement)
     }
     pub fn look_ready_at(&self)->Option<f64> {self.looking.as_ref().map(|l|l.ready)}
-    pub fn cancel_observation(&mut self,time:f64,reason:impl Into<String>)->R<()> {if self.looking.as_ref().is_some_and(|l|l.reference_frame_time.is_some()&&time>=l.ready){return Err("cannot cancel actually due physical sensor under service protocol".into())}self.time(time)?;let l=self.looking.take().ok_or("no physical observation pending")?;self.clocks.eye+=(time-l.start).min(l.control.duration);self.charge_sensor_device(&l,time,false,None)?;let reason=reason.into();self.record(EventKind::Interrupted{action:None,reason:reason.clone()});if self.model.operator_version>=19{let c=-l.command.as_ref().ok_or("missing open physical sensor command")?;self.record_sensor_command(l.id,l.source,false,&reason,c,false)?;}Ok(())}
+    pub fn cancel_observation(&mut self,time:f64,reason:impl Into<String>)->R<()> {if self.looking.as_ref().is_some_and(|l|l.intrinsic_work&&time>=l.ready){return Err("cannot cancel actually due physical sensor under service protocol".into())}self.time(time)?;let l=self.looking.take().ok_or("no physical observation pending")?;self.clocks.eye+=(time-l.start).min(l.control.duration);self.charge_sensor_work(&l,time,false,0,None)?;let reason=reason.into();self.record(EventKind::Interrupted{action:None,reason:reason.clone()});if self.model.operator_version>=19{let c=-l.command.as_ref().ok_or("missing open physical sensor command")?;self.record_sensor_command(l.id,l.source,false,&reason,c,false)?;}Ok(())}
 
     /// Independent actual native internal work. A caller schedules resources;
     /// the model chooses this duration through thought_control in normal use.
@@ -2677,7 +2674,7 @@ impl Session {
         let prefix=Tensor::zeros([leading as i64],(self.working.kind(),self.working.device()));
         let tail=Tensor::zeros([(48-leading-flat.numel()) as i64],(self.working.kind(),self.working.device()));
         let frame=Tensor::cat(&[prefix,flat,tail],0).reshape([1,48]);
-        Ok(Ok(PreparedAck{action,accepted,complete,frame,elapsed,captured_at:time}))
+        Ok(Ok(PreparedAck{ticket,action,accepted,complete,frame,elapsed,captured_at:time}))
     }
     fn finish_ack(&mut self,prepared:PreparedAck,next:R<Tensor>,prepared_commit:Option<(Tensor,bool,Tensor)>,sample:bool,defer_terminal:bool,next_verified:bool,commit_verified:bool)->R<PortDelivery>{
         let fault=self.apply_ack_state(&prepared,next,prepared_commit,sample,next_verified,commit_verified)?;
@@ -3529,7 +3526,7 @@ impl Session {
         }
         if done{
             self.terminal=Some(action);
-            if self.model.operator_version>=19&&self.looking.is_some()&&self.service_eye_frame.is_none(){self.cancel_observation(self.clocks.external,"actual autonomous terminal")?;}
+            if self.model.operator_version>=19&&self.looking.is_some()&&!self.causal_event_frontier{self.cancel_observation(self.clocks.external,"actual autonomous terminal")?;}
             if let Some(old)=self.proposal.take(){self.record(EventKind::Revision{discarded:old.action});}
             if self.port_open{let valid=self.port.finish().is_ok();self.record(EventKind::PortClosed{valid});self.port=Utf8Port::new();self.port_open=false;}
         }
@@ -3574,39 +3571,35 @@ impl Session {
     }
     /// Bind the immutable experimentally calibrated device protocol, not a
     /// learned choice or historical time conversion.
-    pub fn bind_device_service(&mut self,profile:&crate::service::ServiceProfile)->R<()>{
-        profile.validate()?;
-        if self.device_service_sha.as_ref().is_some_and(|s|s!=profile.sha256()){return Err("actual device service protocol changed across retained history".into())}
-        self.device_service_sha=Some(profile.sha256().to_string());self.service_eye_frame=Some(profile.eye_frame);Ok(())
+    /// Actual event protocol has no device identity, calibration or timing
+    /// configuration. The retained old SHA is historical provenance only.
+    pub fn bind_event_frontier(&mut self)->R<()>{
+        self.causal_event_frontier=true;Ok(())
     }
-    fn service_poll(&mut self)->R<()>{
-        if self.flight.is_none()&&self.committed.is_some(){
-            if let Some(e)=self.poll_output(DEVICE_PAIRS,self.clocks.external)?{
-                let ready=self.clocks.external+e.carrier.size()[0] as f64/DEVICE_PAIRS as f64;
-                self.record(EventKind::OutputServiceScheduled{ticket:e.ticket,action:e.action,ready});
-            }
-        }Ok(())
+    fn poll_ready_output(&mut self)->R<()>{
+        if self.flight.is_none()&&self.committed.is_some(){let _actual=self.poll_output(DEVICE_PAIRS,self.clocks.external)?;}
+        Ok(())
     }
-    /// Physical device frontiers are captured before a finite native atom
-    /// commits. Only factual receipts enter queues; no H is mutated here.
-    fn service_advance(rows:&mut [Session],targets:&[(usize,f64)],queues:&mut [std::collections::VecDeque<ServiceReceipt>])->R<()>{
-        for &(i,t) in targets{if !finite_time(t)||t<rows[i].clocks.external{return Err("invalid actual service target time".into())}rows[i].service_poll()?;}
+    /// Execute genuinely ready memory I/O and enqueue actual receipts;
+    /// no physical delay is invented and no H is mutated here.
+    fn advance_ready(rows:&mut [Session],targets:&[(usize,f64)],queues:&mut [std::collections::VecDeque<ReadyReceipt>])->R<()>{
+        for &(i,t) in targets{if !finite_time(t)||t<rows[i].clocks.external{return Err("invalid actual external event time".into())}rows[i].time(t)?;rows[i].poll_ready_output()?;}
         loop{
             let mut eyes=Vec::new();let mut mouths=Vec::new();
             for &(i,end) in targets{
                 let row=&rows[i];
                 let eye=row.looking.as_ref().map(|l|(l.ready,l.id));
-                let mouth=row.flight.as_ref().map(|f|(f.issued+f.count as f64/DEVICE_PAIRS as f64,f.ticket,f.count));
+                let mouth=row.flight.as_ref().map(|f|(f.issued,f.ticket,f.count));
                 let choose_eye=match (eye,mouth){(Some((a,id)),Some((b,ticket,_)))=>a<b||(a==b&&id<ticket),(Some(_),None)=>true,_=>false};
-                if choose_eye{let (t,id)=eye.unwrap();if t<=end{eyes.push((i,id,t));}}
-                else if let Some((t,id,count))=mouth{if t<=end{mouths.push((i,id,count,t));}}
+                if choose_eye{let (t,id)=eye.unwrap();if t<=end{eyes.push((i,id,row.clocks.external));}}
+                else if let Some((t,id,count))=mouth{if t<=end{mouths.push((i,id,count,row.clocks.external));}}
             }
             if eyes.is_empty()&&mouths.is_empty(){break}
             if !eyes.is_empty(){
                 let requests=eyes.iter().map(|&(i,_,_)|{let row=&rows[i];let l=row.looking.as_ref().unwrap();(&row.sources[&l.source].packet,l.control.center,l.control.radius,l.control.precision,Some(&l.control.phase),l.control.duration,l.request_len,l.request_boundary)}).collect::<Vec<_>>();
                 let measured=PhysicalPacket::acquire_batch_clipped(&requests)?;
                 if measured.len()!=eyes.len(){return Err("actual device capture count mismatch".into())}
-                for ((i,id,t),m) in eyes.into_iter().zip(measured){let p=rows[i].prepare_observation(id,t,Some(m),false,true)?;queues[i].push_back(ServiceReceipt::Eye(p));}
+                for ((i,id,t),m) in eyes.into_iter().zip(measured){let p=rows[i].prepare_observation(id,t,Some(m),false,true)?;queues[i].push_back(ReadyReceipt::Eye(p));}
             }
             // Capture exactly the same ready independent ACKs first.
             // The physical inverse has no H writes or random draws. Complete
@@ -3619,41 +3612,43 @@ impl Session {
                 captured.push((i,p));
             }
             let delivered=Self::finalize_ack_frontier(rows,&captured)?;
-            for ((i,p),delivery) in captured.into_iter().zip(delivered){queues[i].push_back(ServiceReceipt::Mouth(p,delivery));rows[i].service_poll()?;}
+            for ((i,p),delivery) in captured.into_iter().zip(delivered){queues[i].push_back(ReadyReceipt::Mouth(p,delivery));rows[i].poll_ready_output()?;}
         }
         for &(i,t) in targets{rows[i].time(t)?;}Ok(())
     }
-    fn service_begin(rows:&mut [Session],ids:&[usize],operation:&str,duration:f64)->R<Vec<(usize,f64,f64)>>{
-        if !duration.is_finite()||duration<=0.{return Err("invalid finite native service duration".into())}
+    fn begin_native_event(rows:&mut [Session],ids:&[usize],operation:&str)->R<Vec<(usize,u64,f64)>>{
         let mut work=Vec::with_capacity(ids.len());
-        for &i in ids{let start=rows[i].clocks.external;let finish=start+duration;if !finish.is_finite()||finish<=start{return Err("native service time overflow".into())}
-            rows[i].record(EventKind::NativeServiceStarted{operation:operation.to_owned(),finish});work.push((i,start,finish));}Ok(work)
+        for &i in ids{let t=rows[i].clocks.external;let seq=rows[i].record(EventKind::NativeEventStarted{operation:operation.to_owned()});work.push((i,seq,t));}Ok(work)
     }
-    fn service_complete(rows:&mut [Session],work:&[(usize,f64,f64)],operation:&str,queues:&mut [std::collections::VecDeque<ServiceReceipt>])->R<()>{
-        Self::service_advance(rows,&work.iter().map(|&(i,_,finish)|(i,finish)).collect::<Vec<_>>(),queues)?;
-        for &(i,start,finish) in work{rows[i].record(EventKind::NativeServiceCompleted{operation:operation.to_owned(),start,finish});}Ok(())
+    fn complete_native_event(rows:&mut [Session],work:&[(usize,u64,f64)],operation:&str,queues:&mut [std::collections::VecDeque<ReadyReceipt>])->R<()>{
+        // Actual memory operation finished. No fake elapsed time: harvest
+        // the genuinely available physical facts, before committing this
+        // actual already-started H atom and then consuming the receipts.
+        for &(i,started_seq,_) in work{rows[i].record(EventKind::NativeEventCompleted{operation:operation.to_owned(),started_seq});}
+        Self::advance_ready(rows,&work.iter().map(|&(i,_,t)|(i,t)).collect::<Vec<_>>(),queues)?;
+        Ok(())
     }
     /// Apply the ordered, actually captured receipts when H is free. New
     /// physical facts arriving during receipt service remain queued.
-    fn service_drain(rows:&mut [Session],queues:&mut [std::collections::VecDeque<ServiceReceipt>],terminals:&mut [Option<Id>],deliveries:&mut Vec<(usize,PortDelivery)>,sample:bool,profile:&crate::service::ServiceProfile)->R<()>{
+    fn drain_ready(rows:&mut [Session],queues:&mut [std::collections::VecDeque<ReadyReceipt>],terminals:&mut [Option<Id>],deliveries:&mut Vec<(usize,PortDelivery)>,sample:bool)->R<()>{
         loop{
             let mut eye_ids=Vec::new();let mut eyes=Vec::new();let mut mouth_ids=Vec::new();let mut mouths=Vec::new();
-            for (i,q) in queues.iter_mut().enumerate(){if let Some(r)=q.pop_front(){match r{ServiceReceipt::Eye(p)=>{eye_ids.push(i);eyes.push(p);},ServiceReceipt::Mouth(p,d)=>{mouth_ids.push(i);mouths.push((p,d));}}}}
+            for (i,q) in queues.iter_mut().enumerate(){if let Some(r)=q.pop_front(){match r{ReadyReceipt::Eye(p)=>{eye_ids.push(i);eyes.push(p);},ReadyReceipt::Mouth(p,d)=>{mouth_ids.push(i);mouths.push((p,d));}}}}
             if eye_ids.is_empty()&&mouth_ids.is_empty(){break}
             if !eye_ids.is_empty(){
                 // Close actual self-command as one finite native atom; the
                 // physical measurement is already captured but not in H.
-                let work=Self::service_begin(rows,&eye_ids,"sensor_command",profile.sensor_command)?;
+                let work=Self::begin_native_event(rows,&eye_ids,"sensor_command")?;
                 let hs=Tensor::cat(&eye_ids.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>(),0);
                 let coords=eyes.iter().map(|p|p.look.command.as_ref().map(|c|-c).ok_or("actual captured sensor lacks open command".to_string())).collect::<R<Vec<_>>>()?;
                 let next=rows[0].model.sensor_command_batch(&hs,&Tensor::cat(&coords,0))?;let valid=finite_rows(&next)?;
                 if valid.iter().any(|v|!*v){return Err("nonfinite actual sensor receipt close".into())}
-                Self::service_complete(rows,&work,"sensor_command",queues)?;
+                Self::complete_native_event(rows,&work,"sensor_command",queues)?;
                 for (j,(&i,p)) in eye_ids.iter().zip(&eyes).enumerate(){let row=&mut rows[i];let h=next.narrow(0,j as i64,1);
                     row.record_sensor_command(p.look.id,p.look.source,false,"completed",coords[j].shallow_clone(),true)?;
                     row.persistent=row.model.query_commit(&h,&row.persistent).0;row.working=h;
                 }
-                let work=Self::service_begin(rows,&eye_ids,"observation_receipt",profile.observation_receipt)?;
+                let work=Self::begin_native_event(rows,&eye_ids,"observation_receipt")?;
                 let working=Tensor::cat(&eye_ids.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>(),0);
                 let persistent=Tensor::cat(&eye_ids.iter().map(|&i|rows[i].persistent.shallow_clone()).collect::<Vec<_>>(),0);
                 let measured=eyes.iter().map(|p|&p.measurement).collect::<Vec<_>>();let lengths=eyes.iter().map(|p|p.len).collect::<Vec<_>>();
@@ -3661,7 +3656,7 @@ impl Session {
                 if updates.len()!=eyes.len(){return Err("actual physical receipt native row count".into())}
                 let valid=finite_rows(&Tensor::cat(&updates.iter().map(|u|Tensor::cat(&[u.working.reshape([1,-1]),u.persistent.reshape([1,-1])],1)).collect::<Vec<_>>(),0))?;
                 let mut post=rows[0].model.predict_measurement_pairs_batch(&Tensor::cat(&updates.iter().map(|u|u.working.shallow_clone()).collect::<Vec<_>>(),0),&eyes.iter().map(|p|&p.look.control).collect::<Vec<_>>(),&lengths,&eyes.iter().map(|p|p.pair_offset).collect::<Vec<_>>()).ok().map(|v|v.into_iter());
-                Self::service_complete(rows,&work,"observation_receipt",queues)?;
+                Self::complete_native_event(rows,&work,"observation_receipt",queues)?;
                 // The device fact becomes available to native policy only at
                 // this actual receipt completion, not at physical capture.
                 for (&i,p) in eye_ids.iter().zip(&eyes){let row=&mut rows[i];let src=row.sources.get_mut(&p.look.source).ok_or("captured actual source withdrawn before receipt")?;
@@ -3675,39 +3670,39 @@ impl Session {
                 }
             }
             if !mouth_ids.is_empty(){
-                let work=Self::service_begin(rows,&mouth_ids,"ack_receipt",profile.ack_receipt)?;
+                let work=Self::begin_native_event(rows,&mouth_ids,"ack_receipt")?;
                 let states=Tensor::cat(&mouth_ids.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>(),0);
                 let persistent=Tensor::cat(&mouth_ids.iter().map(|&i|rows[i].persistent.shallow_clone()).collect::<Vec<_>>(),0);
                 let frames=Tensor::cat(&mouths.iter().map(|(p,_)|p.frame.shallow_clone()).collect::<Vec<_>>(),0);
                 let next=rows[0].model.actuate_batch(&states,&frames)?;
                 let mut commits=rows[0].model.commit_batch(&next,&persistent,&frames,sample)?.into_iter().map(Some).collect::<Vec<_>>();
                 let nv=finite_rows(&next)?;let cv=finite_rows(&Tensor::cat(&commits.iter().map(|v|v.as_ref().unwrap().0.shallow_clone()).collect::<Vec<_>>(),0))?;
-                Self::service_complete(rows,&work,"ack_receipt",queues)?;
+                Self::complete_native_event(rows,&work,"ack_receipt",queues)?;
                 let width=mouth_ids.len();for (j,(&i,(p,mut d))) in mouth_ids.iter().zip(mouths).enumerate(){let row=&mut rows[i];row.record(EventKind::NativeBatch{operation:"actual_ack".into(),width});
                     let fault=row.apply_ack_state(&p,if nv[j]{Ok(next.narrow(0,j as i64,1))}else{Err("nonfinite actual ACK receipt".into())},commits[j].take(),sample,nv[j],cv[j])?;
-                    row.record(EventKind::AckBrainReceived{action:p.action,accepted:p.accepted,physical_ready:p.captured_at,state_fault:fault.clone()});d.state_fault=fault;
+                    row.record(EventKind::AckBrainReceived{ticket:p.ticket,action:p.action,accepted:p.accepted,physical_ready:p.captured_at,state_fault:fault.clone()});d.state_fault=fault;
                     if d.stream_end{terminals[i]=Some(terminals[i].map_or(d.action,|a|a.max(d.action)));}deliveries.push((i,d));
                 }
             }
         }Ok(())
     }
-    fn service_settle(rows:&mut [Session],queues:&mut [std::collections::VecDeque<ServiceReceipt>],terminals:&mut [Option<Id>],deliveries:&mut Vec<(usize,PortDelivery)>,sample:bool,profile:&crate::service::ServiceProfile)->R<()>{
+    fn settle_ready(rows:&mut [Session],queues:&mut [std::collections::VecDeque<ReadyReceipt>],terminals:&mut [Option<Id>],deliveries:&mut Vec<(usize,PortDelivery)>,sample:bool)->R<()>{
         loop{
-            Self::service_drain(rows,queues,terminals,deliveries,sample,profile)?;
+            Self::drain_ready(rows,queues,terminals,deliveries,sample)?;
             let ids=terminals.iter().enumerate().filter_map(|(i,a)|(a.is_some()&&rows[i].terminal.is_none()&&rows[i].committed.is_none()&&rows[i].flight.is_none()).then_some(i)).collect::<Vec<_>>();
             if ids.is_empty(){break}
-            let work=Self::service_begin(rows,&ids,"terminal",profile.terminal)?;
+            let work=Self::begin_native_event(rows,&ids,"terminal")?;
             let states=Tensor::cat(&ids.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>(),0);let choices=rows[0].model.terminal_control_batch(&states,sample)?;
-            Self::service_complete(rows,&work,"terminal",queues)?;
+            Self::complete_native_event(rows,&work,"terminal",queues)?;
             let mut cancelled=Vec::new();for (&i,(done,lp)) in ids.iter().zip(choices){let action=terminals[i].take().unwrap();let row=&mut rows[i];row.finish_terminal(action,sample,done,lp)?;
-                if done{if let Some(l)=row.looking.take(){let t=row.clocks.external;if l.ready<=t{return Err("cannot cancel an already physically due sensor".into())}row.clocks.eye+=(t-l.start).min(l.control.duration);row.charge_sensor_device(&l,t,false,None)?;
+                if done{if let Some(l)=row.looking.take(){let t=row.clocks.external;if l.ready<=t{return Err("cannot cancel an already physically due sensor".into())}row.clocks.eye+=(t-l.start).min(l.control.duration);row.charge_sensor_work(&l,t,false,0,None)?;
                     row.record(EventKind::Interrupted{action:None,reason:"actual autonomous terminal".into()});
                     let c=-l.command.as_ref().ok_or("missing actual pending sensor command")?;cancelled.push((i,l.id,l.source,c));}}
             }
-            if !cancelled.is_empty(){let idx=cancelled.iter().map(|r|r.0).collect::<Vec<_>>();let work=Self::service_begin(rows,&idx,"sensor_command",profile.sensor_command)?;
+            if !cancelled.is_empty(){let idx=cancelled.iter().map(|r|r.0).collect::<Vec<_>>();let work=Self::begin_native_event(rows,&idx,"sensor_command")?;
                 let hs=Tensor::cat(&idx.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>(),0);
                 let coords=Tensor::cat(&cancelled.iter().map(|c|c.3.shallow_clone()).collect::<Vec<_>>(),0);let next=rows[0].model.sensor_command_batch(&hs,&coords)?;let valid=finite_rows(&next)?;
-                Self::service_complete(rows,&work,"sensor_command",queues)?;
+                Self::complete_native_event(rows,&work,"sensor_command",queues)?;
                 for (j,(i,decision,source,c)) in cancelled.into_iter().enumerate(){if !valid[j]{return Err("nonfinite actual terminal cancellation receipt".into())}let row=&mut rows[i];row.record_sensor_command(decision,source,false,"actual autonomous terminal",c,true)?;let h=next.narrow(0,j as i64,1);row.persistent=row.model.query_commit(&h,&row.persistent).0;row.working=h;}
             }
             // Already captured eye/ACK facts are applied even if terminal was
@@ -3719,40 +3714,40 @@ impl Session {
     /// draw; cancel only devices not yet physically due at the actual cutoff.
     /// A finite native closure receipt is accounted independently, after any
     /// already captured physical facts have been consumed.
-    pub fn close_device_service(&mut self,time:f64,reason:&str,sample:bool,profile:&crate::service::ServiceProfile)->R<Vec<PortDelivery>>{
-        self.bind_device_service(profile)?;
-        let rows=std::slice::from_mut(self);let mut queues=vec![std::collections::VecDeque::<ServiceReceipt>::new()];
+    pub fn close_event_frontier(&mut self,time:f64,reason:&str,sample:bool)->R<Vec<PortDelivery>>{
+        self.bind_event_frontier()?;
+        let rows=std::slice::from_mut(self);let mut queues=vec![std::collections::VecDeque::<ReadyReceipt>::new()];
         let mut terminals=vec![None];let mut deliveries=Vec::new();
-        Self::service_advance(rows,&[(0,time)],&mut queues)?;
+        Self::advance_ready(rows,&[(0,time)],&mut queues)?;
         let pending=rows[0].looking.take();
-        if let Some(l)=pending.as_ref(){if l.ready<=time{return Err("external cutoff cannot cancel an already captured sensor".into())}rows[0].clocks.eye+=(time-l.start).min(l.control.duration);rows[0].charge_sensor_device(l,time,false,None)?;rows[0].record(EventKind::Interrupted{action:None,reason:reason.to_owned()});}
+        if let Some(l)=pending.as_ref(){if l.ready<=time{return Err("external cutoff cannot cancel an already captured sensor".into())}rows[0].clocks.eye+=(time-l.start).min(l.control.duration);rows[0].charge_sensor_work(l,time,false,0,None)?;rows[0].record(EventKind::Interrupted{action:None,reason:reason.to_owned()});}
         if rows[0].wire_open()||rows[0].proposal.is_some(){rows[0].interrupt_stream(time,reason)?;}
-        Self::service_drain(rows,&mut queues,&mut terminals,&mut deliveries,sample,profile)?;
-        if let Some(l)=pending{let c=-l.command.as_ref().ok_or("missing actual cutoff sensor command")?;let w=Self::service_begin(rows,&[0],"sensor_command",profile.sensor_command)?;
+        Self::drain_ready(rows,&mut queues,&mut terminals,&mut deliveries,sample)?;
+        if let Some(l)=pending{let c=-l.command.as_ref().ok_or("missing actual cutoff sensor command")?;let w=Self::begin_native_event(rows,&[0],"sensor_command")?;
             let next=rows[0].model.sensor_command_batch(&rows[0].working,&c)?;
-            Self::service_complete(rows,&w,"sensor_command",&mut queues)?;
+            Self::complete_native_event(rows,&w,"sensor_command",&mut queues)?;
             rows[0].record_sensor_command(l.id,l.source,false,reason,c,true)?;
             if !matching_state(&next,&rows[0].working){return Err("nonfinite actual cutoff sensor closure".into())}
             rows[0].persistent=rows[0].model.query_commit(&next,&rows[0].persistent).0;rows[0].working=next;
         }
-        Self::service_drain(rows,&mut queues,&mut terminals,&mut deliveries,sample,profile)?;
+        Self::drain_ready(rows,&mut queues,&mut terminals,&mut deliveries,sample)?;
         Ok(deliveries.into_iter().map(|(_,d)|d).collect())
     }
-    /// One production dispatch through a single finite physical front. Each
-    /// native atom uses its actual start H; eye/port devices may complete in
-    /// parallel, but those receipts never overwrite or interrupt that F.
-    pub fn service_tick_batch(rows:&mut [Session],times:&mut [f64],active:&[bool],compute_budget:f64,proposal_slots:usize,forecast_elapsed:f64,sample:bool,profile:&crate::service::ServiceProfile)->R<(usize,usize,Vec<(usize,PortDelivery)>)>{
+    /// One production dispatch of the actual ready-event frontier. Each
+    /// native atom uses its actual start H; already completed receipts are
+    /// applied in order, never overwriting or interrupting that F.
+    pub fn event_tick_batch(rows:&mut [Session],times:&mut [f64],active:&[bool],compute_budget:f64,proposal_slots:usize,forecast_elapsed:f64,sample:bool)->R<(usize,usize,Vec<(usize,PortDelivery)>)>{
         if rows.is_empty()||rows.len()!=times.len()||rows.len()!=active.len()||!finite_time(compute_budget){return Err("invalid actual service dispatch".into())}Self::audit_shared(rows)?;
-        profile.validate()?;for row in rows.iter_mut(){if row.device_service_sha.as_ref().is_some_and(|s|s!=profile.sha256()){return Err("actual device service profile mismatch".into())}if row.device_service_sha.is_none(){row.device_service_sha=Some(profile.sha256().to_string());}row.service_eye_frame=Some(profile.eye_frame);}
-        let mut queues=(0..rows.len()).map(|_|std::collections::VecDeque::<ServiceReceipt>::new()).collect::<Vec<_>>();
+        for row in rows.iter_mut(){row.bind_event_frontier()?;}
+        let mut queues=(0..rows.len()).map(|_|std::collections::VecDeque::<ReadyReceipt>::new()).collect::<Vec<_>>();
         let mut terminals=vec![None;rows.len()];let mut deliveries=Vec::new();
         let targets=times.iter().enumerate().filter_map(|(i,&t)|active[i].then_some((i,t))).collect::<Vec<_>>();
-        Self::service_advance(rows,&targets,&mut queues)?;Self::service_settle(rows,&mut queues,&mut terminals,&mut deliveries,sample,profile)?;
+        Self::advance_ready(rows,&targets,&mut queues)?;Self::settle_ready(rows,&mut queues,&mut terminals,&mut deliveries,sample)?;
         let starts=rows.iter().map(|r|r.clocks.internal).collect::<Vec<_>>();
         let mut eye_wait=vec![false;rows.len()];let mut thought_wait=vec![false;rows.len()];
         let obs_ids=rows.iter().enumerate().filter_map(|(i,row)|(active[i]&&row.terminal.is_none()&&row.looking.is_none()&&row.available().iter().any(|s|s.pairs>0)).then_some(i)).collect::<Vec<_>>();
         if !obs_ids.is_empty(){
-            let work=Self::service_begin(rows,&obs_ids,"observation_choice",profile.observation_choice)?;
+            let work=Self::begin_native_event(rows,&obs_ids,"observation_choice")?;
             let hs=Tensor::cat(&obs_ids.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>(),0);
             let available=obs_ids.iter().map(|&i|rows[i].available()).collect::<Vec<_>>();
             let metadata=available.iter().map(|a|a.iter().filter(|s|s.pairs>0).map(|s|(s.pairs,s.information_rate,s.cost,s.age,s.relation,s.evidence.as_ref())).collect::<Vec<_>>()).collect::<Vec<_>>();
@@ -3769,7 +3764,7 @@ impl Session {
                 let prior=src.forecast_cause.and_then(|a|row.predictions.get(&a).map(|p|(a,p))).map(|(a,p)|{let l=pred_states.len();pred_states.push(p.forecast_state.shallow_clone());pred_controls.push(c);pred_lengths.push(src.packet.pair_count());pred_offsets.push(src.pair_offset);(a,p.seq,l)});pred_map.push((j,k,prior));
             }
             let mut predictions=BTreeMap::new();if !pred_states.is_empty(){let v=rows[0].model.predict_measurement_pairs_batch(&Tensor::cat(&pred_states,0),&pred_controls,&pred_lengths,&pred_offsets)?;for (j,k,p) in pred_map{predictions.insert(j,(v[k].shallow_clone(),p.map(|(a,q,l)|(a,q,v[l].shallow_clone()))));}}
-            Self::service_complete(rows,&work,"observation_choice",&mut queues)?;
+            Self::complete_native_event(rows,&work,"observation_choice",&mut queues)?;
             let mut command_ids=Vec::new();let mut eye_work=Vec::new();
             for (j,((&i,a),mut c)) in obs_ids.iter().zip(available).zip(controls.drain(..)).enumerate(){
                 let source=a.iter().filter(|s|s.pairs>0).nth(chosen[j]).unwrap().id;eye_wait[i]=c.mode==2;c.logp=&c.logp+if sample{logp.get(j as i64).get(selected[j])}else{padded.get(j as i64).get(selected[j])*0.};
@@ -3778,32 +3773,32 @@ impl Session {
             }
             // These two chosen continuations use the actual unchanged start
             // H and complete before queued external receipts are applied.
-            if !command_ids.is_empty(){let w=Self::service_begin(rows,&command_ids,"sensor_command",profile.sensor_command)?;
+            if !command_ids.is_empty(){let w=Self::begin_native_event(rows,&command_ids,"sensor_command")?;
                 let hs=Tensor::cat(&command_ids.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>(),0);
                 let cmds=command_ids.iter().map(|&i|rows[i].looking.as_ref().and_then(|l|l.command.as_ref().map(|c|(l.id,l.source,c.shallow_clone()))).ok_or("missing actual open sensor command".to_string())).collect::<R<Vec<_>>>()?;
                 let next=rows[0].model.sensor_command_batch(&hs,&Tensor::cat(&cmds.iter().map(|c|c.2.shallow_clone()).collect::<Vec<_>>(),0))?;let valid=finite_rows(&next)?;
-                Self::service_complete(rows,&w,"sensor_command",&mut queues)?;for (j,(&i,(decision,source,c))) in command_ids.iter().zip(cmds).enumerate(){if !valid[j]{return Err("nonfinite actual open sensor command".into())}let h=next.narrow(0,j as i64,1);rows[i].record_sensor_command(decision,source,true,"actual_request",c,true)?;rows[i].persistent=rows[i].model.query_commit(&h,&rows[i].persistent).0;rows[i].working=h;}
+                Self::complete_native_event(rows,&w,"sensor_command",&mut queues)?;for (j,(&i,(decision,source,c))) in command_ids.iter().zip(cmds).enumerate(){if !valid[j]{return Err("nonfinite actual open sensor command".into())}let h=next.narrow(0,j as i64,1);rows[i].record_sensor_command(decision,source,true,"actual_request",c,true)?;rows[i].persistent=rows[i].model.query_commit(&h,&rows[i].persistent).0;rows[i].working=h;}
             }
             if !eye_work.is_empty(){let ids=eye_work.iter().map(|v|v.0).collect::<Vec<_>>();let spans=eye_work.iter().map(|v|v.1).collect::<Vec<_>>();
-                let w=Self::service_begin(rows,&ids,"thought",profile.thought)?;let h=Tensor::cat(&ids.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>(),0);let next=rows[0].model.think_batch(&h,&spans)?;let valid=finite_rows(&next)?;
-                Self::service_complete(rows,&w,"thought",&mut queues)?;for (j,(i,d,lp,origin)) in eye_work.into_iter().enumerate(){if !valid[j]{return Err("invalid actual observation work row".into())}rows[i].finish_thought(d,lp,sample,origin,next.narrow(0,j as i64,1),true)?;}
+                let w=Self::begin_native_event(rows,&ids,"thought")?;let h=Tensor::cat(&ids.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>(),0);let next=rows[0].model.think_batch(&h,&spans)?;let valid=finite_rows(&next)?;
+                Self::complete_native_event(rows,&w,"thought",&mut queues)?;for (j,(i,d,lp,origin)) in eye_work.into_iter().enumerate(){if !valid[j]{return Err("invalid actual observation work row".into())}rows[i].finish_thought(d,lp,sample,origin,next.narrow(0,j as i64,1),true)?;}
             }
-            Self::service_settle(rows,&mut queues,&mut terminals,&mut deliveries,sample,profile)?;
+            Self::settle_ready(rows,&mut queues,&mut terminals,&mut deliveries,sample)?;
         }
         let ready=rows.iter().enumerate().filter_map(|(i,row)|(active[i]&&row.terminal.is_none()).then_some(i)).collect::<Vec<_>>();
         let mut thought_width=0;
         if !ready.is_empty(){
-            let w=Self::service_begin(rows,&ready,"thought_control",profile.thought_control)?;
+            let w=Self::begin_native_event(rows,&ready,"thought_control")?;
             let states=Tensor::cat(&ready.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>(),0);let choices=rows[0].model.thought_control_batch(&states,sample)?;
-            Self::service_complete(rows,&w,"thought_control",&mut queues)?;
+            Self::complete_native_event(rows,&w,"thought_control",&mut queues)?;
             let mut go=Vec::new();for (&i,(yes,d,lp)) in ready.iter().zip(choices){let row=&mut rows[i];let remaining=(compute_budget-(row.clocks.internal-starts[i])).max(0.);
                 if yes&&d>0.&&d<=remaining{go.push((i,d,lp));}else if !yes{thought_wait[i]=true;let id=row.id()?;let seq=row.record(EventKind::Wait{decision:id,source:None});row.credit(id,seq,lp);row.replay_ops.push(ReplayOp::ThoughtWait{decision:id,duration:d,sampled:sample});}else{row.record(EventKind::Interrupted{action:None,reason:"internal work resource unavailable".into()});}}
-            thought_width=go.len();if !go.is_empty(){let ids=go.iter().map(|v|v.0).collect::<Vec<_>>();let spans=go.iter().map(|v|v.1).collect::<Vec<_>>();let w=Self::service_begin(rows,&ids,"thought",profile.thought)?;
+            thought_width=go.len();if !go.is_empty(){let ids=go.iter().map(|v|v.0).collect::<Vec<_>>();let spans=go.iter().map(|v|v.1).collect::<Vec<_>>();let w=Self::begin_native_event(rows,&ids,"thought")?;
                 let h=Tensor::cat(&ids.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>(),0);let next=rows[0].model.think_batch(&h,&spans)?;let valid=finite_rows(&next)?;
-                Self::service_complete(rows,&w,"thought",&mut queues)?;
+                Self::complete_native_event(rows,&w,"thought",&mut queues)?;
                 for (j,(i,d,lp)) in go.into_iter().enumerate(){if !valid[j]{return Err("invalid actual thought row".into())}rows[i].finish_thought(d,lp,sample,WorkPolicy::NativeThought{sampled:sample},next.narrow(0,j as i64,1),true)?;}
             }
-            Self::service_settle(rows,&mut queues,&mut terminals,&mut deliveries,sample,profile)?;
+            Self::settle_ready(rows,&mut queues,&mut terminals,&mut deliveries,sample)?;
         }
         let mut intent_width=0;
         let ready=rows.iter().enumerate().filter_map(|(i,row)|(proposal_slots>0&&active[i]&&row.terminal.is_none()).then_some(i)).collect::<Vec<_>>();
@@ -3812,7 +3807,7 @@ impl Session {
             let mut ids=Vec::new();let mut ds=Vec::new();let mut ix=Vec::new();for (j,(&i,d)) in ready.iter().zip(spans).enumerate(){if finite_time(d)&&d<=(compute_budget-(rows[i].clocks.internal-starts[i])).max(0.){ids.push(i);ds.push(d);ix.push(j as i64);}else{rows[i].record(EventKind::Interrupted{action:None,reason:"prelinguistic native work resource unavailable".into()});}}
             intent_width=ids.len();
             if intent_width>0{
-                let w=Self::service_begin(rows,&ids,"intent_proposal",profile.intent_proposal)?;
+                let w=Self::begin_native_event(rows,&ids,"intent_proposal")?;
                 let intents=rows[0].model.intent_at_from_basis(&basis.select(&Tensor::from_slice(&ix).to_device(states.device())),&ds)?;
                 let before=ids.iter().map(|&i|rows[i].working.shallow_clone()).collect::<Vec<_>>();let offsets=ids.iter().map(|&i|rows[i].future_pair_offset().map(|v|v as usize)).collect::<R<Vec<_>>>()?;
                 let drives=rows[0].model.drive_batch(&intents.iter().map(|i|&i.state).collect::<Vec<_>>(),&vec![proposal_slots;intent_width],&offsets,sample)?;
@@ -3825,21 +3820,27 @@ impl Session {
                 // query_commit result uses only finite H and old P slices.
                 // Check all independent H/P pairs before committing any row.
                 let intent_valid=finite_rows(&Tensor::cat(&ids.iter().zip(&intents).map(|(&i,t)|Tensor::cat(&[t.state.reshape([1,-1]),rows[i].persistent.reshape([1,-1])],1)).collect::<Vec<_>>(),0))?;
-                Self::service_complete(rows,&w,"intent_proposal",&mut queues)?;
+                Self::complete_native_event(rows,&w,"intent_proposal",&mut queues)?;
                 let shared_codec=rows[0].model.codec()?.snapshot();
                 for (j,((((&i,h),intent),drive),forecast)) in ids.iter().zip(before).zip(intents).zip(drives).zip(forecasts).enumerate(){
                     let row=&mut rows[i];if row.future_pair_offset()? as usize!=offsets[j]{return Err("actual pending physical offset changed during native proposal atom".into())}row.record_actual_intent(&intent,sample,intent_valid[j])?;let z=logits.get(j as i64);let lp=if sample&&eligible.binary_search(&(j as i64)).is_ok(){if wanted[j]{z.log_sigmoid()}else{(-&z).log_sigmoid()}}else{&z*0.};
                     let proposal=row.finish_proposal_shared(h,intent,drive,forecast,forecast_elapsed,sample,wanted[j],lp,z,risks[2*j],risks[2*j+1],Some(&shared_codec))?;
                     if proposal.is_none()&&row.committed.is_none()&&row.flight.is_none(){let a=row.actuals.keys().next_back().copied().ok_or("missing actual no-intervention")?;terminals[i]=Some(terminals[i].map_or(a,|b|a.max(b)));}
                 }
-                Self::service_settle(rows,&mut queues,&mut terminals,&mut deliveries,sample,profile)?;
+                Self::settle_ready(rows,&mut queues,&mut terminals,&mut deliveries,sample)?;
             }
         }
-        for (i,row) in rows.iter_mut().enumerate(){if active[i]&&row.terminal.is_none(){if row.committed.is_none()&&row.proposal.is_some(){row.commit_next(row.clocks.external)?;}row.service_poll()?;
+        for (i,row) in rows.iter_mut().enumerate(){if active[i]&&row.terminal.is_none(){if row.committed.is_none()&&row.proposal.is_some(){row.commit_next(row.clocks.external)?;}row.poll_ready_output()?;
             if proposal_slots==0&&eye_wait[i]&&thought_wait[i]&&row.looking.is_none(){row.record(EventKind::AutonomousFeedbackYield);}}
-            times[i]=row.clocks.external;
         }
-        if queues.iter().any(|q|!q.is_empty()){return Err("actual native service left unapplied captured receipt".into())}
+        // A newly committed memory-port operation is now genuinely ready.
+        // Run the actual inverse and return its receipts, rather than
+        // inventing an additional time step solely for its delivery.
+        let ready=rows.iter().enumerate().filter_map(|(i,row)|active[i].then_some((i,row.clocks.external))).collect::<Vec<_>>();
+        Self::advance_ready(rows,&ready,&mut queues)?;
+        Self::settle_ready(rows,&mut queues,&mut terminals,&mut deliveries,sample)?;
+        for (i,row) in rows.iter().enumerate(){times[i]=row.clocks.external;}
+        if queues.iter().any(|q|!q.is_empty()){return Err("actual native frontier left unapplied captured receipt".into())}
         Ok((thought_width,intent_width,deliveries))
     }
     pub fn tick_batch_active(rows:&mut [Session],times:&[f64],active:&[bool],compute_budget:f64,proposal_slots:usize,forecast_elapsed:f64,sample:bool)->R<(usize,usize)>{

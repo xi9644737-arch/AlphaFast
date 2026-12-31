@@ -172,6 +172,8 @@ pub struct RuntimeRecord {
     pub next_event_seq: u64,
     pub history_sha256: String,
     #[serde(default,skip_serializing_if="Option::is_none")]
+    // Historical hardware profile fingerprint, if an older runtime recorded one.
+    // Provenance only: no execution or continuation identity requirement.
     pub device_service_sha: Option<String>,
     // Closed physical waveforms are outside the active model. Older manifests
     // without this field retain their original full archive starting at zero.
@@ -206,6 +208,8 @@ pub struct RuntimeState {
     pub next_input_pair: u64,
     pub next_event_seq: u64,
     pub history_sha256: String,
+    // Historical hardware profile fingerprint, if an older runtime recorded one.
+    // Provenance only: no execution or continuation identity requirement.
     pub device_service_sha: Option<String>,
     pub sent_base:u64,
     pub retired_ack_sha256:Option<String>,
@@ -573,14 +577,14 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
             return fail("invalid accepted covector trust receipt");
         }
     }
-    if opt.moment_risk_revision>10||(opt.moment_risk_revision>=6&&manifest.native_geometry_version!=19)||(opt.moment_risk_revision>=2&&!matches!(manifest.native_geometry_version,18|19))||(opt.moment_risk_revision!=0
+    if opt.moment_risk_revision>11||(opt.moment_risk_revision>=6&&manifest.native_geometry_version!=19)||(opt.moment_risk_revision>=2&&!matches!(manifest.native_geometry_version,18|19))||(opt.moment_risk_revision!=0
         &&(!matches!(manifest.native_geometry_version,17|18|19)||opt.coordinate_system!="native_relation_event_covector_v3")){
         return fail("invalid optimizer moment risk revision");
     }
     for (family,hint) in opt.line_trust.iter().enumerate(){
         if let Some(h)=hint{
             if h.family as usize!=family||h.step>opt.steps||h.support==0
-                ||h.risk_revision>10||(h.risk_revision>=6&&manifest.native_geometry_version!=19)||(h.risk_revision>=2&&(!matches!(manifest.native_geometry_version,18|19)||opt.coordinate_system!="native_relation_event_covector_v3"))
+                ||h.risk_revision>11||(h.risk_revision>=6&&manifest.native_geometry_version!=19)||(h.risk_revision>=2&&(!matches!(manifest.native_geometry_version,18|19)||opt.coordinate_system!="native_relation_event_covector_v3"))
                 ||(h.risk_revision!=0&&!matches!(manifest.native_geometry_version,17|18|19))
                 ||h.metric_revision>3||(h.metric_revision!=0&&!matches!(manifest.native_geometry_version,18|19))
                 ||!h.positive_work.is_finite()||h.positive_work<=0.
@@ -690,7 +694,6 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
         if manifest.checkpoint_parent_sha256.is_none(){return fail("pristine import cannot contain a context bank");}
         for (id,rt) in &manifest.contexts{
             if !valid_context_id(id)||rt.epoch!=main.epoch{return fail("invalid context ID or unsynchronized shared epoch");}
-            if rt.device_service_sha!=main.device_service_sha{return fail("independent contexts disagree on device service profile binding");}
             validate_runtime_record(rt,&manifest.initial,opt.steps,&mut entries)?;
         }
     }
@@ -749,11 +752,8 @@ fn validate_runtime_continuation(p:&RuntimeRecord,c:&RuntimeRecord,delta_steps:u
             ||(c.next_event_seq>p.next_event_seq&&c.history_sha256==p.history_sha256){
             return fail("runtime causal cursor/history regressed");
         }
-        // An old unbound clock may adopt the declared profile once at
-        // the new real boundary. Thereafter a bound profile is immutable.
-        if p.device_service_sha.is_some()&&p.device_service_sha!=c.device_service_sha{
-            return fail("device service profile binding regressed or changed");
-        }
+        // Legacy service profile fingerprints are archival metadata only.
+        // Actual event clocks/cursors above remain monotone, independent of hardware.
         // Across a persisted session every accepted learning step must
         // advance runtime's epoch and event cursor. A save boundary cannot
         // manufacture a training step or silently reset its event lineage.

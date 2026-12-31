@@ -284,9 +284,9 @@ impl RealTask {
 /// Attempt one newly arrived real task. Budget is external resource capacity,
 /// never forced input coverage, prescribed word count, or labelled action.
 pub fn attempt_task(session:&mut Session,presentation:&str,sample:bool,max_dispatch:usize)->Result<ActualAttempt,String>{
-    let profile=crate::service::load_or_calibrate(&session.model,session.working(),session.persistent())?;session.bind_device_service(&profile)?;attempt_task_on_service(session,presentation,sample,max_dispatch,&profile)
+    session.bind_event_frontier()?;attempt_task_on_frontier(session,presentation,sample,max_dispatch)
 }
-fn attempt_task_on_service(session:&mut Session,presentation:&str,sample:bool,max_dispatch:usize,profile:&crate::service::ServiceProfile)->Result<ActualAttempt,String>{
+fn attempt_task_on_frontier(session:&mut Session,presentation:&str,sample:bool,max_dispatch:usize)->Result<ActualAttempt,String>{
     let start=session.events().len();let offset=session.clocks.output_pairs;
     let mut time=session.clocks.external;
     session.begin_task(time)?;
@@ -294,13 +294,13 @@ fn attempt_task_on_service(session:&mut Session,presentation:&str,sample:bool,ma
     let task_source=session.publish_task_input(&RawSource::text(presentation),time)?;
     let mut text=String::new();let mut valid=true;let mut interrupted=false;let mut action=None;let mut ended=false;
     for _ in 0..max_dispatch{
-        let (_,_,deliveries)=Session::service_tick_batch(std::slice::from_mut(session),std::slice::from_mut(&mut time),&[true],5.,2,0.1,sample,profile)?;
+        let (_,_,deliveries)=Session::event_tick_batch(std::slice::from_mut(session),std::slice::from_mut(&mut time),&[true],5.,2,0.,sample)?;
         for (_,r) in deliveries{action=Some(r.action);text.push_str(&r.text);if r.valid==Some(false){valid=false;}if r.state_fault.is_some(){interrupted=true;}}
         if let Some(id)=session.terminal_action(){action=Some(id);ended=true;break}
     }
     if !ended{
         interrupted=true;
-        for r in session.close_device_service(time,"actual task resource exhausted",sample,profile)?{action=Some(r.action);text.push_str(&r.text);if r.valid==Some(false){valid=false;}if r.state_fault.is_some(){interrupted=true;}}
+        for r in session.close_event_frontier(time,"actual task resource exhausted",sample)?{action=Some(r.action);text.push_str(&r.text);if r.valid==Some(false){valid=false;}if r.state_fault.is_some(){interrupted=true;}}
     }
     let first_event=session.events().get(start).map(|e|e.seq).unwrap_or(0);
     Ok(ActualAttempt{task_source,action,text,valid,interrupted,output_pairs:session.clocks.output_pairs-offset,first_event})
@@ -308,9 +308,10 @@ fn attempt_task_on_service(session:&mut Session,presentation:&str,sample:bool,ma
 /// Single real task pre-feedback transaction. The first performance is
 /// physically written before the environment exposes any expected results.
 pub fn receive_task_result(session:&mut Session,task:&RealTask,workspace:&Path,record:&mut fs::File,sample:bool,max_dispatch:usize)->Result<(ActualAttempt,Option<usize>),String>{
+    if record.metadata().map_err(|e|e.to_string())?.len()==0{writeln!(record,"{}",json!({"event":"actual_causal_event_frontier","protocol":"actual_causal_event_frontier_v21","external_time":"actual environment supplied; constant for memory-only events","resource_unit":"actual_processed_pairs / physical_frame_width_24","forecast_elapsed":0.0,"independent_contexts":1})).map_err(|e|e.to_string())?;}
     let previous=session.actual_action_ids();let before_events=session.events().len();
-    let profile=crate::service::load_or_calibrate(&session.model,session.working(),session.persistent())?;session.bind_device_service(&profile)?;
-    let attempt=attempt_task_on_service(session,&task.presentation,sample,max_dispatch,&profile)?;
+    session.bind_event_frontier()?;
+    let attempt=attempt_task_on_frontier(session,&task.presentation,sample,max_dispatch)?;
     let row=json!({"event":"actual_attempt_before_feedback","first_event":attempt.first_event,"action":attempt.action,"presentation":task.presentation,"text":attempt.text,"transport_valid":attempt.valid,"interrupted":attempt.interrupted,"output_pairs":attempt.output_pairs});
     writeln!(record,"{}",row).map_err(|e|e.to_string())?;
     for event in &session.events()[before_events..]{writeln!(record,"{}",json!({"event":"actual_runtime_event","record":event})).map_err(|e|e.to_string())?;}
@@ -361,11 +362,11 @@ pub fn receive_task_result(session:&mut Session,task:&RealTask,workspace:&Path,r
         let mut terminal=false;let mut used=0;
         for _ in 0..max_dispatch{
             used+=1;
-            let (_,_,deliveries)=Session::service_tick_batch(std::slice::from_mut(session),std::slice::from_mut(&mut time),&[true],5.,2,0.1,sample,&profile)?;
+            let (_,_,deliveries)=Session::event_tick_batch(std::slice::from_mut(session),std::slice::from_mut(&mut time),&[true],5.,2,0.,sample)?;
             for (_,r) in deliveries{a.action=Some(r.action);a.text.push_str(&r.text);if r.valid==Some(false){a.valid=false}if r.state_fault.is_some(){a.interrupted=true;}}
             if let Some(id)=session.terminal_action(){a.action=Some(id);terminal=true;break}
         }
-        if !terminal{a.interrupted=true;for r in session.close_device_service(time,"actual correction response resource exhausted",sample,&profile)?{a.action=Some(r.action);a.text.push_str(&r.text);if r.valid==Some(false){a.valid=false;}}}
+        if !terminal{a.interrupted=true;for r in session.close_event_frontier(time,"actual correction response resource exhausted",sample)?{a.action=Some(r.action);a.text.push_str(&r.text);if r.valid==Some(false){a.valid=false;}}}
         a.output_pairs=session.clocks.output_pairs-offset;
         writeln!(record,"{}",json!({"event":"actual_correction_attempt","source":a.task_source,"prior_exact":prior_exact,"prior_G":prior_g,"first_event":a.first_event,"action":a.action,"text":a.text,"transport_valid":a.valid,"interrupted":a.interrupted,"output_pairs":a.output_pairs,"output_start":offset,"dispatch":used,"elapsed":session.clocks.external-start})).map_err(|e|e.to_string())?;
         for event in &session.events()[written..]{writeln!(record,"{}",json!({"event":"actual_runtime_event","record":event})).map_err(|e|e.to_string())?;}written=session.events().len();
@@ -400,9 +401,10 @@ pub fn receive_task_result(session:&mut Session,task:&RealTask,workspace:&Path,r
         // budget, with no invented correction permission.
         let mut feedback_time=session.clocks.external;
         for _ in 0..max_dispatch{
-            let (_,_,deliveries)=Session::service_tick_batch(std::slice::from_mut(session),std::slice::from_mut(&mut feedback_time),&[true],5.,0,0.1,sample,&profile)?;if !deliveries.is_empty(){return Err("feedback-only device produced unaccounted physical delivery".into())}
+            let (_,_,deliveries)=Session::event_tick_batch(std::slice::from_mut(session),std::slice::from_mut(&mut feedback_time),&[true],5.,0,0.,sample)?;if !deliveries.is_empty(){return Err("feedback-only device produced unaccounted physical delivery".into())}
         }
     }
+    if session.look_pending().is_some()||session.wire_open()||session.pending_action().is_some(){let now=session.clocks.external;let deliveries=session.close_event_frontier(now,"actual feedback resource exhausted",sample)?;if !deliveries.is_empty(){return Err("feedback-only frontier produced unaccounted physical delivery".into())}}
     for event in &session.events()[written..]{writeln!(record,"{}",json!({"event":"actual_runtime_event","record":event})).map_err(|e|e.to_string())?;}
     record.flush().map_err(|e|e.to_string())?;
     Ok((attempt,outcome))
@@ -509,19 +511,13 @@ fn correction_receipt_audit(session:&Session,attempt:&ActualAttempt,feedback:Id)
     }}
     json!({"feedback_source":feedback,"actual_requests":requests,"internal_proposals_awaiting_selected_feedback":held,"completed_measurements":measurements,"actual_unique_measured_pairs":all.len(),"before_first_actual_proposal_pairs":before_first.len(),"before_final_actual_proposal_pairs":before_final.len(),"actual_physically_captured_pairs":captured.len(),"before_first_actual_proposal_captured_pairs":captured_first.len(),"before_final_actual_proposal_captured_pairs":captured_final.len(),"first_actual_proposal_seq":first,"final_actual_proposal_seq":final_proposal})
 }
-fn actual_tick_tiles(rows:&mut [Session],times:&mut [f64],active:&[bool],tile:usize,slots:usize,profile:&crate::service::ServiceProfile)->Result<(usize,usize,Vec<(usize,crate::runtime::PortDelivery)>),String>{
+fn actual_tick_tiles(rows:&mut [Session],times:&mut [f64],active:&[bool],tile:usize,slots:usize)->Result<(usize,usize,Vec<(usize,crate::runtime::PortDelivery)>),String>{
     let mut thought=0;let mut intent=0;let mut deliveries=Vec::new();
     for start in (0..rows.len()).step_by(tile){let end=(start+tile).min(rows.len());if !active[start..end].iter().any(|&v|v){continue}
-        let (a,b,d)=Session::service_tick_batch(&mut rows[start..end],&mut times[start..end],&active[start..end],5.,slots,0.1,true,profile)?;
+        let (a,b,d)=Session::event_tick_batch(&mut rows[start..end],&mut times[start..end],&active[start..end],5.,slots,0.,true)?;
         thought+=a;intent+=b;deliveries.extend(d.into_iter().map(|(i,r)|(start+i,r)));
     }
     Ok((thought,intent,deliveries))
-}
-fn actual_eye_tiles(rows:&mut [Session],due:&[(usize,u64,f64)],tile:usize)->Result<(),String>{
-    for start in (0..rows.len()).step_by(tile){let end=(start+tile).min(rows.len());let local=due.iter().filter_map(|&(i,id,t)|(start<=i&&i<end).then(||(i-start,id,t))).collect::<Vec<_>>();if !local.is_empty(){Session::complete_observations_batch(&mut rows[start..end],&local,true)?;}}Ok(())
-}
-fn actual_ack_tiles(rows:&mut [Session],due:&[(usize,u64,usize,f64)],tile:usize)->Result<Vec<(usize,crate::runtime::PortDelivery)>,String>{
-    let mut out=Vec::with_capacity(due.len());for start in (0..rows.len()).step_by(tile){let end=(start+tile).min(rows.len());let local=due.iter().filter_map(|&(i,id,n,t)|(start<=i&&i<end).then(||(i-start,id,n,t))).collect::<Vec<_>>();if !local.is_empty(){out.extend(Session::acknowledge_outputs_batch(&mut rows[start..end],&local,true)?.into_iter().map(|(i,r)|(start+i,r)));}}Ok(out)
 }
 fn learning_geometry(parent:u64)->Result<u64,String>{
     if matches!(parent,18|19){Ok(19)}else{Err("live V19 self-eye learning requires actual closed V18/V19 generation".into())}
@@ -556,7 +552,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
     let main=match cp.runtime.take(){Some(state)=>Session::restore_shared(shared(),state,Some(codec_version),owned_verified_history)?,None=>Session::new_independent_shared(shared(),cp.initial.shallow_clone(),None,0,Some(codec_version))?};
     let base_h=main.working().detach().copy();let base_s=main.persistent().detach().copy();let epoch=main.epoch();
     let gpu=matches!(base_h.device(),tch::Device::Cuda(_));
-    let service_profile=crate::service::load_or_calibrate(&main.model,&base_h,&base_s)?; service_profile.validate()?;
+    
     let width=std::env::var("UNDEFINED_BATCH_SIZE").ok().and_then(|x|x.parse::<usize>().ok()).unwrap_or(if gpu{16}else{1}).clamp(1,1024).min(tasks.len());
     let mut rows=vec![main];let mut names=vec!["main".to_string()];
     for (id,state) in std::mem::take(&mut cp.contexts){rows.push(Session::restore_shared(shared(),state,Some(codec_version),owned_verified_history)?);names.push(id);}
@@ -565,10 +561,10 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         rows.push(Session::new_independent_shared(shared(),base_h.copy(),Some(base_s.copy()),epoch,Some(codec_version))?);names.push(id);
     }
     drop(validated_model);
-    for row in &mut rows{row.bind_device_service(&service_profile)?;}
+    for row in &mut rows{row.bind_event_frontier()?;}
     let restore_seconds=restore_start.elapsed().as_secs_f64();
     Session::enable_deferred_events(&mut rows);let raw_file=fs::OpenOptions::new().create_new(true).write(true).open(record_path).map_err(|e|e.to_string())?;let mut file=io::BufWriter::with_capacity(4*1024*1024,raw_file);
-    writeln!(file,"{}",json!({"event":"actual_device_service_profile","profile_sha256":service_profile.sha256(),"profile":&service_profile,"protocol":"finite_atomic_event_frontier_v20","historical_external_origin":"preserve numeric quiescent anchor; service units apply only to new events","independent_contexts":rows.len()})).map_err(|e|e.to_string())?;
+    writeln!(file,"{}",json!({"event":"actual_causal_event_frontier","protocol":"actual_causal_event_frontier_v21","external_time":"actual environment supplied; constant for memory-only events","historic_external_anchor":"preserve numeric parent origin without attributing old units to new events","resource_unit":"actual_processed_pairs / physical_frame_width_24","forecast_elapsed":0.0,"independent_contexts":rows.len()})).map_err(|e|e.to_string())?;
     writeln!(file,"{}",json!({"event":"actual_shared_restore_profile","contexts":rows.len(),"immutable_old_ack_carriers":archive_count,"owned_verified_history":owned_verified_history,"shared_model_validations":1,"restore_seconds":restore_seconds})).map_err(|e|e.to_string())?;
     if transition{
         writeln!(file,"{}",json!({"event":"operator_transition","parent_manifest_sha256":cp.loaded_manifest_sha256,
@@ -607,8 +603,8 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         let presentation_seconds=presentation_start.elapsed().as_secs_f64();let behavior_start=std::time::Instant::now();
         for _ in 0..dispatch{
             if !active.iter().any(|&v|v){break}
-            let (thought,intent,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut times,&active,tile,2,&service_profile))?;
-            writeln!(file,"{}",json!({"event":"actual_shared_ready_batch","active_contexts":active.iter().filter(|&&v|v).count(),"native_thought_width":thought,"native_intent_width":intent,"device":format!("{:?}",base_h.device()),"device_service":service_profile.sha256(),"actual_deliveries":deliveries.len()})).map_err(|e|e.to_string())?;
+            let (thought,intent,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut times,&active,tile,2))?;
+            writeln!(file,"{}",json!({"event":"actual_shared_ready_batch","active_contexts":active.iter().filter(|&&v|v).count(),"native_thought_width":thought,"native_intent_width":intent,"device":format!("{:?}",base_h.device()),"actual_deliveries":deliveries.len()})).map_err(|e|e.to_string())?;
             // Real physical completions are returned from the same event
             // frontiers; no runner-side forced jump to the eye or ACK.
             for (i,r) in deliveries{let a=attempts[i].as_mut().ok_or("device receipt for unassigned task")?;a.action=Some(r.action);a.text.push_str(&r.text);
@@ -618,7 +614,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         // First durably record every genuine attempt before revealing any
         // external feedback of this shared parameter window.
         let mut post=vec![0usize;total];
-        for i in 0..total{if assigned[i].is_some(){let s=&mut rows[i];let a=attempts[i].as_mut().unwrap();if active[i]{a.interrupted=true;for r in s.close_device_service(times[i],"actual task resource exhausted",true,&service_profile)?{a.action=Some(r.action);a.text.push_str(&r.text);if r.valid==Some(false){a.valid=false;}}times[i]=s.clocks.external;active[i]=false;}a.output_pairs=s.clocks.output_pairs-offsets[i];}}
+        for i in 0..total{if assigned[i].is_some(){let s=&mut rows[i];let a=attempts[i].as_mut().unwrap();if active[i]{a.interrupted=true;for r in s.close_event_frontier(times[i],"actual task resource exhausted",true)?{a.action=Some(r.action);a.text.push_str(&r.text);if r.valid==Some(false){a.valid=false;}}times[i]=s.clocks.external;active[i]=false;}a.output_pairs=s.clocks.output_pairs-offsets[i];}}
         Session::flush_deferred_events(&mut rows)?;
         for i in 0..total{if let Some(t)=assigned[i]{
             let s=&mut rows[i];let a=attempts[i].as_mut().unwrap();
@@ -695,14 +691,14 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         for _ in 0..dispatch{
             if !correction_active.iter().any(|&v|v){break}
             for i in 0..total{if correction_active[i]{correction_dispatches[i]+=1;}}
-            let (thought,intent,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut feedback_times,&correction_active,tile,2,&service_profile))?;
-            writeln!(file,"{}",json!({"event":"actual_correction_ready_batch","active_contexts":correction_active.iter().filter(|&&v|v).count(),"native_thought_width":thought,"native_intent_width":intent,"device_service":service_profile.sha256(),"actual_deliveries":deliveries.len()})).map_err(|e|e.to_string())?;
+            let (thought,intent,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut feedback_times,&correction_active,tile,2))?;
+            writeln!(file,"{}",json!({"event":"actual_correction_ready_batch","active_contexts":correction_active.iter().filter(|&&v|v).count(),"native_thought_width":thought,"native_intent_width":intent,"actual_deliveries":deliveries.len()})).map_err(|e|e.to_string())?;
             for (i,r) in deliveries{let a=correction_attempts[i].as_mut().ok_or("device receipt for unassigned correction")?;a.action=Some(r.action);a.text.push_str(&r.text);
                 if r.valid==Some(false){a.valid=false}if r.state_fault.is_some(){a.interrupted=true;}}
             for i in 0..total{if correction_active[i]{if let Some(id)=rows[i].terminal_action(){correction_attempts[i].as_mut().unwrap().action=Some(id);correction_terminal[i]=true;correction_active[i]=false;}}}
         }
         let mut correction_exhausted=0usize;
-        for i in 0..total{if let Some(a)=correction_attempts[i].as_mut(){let s=&mut rows[i];if correction_active[i]{correction_exhausted+=1;a.interrupted=true;for r in s.close_device_service(feedback_times[i],"actual correction response resource exhausted",true,&service_profile)?{a.action=Some(r.action);a.text.push_str(&r.text);if r.valid==Some(false){a.valid=false;}}feedback_times[i]=s.clocks.external;correction_active[i]=false;}a.output_pairs=s.clocks.output_pairs-correction_offsets[i];}}
+        for i in 0..total{if let Some(a)=correction_attempts[i].as_mut(){let s=&mut rows[i];if correction_active[i]{correction_exhausted+=1;a.interrupted=true;for r in s.close_event_frontier(feedback_times[i],"actual correction response resource exhausted",true)?{a.action=Some(r.action);a.text.push_str(&r.text);if r.valid==Some(false){a.valid=false;}}feedback_times[i]=s.clocks.external;correction_active[i]=false;}a.output_pairs=s.clocks.output_pairs-correction_offsets[i];}}
         // The complete actual correction attempt and ACK tape is immutable
         // before the external listener computes any new score.
         Session::flush_deferred_events(&mut rows)?;
@@ -755,19 +751,19 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         feedback_events+=correction_dispatches.iter().sum::<usize>();
         let lookahead=1usize;
         let mut remaining=feedback_active.iter().map(|&a|if a{dispatch}else{0}).collect::<Vec<_>>();let mut feedback_frontiers=0usize;
-        // Same finite device-service frontier even without an output budget.
-        // The old fixed .05 conditional wait-prefix is not valid for dynamic
-        // physical service; preserve actual declared opportunities, not a
+        // Same actual causal event frontier even without an output budget.
+        // No fixed artificial wait prefix: the external environment
+        // provides no elapsed-time scale here; preserve actual opportunities, not a
         // forced yield or speculative observation.
         while remaining.iter().any(|&n|n>0){feedback_frontiers+=1;
             let active_feedback=remaining.iter().map(|&n|n>0).collect::<Vec<_>>();
-            let (_,_,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut feedback_times,&active_feedback,tile,0,&service_profile))?;
+            let (_,_,deliveries)=tch::no_grad(||actual_tick_tiles(&mut rows,&mut feedback_times,&active_feedback,tile,0))?;
             if !deliveries.is_empty(){return Err("feedback-only service attempted an unaccounted physical delivery".into())}
             for i in 0..total{if !active_feedback[i]{continue}remaining[i]-=1;feedback_events+=1;
                 let s=&rows[i];let count=s.feedback_yield_count_since(observed_after[i]);feedback_yield_events+=count;if count>0&&!feedback_seen_yield[i]{feedback_seen_yield[i]=true;feedback_yielded+=1;}observed_after[i]=s.event_count();}
         }
         // The declared external response/feedback resource boundary closes real incomplete device requests before parameter change.
-        for i in 0..total{if assigned[i].is_some()&&(rows[i].look_pending().is_some()||rows[i].wire_open()||rows[i].pending_action().is_some()){let now=rows[i].clocks.external;let deliveries=rows[i].close_device_service(now,"external feedback resource boundary",true,&service_profile)?;if !deliveries.is_empty(){return Err("unexpected live response receipt at closed feedback boundary".into())}feedback_times[i]=rows[i].clocks.external;}}
+        for i in 0..total{if assigned[i].is_some()&&(rows[i].look_pending().is_some()||rows[i].wire_open()||rows[i].pending_action().is_some()){let now=rows[i].clocks.external;let deliveries=rows[i].close_event_frontier(now,"external feedback resource boundary",true)?;if !deliveries.is_empty(){return Err("unexpected live response receipt at closed feedback boundary".into())}feedback_times[i]=rows[i].clocks.external;}}
         // Decisions depend on in-memory actual state and public clocks, not on
         // serialized numerical metadata. Materialize exactly the real prefix
         // tape once per actual feedback stage, before learning, and preserve
@@ -776,7 +772,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         Session::flush_deferred_events(&mut rows)?;
         for i in 0..total{let s=&rows[i];for event in &s.events()[after[i]..]{writeln!(file,"{}",json!({"event":"actual_runtime_event","context":names[i],"record":event})).map_err(|e|e.to_string())?;}after[i]=s.events().len();}
         file.flush().map_err(|e|e.to_string())?;
-        let feedback_dispatch_seconds=feedback_dispatch_start.elapsed().as_secs_f64();let feedback_resource_remaining=feedback_active.iter().filter(|&&v|v).count();writeln!(file,"{}",json!({"event":"actual_feedback_lifecycle","actual_autonomous_yield_count":feedback_yielded,"actual_yield_events":feedback_yield_events,"yield_mode":"finite_atomic_event_frontier","yield_ends_opportunity":false,"actual_dispatch_count":feedback_events,"actual_frontier_count":feedback_frontiers,"lookahead_compute_group":lookahead,"external_resource_boundary_remaining":feedback_resource_remaining,"actual_contexts":k,"actual_correction_opportunities":correction_prior.iter().filter(|x|x.is_some()).count(),"actual_correction_resource_exhausted":correction_exhausted,"actual_correction_dispatch_count":correction_dispatches.iter().sum::<usize>(),"yield_is_not_outcome":true})).map_err(|e|e.to_string())?;let expression_credit_start=std::time::Instant::now();
+        let feedback_dispatch_seconds=feedback_dispatch_start.elapsed().as_secs_f64();let feedback_resource_remaining=feedback_active.iter().filter(|&&v|v).count();writeln!(file,"{}",json!({"event":"actual_feedback_lifecycle","actual_autonomous_yield_count":feedback_yielded,"actual_yield_events":feedback_yield_events,"yield_mode":"actual_causal_event_frontier","yield_ends_opportunity":false,"actual_dispatch_count":feedback_events,"actual_frontier_count":feedback_frontiers,"lookahead_compute_group":lookahead,"external_resource_boundary_remaining":feedback_resource_remaining,"actual_contexts":k,"actual_correction_opportunities":correction_prior.iter().filter(|x|x.is_some()).count(),"actual_correction_resource_exhausted":correction_exhausted,"actual_correction_dispatch_count":correction_dispatches.iter().sum::<usize>(),"yield_is_not_outcome":true})).map_err(|e|e.to_string())?;let expression_credit_start=std::time::Instant::now();
         // Actual acquisition snapshots and certificates are already immutable;
         // settle their true condition-score differences under the one still
         // frozen shared parameter epoch, before any real learning update.
@@ -786,11 +782,11 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
         // Coverage is evidence/accounting, never a policy reward: a real
         // published source may be unread, and an observed source may still
         // lack causal alignment to any earlier behavior.
-        let mut service_completed_frames=0.;let mut service_canceled_frames=0.;let mut service_cost_completed_count=0usize;let mut service_cost_canceled_count=0usize;let mut service_credit_count=0usize;let mut service_eta_sum=0.;let mut proposal_owner_window=ProposalOwnerAudit::default();
+        let mut service_completed_frames=0.;let mut service_canceled_frames=0.;let mut work_completed_pairs=0usize;let mut work_canceled_pairs=0usize;let mut service_cost_completed_count=0usize;let mut service_cost_canceled_count=0usize;let mut service_credit_count=0usize;let mut service_eta_sum=0.;let mut proposal_owner_window=ProposalOwnerAudit::default();
         for i in 0..total{if let Some(t)=assigned[i]{let s=&rows[i];let a=attempts[i].as_ref().unwrap();let ev=&s.events()[starts[i]..];
             for e in ev{match &e.kind{
-                EventKind::ActualSensorDeviceCost{completed:true,frame_cost,..}=>{service_completed_frames+=frame_cost;service_cost_completed_count+=1;},
-                EventKind::ActualSensorDeviceCost{completed:false,frame_cost,..}=>{service_canceled_frames+=frame_cost;service_cost_canceled_count+=1;},
+                EventKind::ActualSensorWorkCost{completed:true,processed_pairs,frame_cost,..}=>{service_completed_frames+=frame_cost;work_completed_pairs+=*processed_pairs;service_cost_completed_count+=1;},
+                EventKind::ActualSensorWorkCost{completed:false,processed_pairs,frame_cost,..}=>{service_canceled_frames+=frame_cost;work_canceled_pairs+=*processed_pairs;service_cost_canceled_count+=1;},
                 EventKind::ActualObservationServiceCredit{eta,..}=>{service_eta_sum+=eta;service_credit_count+=1;},
                 _=>{}
             }}
@@ -815,7 +811,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
             writeln!(file,"{}",json!({"event":"actual_feedback_coverage","context":names[i],"task":t+task_base,"sources":sources,"proposal_certificate_ownership":proposal_ownership.json(),"actual_outcome_receipts":first_receipts[i],"causal_credit_receipts":actual_credit,"actual_correction_outcome_receipts":correction_count[i],"actual_correction_credit_receipts":correction_credit,"independent_information_events":ev.iter().filter(|e|matches!(&e.kind,EventKind::IndependentInformationCredit{..})).count(),"expression_information_positive":ev.iter().filter(|e|matches!(&e.kind,EventKind::ObservationExpressionCredit{gain,..} if *gain>0.)).count(),"expression_information_negative":ev.iter().filter(|e|matches!(&e.kind,EventKind::ObservationExpressionCredit{gain,..} if *gain<0.)).count(),"expression_information_gain_sum":ev.iter().filter_map(|e|match &e.kind{EventKind::ObservationExpressionCredit{gain,..}=>Some(*gain),_=>None}).sum::<f64>(),"complete_certificate_before_action":ev.iter().filter(|e|matches!(&e.kind,EventKind::VerifiedExternalEcho{pre_action_evidence:true,..})).count(),"complete_certificate_after_action":ev.iter().filter(|e|matches!(&e.kind,EventKind::VerifiedExternalEcho{pre_action_evidence:false,..})).count()})).map_err(|e|e.to_string())?;
         }}
         file.flush().map_err(|e|e.to_string())?;
-        writeln!(file,"{}",json!({"event":"actual_system_stage","actual_contexts":k,"proposal_certificate_ownership":proposal_owner_window.json(),"actual_eye_device_completed_frame_cost":service_completed_frames,"actual_eye_device_cancelled_or_failed_frame_cost":service_canceled_frames,"actual_eye_device_completed_cost_receipts":service_cost_completed_count,"actual_eye_device_cancelled_or_failed_cost_receipts":service_cost_canceled_count,"actual_eye_service_information_credit_count":service_credit_count,"actual_eye_service_information_eta_mean":if service_credit_count>0{Some(service_eta_sum/service_credit_count as f64)}else{None},"cv_fixed_opportunities":cv_fixed_opportunities,"physical_event_tile":tile,"replay_tile":std::env::var("UNDEFINED_REPLAY_TILE").ok(),"gradient_tile":std::env::var("UNDEFINED_GRAD_TILE").ok(),"echo_feedback_mode":std::env::var("UNDEFINED_ECHO_FEEDBACK").unwrap_or_else(|_|"compact".into()),"presentation_seconds":presentation_seconds,"behavior_and_attempt_log_seconds":behavior_seconds,"actual_graded_feedback_publish_seconds":feedback_publish_seconds,"autonomous_feedback_dispatch_seconds":feedback_dispatch_seconds,"actual_expression_credit_seconds":expression_credit_seconds,"autonomous_feedback_yield_count":feedback_yielded,"actual_feedback_dispatch_count":feedback_events,"feedback_resource_boundary_remaining":feedback_resource_remaining,"accounting_seconds":accounting_start.elapsed().as_secs_f64(),"learning_mode":std::env::var("UNDEFINED_LEARNING_MODE").unwrap_or_else(|_|"joint".into())})).map_err(|e|e.to_string())?;file.flush().map_err(|e|e.to_string())?;let update_starts=rows.iter().map(|s|s.events().len()).collect::<Vec<_>>();let transaction_start=std::time::Instant::now();
+        writeln!(file,"{}",json!({"event":"actual_system_stage","actual_contexts":k,"proposal_certificate_ownership":proposal_owner_window.json(),"actual_eye_work_completed_pairs":work_completed_pairs,"actual_eye_work_cancelled_or_failed_pairs":work_canceled_pairs,"actual_eye_work_completed_frame_cost":service_completed_frames,"actual_eye_work_cancelled_or_failed_frame_cost":service_canceled_frames,"actual_eye_work_completed_cost_receipts":service_cost_completed_count,"actual_eye_work_cancelled_or_failed_cost_receipts":service_cost_canceled_count,"actual_eye_work_information_credit_count":service_credit_count,"actual_eye_work_information_eta_mean":if service_credit_count>0{Some(service_eta_sum/service_credit_count as f64)}else{None},"cv_fixed_opportunities":cv_fixed_opportunities,"physical_event_tile":tile,"replay_tile":std::env::var("UNDEFINED_REPLAY_TILE").ok(),"gradient_tile":std::env::var("UNDEFINED_GRAD_TILE").ok(),"echo_feedback_mode":std::env::var("UNDEFINED_ECHO_FEEDBACK").unwrap_or_else(|_|"compact".into()),"presentation_seconds":presentation_seconds,"behavior_and_attempt_log_seconds":behavior_seconds,"actual_graded_feedback_publish_seconds":feedback_publish_seconds,"autonomous_feedback_dispatch_seconds":feedback_dispatch_seconds,"actual_expression_credit_seconds":expression_credit_seconds,"autonomous_feedback_yield_count":feedback_yielded,"actual_feedback_dispatch_count":feedback_events,"feedback_resource_boundary_remaining":feedback_resource_remaining,"accounting_seconds":accounting_start.elapsed().as_secs_f64(),"learning_mode":std::env::var("UNDEFINED_LEARNING_MODE").unwrap_or_else(|_|"joint".into())})).map_err(|e|e.to_string())?;file.flush().map_err(|e|e.to_string())?;let update_starts=rows.iter().map(|s|s.events().len()).collect::<Vec<_>>();let transaction_start=std::time::Instant::now();
         if receipts.iter().any(|v|!v.is_empty())||rows.iter().any(Session::has_unlearned_measurements){
             match Session::learn_contexts_with_motor_cv(&mut rows,&mut cp.optimizer,&receipts,cv_fixed_opportunities){
                 Ok(r)=>{
@@ -833,7 +829,7 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
     // Real external session boundary: separate causal transcripts, not a
     // concatenation or mean H. Shared parameters retained exactly once.
     let closure_wall_start=std::time::Instant::now();let closure_start=rows.iter().map(|s|s.events().len()).collect::<Vec<_>>();
-    for s in rows.iter_mut(){let time=s.clocks.external;if s.look_pending().is_some()||s.wire_open()||s.pending_action().is_some(){let actual=s.close_device_service(time,"external context environment closed",true,&service_profile)?;if !actual.is_empty(){return Err("unexpected live response at closed environment".into())}}let now=s.clocks.external;for source in s.available(){s.retire_source(source.id,now)?;}}
+    for s in rows.iter_mut(){let time=s.clocks.external;if s.look_pending().is_some()||s.wire_open()||s.pending_action().is_some(){let actual=s.close_event_frontier(time,"external context environment closed",true)?;if !actual.is_empty(){return Err("unexpected live response at closed environment".into())}}let now=s.clocks.external;for source in s.available(){s.retire_source(source.id,now)?;}}
     Session::flush_deferred_events(&mut rows)?;
     let mut retired=if owned_verified_history{Some(Session::retire_closed_ack_history(&mut rows)?.into_iter())}else{None};
     for (i,s) in rows.iter_mut().enumerate(){
@@ -1212,173 +1208,206 @@ fn verify_actual_sensor_commands(path:&Path)->Result<(usize,usize,usize,usize),S
     if requests.len()!=opened.len()||opened.len()!=endings.len()||endings.values().filter(|x|x.1).count()!=measured.len(){return Err(format!("actual optical command closure mismatch: requested={} open={} closed={} measured={}",requests.len(),opened.len(),endings.len(),measured.len()))}
     Ok((opened.len(),measured.len(),canceled,autonomous))
 }
-/// Independent audit of the actual physical device frontiers. These are facts
-/// in the new event tape, never a future target or another learned objective.
-fn verify_actual_service_frontier(path:&Path)->Result<serde_json::Value,String>{
-    use std::collections::{BTreeMap,BTreeSet};
+/// Independent actual event DAG audit. A memory-only task has no real
+/// external elapsed-time source; equal clock values are valid, and actual
+/// strict sequence numbers/tickets establish causality.
+fn verify_actual_event_frontier(path:&Path)->Result<serde_json::Value,String>{
+    use std::collections::{BTreeMap,BTreeSet,VecDeque};
     use std::io::{BufRead,BufReader};
     type Key=(String,u64);
-    let mut profile=None::<crate::service::ServiceProfile>;
-    let mut clocks=BTreeMap::<String,f64>::new();let mut open_work=BTreeMap::<String,(String,f64,f64)>::new();
-    let mut requests=BTreeMap::<Key,(u64,f64,usize,usize,f64)>::new();
-    let mut eye_schedule=BTreeMap::<Key,(f64,usize,Option<u64>,f64)>::new();let mut eye_capture=BTreeMap::<Key,(f64,Vec<u64>)>::new();let mut eye_receipt=BTreeSet::<Key>::new();
+    #[derive(Clone,Copy,PartialEq,Eq)]enum Receipt{Eye(u64),Mouth(u64)}
+    let mut frontier_seen=false;
+    let mut clocks=BTreeMap::<String,(u64,f64,f64)>::new();let mut open_work=BTreeMap::<String,(String,u64)>::new();
+    let mut available=BTreeMap::<Key,(u64,usize)>::new();
+    let mut requests=BTreeMap::<Key,(u64,u64,usize,usize,f64)>::new();let mut eye_request=BTreeMap::<Key,(u64,usize,Option<u64>)>::new();
+    let mut eye_capture=BTreeMap::<Key,(u64,f64,Vec<u64>)>::new();let mut eye_receipt=BTreeMap::<Key,(u64,u64,bool)>::new();let mut eye_canceled=BTreeSet::<Key>::new();
     let mut versions=BTreeMap::<(String,u64,u64),u64>::new();
-    let mut polls=BTreeMap::<Key,(u64,f64,usize)>::new();let mut ack_schedule=BTreeMap::<Key,f64>::new();
-    let mut ack_capture=BTreeSet::<(String,u64,usize,u64)>::new();let mut ack_receipt=BTreeSet::<(String,u64,usize,u64)>::new();let mut sent=BTreeSet::<Key>::new();let mut ack_tickets=BTreeSet::<Key>::new();
-    let mut works=0usize;let mut physical_during_brain=0usize;let mut eye_h_fault=0usize;let mut ack_h_fault=0usize;
+    let mut proposed=BTreeMap::<Key,u64>::new();let mut committed=BTreeMap::<Key,u64>::new();let mut polls=BTreeMap::<Key,(u64,u64,usize)>::new();
+    let mut ack_capture=BTreeMap::<Key,(u64,u64,usize,f64)>::new();let mut ack_receipt=BTreeSet::<Key>::new();let mut sent=BTreeSet::<Key>::new();
+    let mut receipts=BTreeMap::<String,VecDeque<Receipt>>::new();
+    let mut works=0usize;let mut physical_during_brain=0usize;let mut eye_h_fault=0usize;let mut ack_h_fault=0usize;let mut same_time_events=0usize;let mut certificate_owners=0usize;
+    let mut opportunity_owners=BTreeSet::<(String,u64,u64)>::new();
     let equal=|a:f64,b:f64|a.is_finite()&&b.is_finite()&&(a-b).abs()<=1e-9*(1.+a.abs().max(b.abs()));
-    let integer=|x:&serde_json::Value,k:&str|x[k].as_u64().ok_or_else(||format!("actual service receipt missing {k}"));
-    let number=|x:&serde_json::Value,k:&str|x[k].as_f64().filter(|v|v.is_finite()).ok_or_else(||format!("actual service receipt missing/nonfinite {k}"));
-    let pairs=|x:&serde_json::Value,k:&str|x[k].as_array().ok_or_else(||format!("actual service receipt missing {k}"))?.iter().map(|v|v.as_u64().ok_or("invalid actual physical pair".to_owned())).collect::<Result<Vec<_>,String>>();
+    let integer=|x:&serde_json::Value,k:&str|x[k].as_u64().ok_or_else(||format!("actual causal receipt missing {k}"));
+    let number=|x:&serde_json::Value,k:&str|x[k].as_f64().filter(|v|v.is_finite()).ok_or_else(||format!("actual causal receipt missing/nonfinite {k}"));
+    let pairs=|x:&serde_json::Value,k:&str|x[k].as_array().ok_or_else(||format!("actual causal receipt missing {k}"))?.iter().map(|v|v.as_u64().ok_or("invalid actual physical coordinate".to_owned())).collect::<Result<Vec<_>,String>>();
     for line in BufReader::new(fs::File::open(path).map_err(|e|e.to_string())?).lines(){
         let v:serde_json::Value=serde_json::from_str(&line.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-        if v["event"].as_str()==Some("actual_device_service_profile"){
-            let p:crate::service::ServiceProfile=serde_json::from_value(v["profile"].clone()).map_err(|e|e.to_string())?;p.validate()?;
-            if v["profile_sha256"].as_str()!=Some(p.sha256())||profile.replace(p).is_some(){return Err("actual physical device profile identity is not unique".into())}continue
+        if v["event"].as_str()==Some("actual_causal_event_frontier"){
+            if frontier_seen||v["forecast_elapsed"].as_f64()!=Some(0.){return Err("invalid actual in-memory causal-frontier declaration".into())}frontier_seen=true;continue
         }
+        if v["event"].as_str()==Some("actual_device_service_profile"){return Err("retired artificial hardware-service profile entered actual frontier".into())}
         if v["event"].as_str()!=Some("actual_runtime_event"){continue}
-        let p=profile.as_ref().ok_or("actual event appeared before its fixed service profile")?;
-        let ctx=v["context"].as_str().ok_or("missing actual physical service context")?.to_owned();let e=&v["record"];let t=number(&e["clock"],"external")?;
-        if clocks.get(&ctx).is_some_and(|&last|t<last&&!equal(t,last)){return Err(format!("actual context {ctx} external service time reversed"))}clocks.insert(ctx.clone(),t);
-        let Some(k)=e["kind"].as_object()else{continue};
-        if let Some(z)=k.get("NativeServiceStarted"){
-            let op=z["operation"].as_str().ok_or("missing native service operation")?.to_owned();let f=number(z,"finish")?;
-            let d=match op.as_str(){"observation_choice"=>p.observation_choice,"sensor_command"=>p.sensor_command,"thought_control"=>p.thought_control,"thought"=>p.thought,"intent_proposal"=>p.intent_proposal,"terminal"=>p.terminal,"observation_receipt"=>p.observation_receipt,"ack_receipt"=>p.ack_receipt,_=>return Err(format!("unknown actual native service operation {op}"))};
-            if f<=t||!equal(f-t,d)||open_work.insert(ctx.clone(),(op,t,f)).is_some(){return Err("overlapping or non-profile native atomic service".into())}
+        if !frontier_seen{return Err("real event appeared before its actual causal-frontier declaration".into())}
+        let ctx=v["context"].as_str().ok_or("missing actual causal context")?.to_owned();let e=&v["record"];let seq=integer(e,"seq")?;let t=number(&e["clock"],"external")?;let tau=number(&e["clock"],"internal")?;
+        if let Some(&(old_seq,old_t,old_tau))=clocks.get(&ctx){
+            if seq<=old_seq||t<old_t&&!equal(t,old_t)||tau<old_tau&&!equal(tau,old_tau){return Err(format!("actual context {ctx} reversed causal sequence or time"))}
+            if t!=old_t{return Err("in-memory task fabricated elapsed external time".into())}same_time_events+=1;
         }
-        if let Some(z)=k.get("NativeServiceCompleted"){
-            let op=z["operation"].as_str().ok_or("missing native service completion")?;let a=number(z,"start")?;let f=number(z,"finish")?;
-            let (prior,start,finish)=open_work.remove(&ctx).ok_or("native service completed without its actual start")?;
-            if prior!=op||!equal(start,a)||!equal(finish,f)||!equal(t,f){return Err("native service completion differs from its fixed scheduled atom".into())}works+=1;
+        clocks.insert(ctx.clone(),(seq,t,tau));
+        let Some(k)=e["kind"].as_object()else{continue};
+        if ["NativeServiceStarted","NativeServiceCompleted","SensorServiceScheduled","OutputServiceScheduled","ActualSensorDeviceCost"].iter().any(|name|k.contains_key(*name)){return Err("retired artificial scheduled service appeared in actual causal event tape".into())}
+        if let Some(z)=k.get("NativeEventStarted"){
+            let op=z["operation"].as_str().ok_or("missing native actual operation")?.to_owned();
+            if !matches!(op.as_str(),"observation_receipt"|"ack_receipt"|"sensor_command")&&receipts.get(&ctx).is_some_and(|q|!q.is_empty()){return Err("new native calculation began before already arrived actual receipts were applied".into())}
+            if open_work.insert(ctx.clone(),(op,seq)).is_some(){return Err("overlapping native atomic operations in one actual H".into())}
+        }
+        if let Some(z)=k.get("NativeEventCompleted"){
+            let op=z["operation"].as_str().ok_or("missing native actual completion")?;let start=integer(z,"started_seq")?;
+            let (prior,actual_start)=open_work.remove(&ctx).ok_or("native atom completed without actual start")?;
+            if prior.as_str()!=op||start!=actual_start||start>=seq{return Err("native atom completion not aligned to its actual start".into())}works+=1;
+        }
+        if let Some(z)=k.get("Available"){
+            let source=integer(z,"source")?;let extent=integer(z,"pairs")? as usize;
+            if available.insert((ctx.clone(),source),(seq,extent)).is_some(){return Err("duplicate actual available source".into())}
         }
         if let Some(z)=k.get("ObserveRequested"){
             let id=integer(z,"decision")?;let source=integer(z,"source")?;let center=integer(z,"center")? as usize;let radius=integer(z,"radius")? as usize;let duration=number(z,"duration")?;
-            if duration<=0.||requests.insert((ctx.clone(),id),(source,t,center,radius,duration)).is_some(){return Err("invalid actual service observation request".into())}
+            let &(arrived,_)=available.get(&(ctx.clone(),source)).ok_or("sensor request lacks earlier actual source availability")?;
+            if arrived>=seq||duration<=0.||requests.insert((ctx.clone(),id),(source,seq,center,radius,duration)).is_some(){return Err("invalid actual observation request".into())}
         }
-        if let Some(z)=k.get("SensorServiceScheduled"){
-            let id=integer(z,"decision")?;let source=integer(z,"source")?;let ready=number(z,"ready")?;let q=integer(z,"request_pairs")? as usize;let edge=z["request_end"].as_u64();let service=number(z,"readout_service")?;
-            let &(rs,start,center,_,duration)=requests.get(&(ctx.clone(),id)).ok_or("physical readout schedule lacks actual request")?;
-            if rs!=source||q==0||center>=q||service<=0.||!equal(ready,start+duration+service)||eye_schedule.insert((ctx.clone(),id),(ready,q,edge,service)).is_some(){return Err("invalid actual finite eye service schedule".into())}
+        if let Some(z)=k.get("SensorWorkRequested"){
+            let id=integer(z,"decision")?;let source=integer(z,"source")?;let extent=integer(z,"request_pairs")? as usize;let edge=z["request_end"].as_u64();
+            let &(rs,start,center,_,_)=requests.get(&(ctx.clone(),id)).ok_or("physical work declaration lacks actual request")?;
+            if rs!=source||start>=seq||extent==0||center>=extent||eye_request.insert((ctx.clone(),id),(seq,extent,edge)).is_some(){return Err("invalid actual request-time physical support".into())}
         }
         if let Some(z)=k.get("SensorPhysicalCaptured"){
-            let id=integer(z,"decision")?;let source=integer(z,"source")?;let ready=number(z,"physical_ready")?;let q=integer(z,"request_pairs")? as usize;let edge=z["request_end"].as_u64();let service=number(z,"readout_service")?;let exposure=number(z,"exposure")?;
-            let pp=pairs(z,"pairs")?;let vv=pairs(z,"versions")?;
-            let &(rs,_,center,radius,requested_exposure)=requests.get(&(ctx.clone(),id)).ok_or("physical capture lacked actual issued request")?;
-            let &(scheduled,extent,boundary,readout)=eye_schedule.get(&(ctx.clone(),id)).ok_or("physical capture lacked finite service schedule")?;
+            let id=integer(z,"decision")?;let source=integer(z,"source")?;let ready=number(z,"physical_ready")?;let q=integer(z,"request_pairs")? as usize;let edge=z["request_end"].as_u64();let readout=number(z,"readout_service")?;let exposure=number(z,"exposure")?;
+            let pp=pairs(z,"pairs")?;let vv=pairs(z,"versions")?;let key=(ctx.clone(),id);
+            let &(rs,_,center,radius,requested_exposure)=requests.get(&key).ok_or("physical capture lacked actual issued request")?;
+            let &(request_seq,extent,boundary)=eye_request.get(&key).ok_or("physical capture lacked request-time support")?;
             let length=center.saturating_add(radius).min(extent-1)-center.saturating_sub(radius)+1;
-            if source!=rs||q!=extent||edge!=boundary||!equal(exposure,requested_exposure)||!equal(ready,scheduled)||!equal(t,scheduled)||!equal(service,readout)||pp.len()!=length||vv.len()!=pp.len()||pp.windows(2).any(|w|w[0].checked_add(1)!=Some(w[1])){return Err("physical capture changed / preceded the actual request-time extent".into())}
-            let frames=(pp[pp.len()-1]/24-pp[0]/24+1) as usize;if !equal(service,p.eye_readout_duration(frames)?){return Err("actual eye physical service differs from performed frames".into())}
+            if source!=rs||request_seq>=seq||q!=extent||edge!=boundary||!equal(exposure,requested_exposure)||!equal(ready,t)||!equal(readout,0.)||pp.len()!=length||vv.len()!=pp.len()||pp.windows(2).any(|w|w[0].checked_add(1)!=Some(w[1]))||eye_canceled.contains(&key){return Err("physical capture changed actual request-time extent or was fabricated".into())}
             for (&g,&version) in pp.iter().zip(&vv){if versions.insert((ctx.clone(),source,g),version).is_some_and(|old|old!=version){return Err("actual previously arrived physical pair version changed".into())}}
-            if eye_capture.insert((ctx.clone(),id),(ready,pp)).is_some(){return Err("duplicate physical capture".into())}
-            if open_work.contains_key(&ctx){physical_during_brain+=1;}
+            if eye_capture.insert(key,(seq,ready,pp)).is_some(){return Err("duplicate physical capture".into())}
+            receipts.entry(ctx.clone()).or_default().push_back(Receipt::Eye(id));if open_work.contains_key(&ctx){physical_during_brain+=1;}
+        }
+        if let Some(z)=k.get("SensorCommand"){
+            if z["open"].as_bool()==Some(false)&&z["reason"].as_str()!=Some("completed"){
+                let id=integer(z,"decision")?;let key=(ctx.clone(),id);
+                if eye_capture.contains_key(&key)||!eye_canceled.insert(key){return Err("actual captured eye receipt was canceled or closed twice".into())}
+            }
         }
         if let Some(z)=k.get("SensorBrainReceived"){
-            let id=integer(z,"decision")?;let ready=number(z,"physical_ready")?;let pp=pairs(z,"pairs")?;let key=(ctx.clone(),id);
-            let (when,actual)=eye_capture.get(&key).ok_or("native eye input without actual physical capture")?;
-            if !equal(ready,*when)||t<ready&&!equal(t,ready)||pp!=*actual||!eye_receipt.insert(key){return Err("native eye receipt differs from real acquired physical fact".into())}
-            if !z["state_fault"].is_null(){eye_h_fault+=1;}
+            let id=integer(z,"decision")?;let source=integer(z,"source")?;let ready=number(z,"physical_ready")?;let pp=pairs(z,"pairs")?;let key=(ctx.clone(),id);
+            let (captured,when,actual)=eye_capture.get(&key).ok_or("native eye input without actual physical capture")?;
+            let success=z["state_fault"].is_null();
+            if *captured>=seq||!equal(ready,*when)||t<ready&&!equal(t,ready)||pp!=*actual||requests.get(&key).is_none_or(|x|x.0!=source)||receipts.entry(ctx.clone()).or_default().pop_front()!=Some(Receipt::Eye(id))||eye_receipt.insert(key,(seq,source,success)).is_some(){return Err("native eye receipt differs from actual capture or causal receipt order".into())}
+            if !success{eye_h_fault+=1;}
+        }
+        if let Some(z)=k.get("Proposed"){let a=integer(z,"action")?;if proposed.insert((ctx.clone(),a),seq).is_some(){return Err("duplicate actual proposal id".into())}}
+        if let Some(z)=k.get("Committed"){
+            let action=integer(z,"action")?;let key=(ctx.clone(),action);
+            if proposed.get(&key).is_none_or(|&p|p>=seq)||committed.insert(key,seq).is_some(){return Err("mouth commitment lacks earlier actual proposal".into())}
         }
         if let Some(z)=k.get("OutputPolled"){
-            let id=integer(z,"ticket")?;let action=integer(z,"action")?;let count=integer(z,"pairs")? as usize;if count==0||polls.insert((ctx.clone(),id),(action,t,count)).is_some(){return Err("invalid actual output device poll".into())}
-        }
-        if let Some(z)=k.get("OutputServiceScheduled"){
-            let id=integer(z,"ticket")?;let action=integer(z,"action")?;let ready=number(z,"ready")?;
-            let &(a,start,n)=polls.get(&(ctx.clone(),id)).ok_or("mouth service lacks genuine committed poll")?;
-            if a!=action||!equal(ready,start+n as f64/24.)||ack_schedule.insert((ctx.clone(),id),ready).is_some(){return Err("mouth service changed actual external interface rate".into())}
+            let id=integer(z,"ticket")?;let action=integer(z,"action")?;let count=integer(z,"pairs")? as usize;
+            if count==0||committed.get(&(ctx.clone(),action)).is_none_or(|&p|p>=seq)||polls.insert((ctx.clone(),id),(action,seq,count)).is_some(){return Err("invalid actual committed output poll".into())}
         }
         if let Some(z)=k.get("AckPhysicalCaptured"){
             let id=integer(z,"ticket")?;let action=integer(z,"action")?;let count=integer(z,"pairs")? as usize;let ready=number(z,"physical_ready")?;let key=(ctx.clone(),id);
-            let &(a,_,n)=polls.get(&key).ok_or("actual physical ACK lacks commitment")?;let when=*ack_schedule.get(&key).ok_or("actual ACK lacks finite service schedule")?;
-            if a!=action||count!=n||!equal(t,when)||!equal(ready,when)||!ack_tickets.insert(key)||!ack_capture.insert((ctx.clone(),action,count,ready.to_bits())){return Err("invalid/early/duplicate actual physical ACK".into())}if open_work.contains_key(&ctx){physical_during_brain+=1;}
+            let &(a,p,n)=polls.get(&key).ok_or("physical ACK lacks actual committed poll")?;
+            if a!=action||p>=seq||count!=n||!equal(t,ready)||ack_capture.insert(key,(seq,action,count,ready)).is_some(){return Err("invalid/early/duplicate actual physical ACK".into())}
+            receipts.entry(ctx.clone()).or_default().push_back(Receipt::Mouth(id));if open_work.contains_key(&ctx){physical_during_brain+=1;}
         }
         if let Some(z)=k.get("Sent"){
-            let id=integer(z,"ticket")?;if !sent.insert((ctx.clone(),id)){return Err("duplicate actual sent ACK".into())}
+            let id=integer(z,"ticket")?;if !polls.contains_key(&(ctx.clone(),id))||!sent.insert((ctx.clone(),id)){return Err("duplicate or unpolled actual sent ACK".into())}
         }
         if let Some(z)=k.get("AckBrainReceived"){
-            let action=integer(z,"action")?;let count=integer(z,"accepted")? as usize;let ready=number(z,"physical_ready")?;let fact=(ctx.clone(),action,count,ready.to_bits());
-            if t<ready&&!equal(t,ready)||!ack_capture.contains(&fact)||!ack_receipt.insert(fact){return Err("brain ACK receipt not causally aligned to actual physical ACK".into())}if !z["state_fault"].is_null(){ack_h_fault+=1;}
+            let id=integer(z,"ticket")?;let action=integer(z,"action")?;let count=integer(z,"accepted")? as usize;let ready=number(z,"physical_ready")?;let key=(ctx.clone(),id);
+            let &(captured,a,n,when)=ack_capture.get(&key).ok_or("brain ACK receipt lacks actual physical ticket")?;
+            if captured>=seq||a!=action||n!=count||!equal(ready,when)||t<ready&&!equal(t,ready)||receipts.entry(ctx.clone()).or_default().pop_front()!=Some(Receipt::Mouth(id))||!ack_receipt.insert(key){return Err("brain ACK receipt not causally aligned to actual physical ACK ticket".into())}
+            if !z["state_fault"].is_null(){ack_h_fault+=1;}
+        }
+        if let Some(z)=k.get("ActualProposalCertificateOwner"){
+            let source=integer(z,"source")?;let action=integer(z,"action")?;let opportunity=integer(z,"opportunity")?;let pseq=integer(z,"proposal_seq")?;let scratch=z["scratch"].as_bool().ok_or("missing actual certificate support kind")?;
+            if opportunity==0||pseq>=seq||!opportunity_owners.insert((ctx.clone(),source,opportunity)){return Err("invalid or repeated same-opportunity actual certificate owner".into())}
+            if scratch{if eye_receipt.get(&(ctx.clone(),action)).is_none_or(|&(r,s,ok)|r!=pseq||s!=source||!ok){return Err("scratch owner did not use the actual received same H".into())}}
+            else if proposed.get(&(ctx.clone(),action)).copied()!=Some(pseq){return Err("certificate owner lacks actual original proposal".into())}
+            for id in pairs(z,"proof_decisions")?{
+                let &(r,s,ok)=eye_receipt.get(&(ctx.clone(),id)).ok_or("certificate condition accessed receipt never acquired in H")?;
+                if !ok||s!=source||r>pseq||(!scratch&&r==pseq){return Err("certificate condition used future/unreceived physical evidence".into())}
+            }
+            certificate_owners+=1;
         }
     }
-    if profile.is_none()||!open_work.is_empty()||requests.len()!=eye_schedule.len()||polls.len()!=ack_schedule.len()||eye_capture.len()!=eye_receipt.len()||ack_capture!=ack_receipt||sent!=ack_tickets||works==0{return Err("actual physical frontier did not close with unique complete true receipts/finite native service".into())}
-    Ok(json!({"profile_sha256":profile.unwrap().sha256(),"native_atomic_completions":works,"eye_requests":requests.len(),"eye_physically_captured":eye_capture.len(),"eye_brain_applied":eye_receipt.len()-eye_h_fault,"eye_brain_fault":eye_h_fault,"mouth_polled":polls.len(),"mouth_actual_ack":ack_capture.len(),"mouth_brain_applied":ack_receipt.len()-ack_h_fault,"mouth_brain_fault":ack_h_fault,"physical_captures_during_native_work":physical_during_brain,"no_unreceived_future_used":true}))
+    if !frontier_seen||!open_work.is_empty()||receipts.values().any(|q|!q.is_empty())||requests.len()!=eye_request.len()||eye_capture.len()!=eye_receipt.len()||eye_capture.len()+eye_canceled.len()!=requests.len()||polls.len()!=ack_capture.len()||ack_capture.len()!=ack_receipt.len()||sent.len()!=ack_capture.len()||ack_capture.keys().any(|k|!ack_receipt.contains(k)||!sent.contains(k))||works==0{return Err("actual causal frontier did not close all true atom/request/receipt identities".into())}
+    Ok(json!({"native_atomic_completions":works,"equal_external_time_events_with_strict_sequence":same_time_events,"eye_requests":requests.len(),"eye_physically_captured":eye_capture.len(),"actual_eye_canceled":eye_canceled.len(),"eye_brain_applied":eye_receipt.len()-eye_h_fault,"eye_brain_fault":eye_h_fault,"mouth_polled":polls.len(),"mouth_actual_ack":ack_capture.len(),"mouth_brain_applied":ack_receipt.len()-ack_h_fault,"mouth_brain_fault":ack_h_fault,"physical_captures_during_native_work":physical_during_brain,"same_H_certificate_causal_owners":certificate_owners,"causal_receipt_order_verified":true,"no_artificial_elapsed_time":true}))
 }
-/// Revision8: one actual cost receipt per issued physical sensor operation,
-/// verify the resource unit, source metadata, and true constraint credit
-/// independently of candidate loss and without exposing unobserved values.
-fn verify_actual_service_acquisition_credit(path:&Path)->Result<serde_json::Value,String>{
+/// Real optical work ledger: one actual charge per issued acquisition,
+/// resources M/24 and eta=information/M. No hardware-service rates.
+fn verify_actual_acquisition_work_credit(path:&Path)->Result<serde_json::Value,String>{
     use std::collections::{BTreeMap,BTreeSet};
     use std::io::{BufRead,BufReader};
     type Key=(String,u64);
-    let mut profile=None::<crate::service::ServiceProfile>;
-    let mut requests=BTreeMap::<Key,(u64,f64,f64,f64)>::new();
-    let mut schedule=BTreeMap::<Key,(f64,f64)>::new();
-    let mut costs=BTreeMap::<Key,(u64,bool,f64,f64,f64,Option<f64>)>::new();
-    let mut accumulated=BTreeMap::<Key,f64>::new();
-    let mut captures=BTreeMap::<Key,usize>::new();let mut successful=BTreeSet::<Key>::new();let mut credits=BTreeSet::<Key>::new();
-    let mut novelty=BTreeMap::<Key,(u64,f64)>::new();
-    let mut prior_eta=BTreeMap::<Key,(f64,usize)>::new();
-    let mut full_cost=0.;let mut canceled_cost=0.;let mut eta_sum=0.;let mut actual_source_choices=0usize;let mut objective_seen=false;
+    let mut frontier_seen=false;
+    let mut requests=BTreeMap::<Key,(u64,f64,f64)>::new();let mut declared=BTreeSet::<Key>::new();
+    let mut costs=BTreeMap::<Key,(u64,bool,usize,f64,Option<f64>)>::new();
+    let mut accumulated=BTreeMap::<Key,f64>::new();let mut captures=BTreeMap::<Key,usize>::new();let mut successful=BTreeSet::<Key>::new();let mut credits=BTreeSet::<Key>::new();
+    let mut novelty=BTreeMap::<Key,(u64,f64)>::new();let mut prior_eta=BTreeMap::<Key,(f64,usize)>::new();
+    let mut full_cost=0.;let mut canceled_cost=0.;let mut full_pairs=0usize;let mut canceled_pairs=0usize;let mut eta_sum=0.;let mut actual_source_choices=0usize;let mut objective_seen=false;
     let within=|a:f64,b:f64|a.is_finite()&&b.is_finite()&&(a-b).abs()<=1e-9*(1.+a.abs().max(b.abs()));
-    let int=|v:&serde_json::Value,key:&str|v[key].as_u64().ok_or_else(||format!("actual acquisition service receipt missing {key}"));
-    let num=|v:&serde_json::Value,key:&str|v[key].as_f64().filter(|x|x.is_finite()).ok_or_else(||format!("actual acquisition service receipt nonfinite/missing {key}"));
+    let int=|v:&serde_json::Value,key:&str|v[key].as_u64().ok_or_else(||format!("actual optical work receipt missing {key}"));
+    let num=|v:&serde_json::Value,key:&str|v[key].as_f64().filter(|x|x.is_finite()).ok_or_else(||format!("actual optical work receipt nonfinite/missing {key}"));
     for line in BufReader::new(fs::File::open(path).map_err(|e|e.to_string())?).lines(){
         let v:serde_json::Value=serde_json::from_str(&line.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-        if v["event"].as_str()==Some("actual_device_service_profile"){let p:crate::service::ServiceProfile=serde_json::from_value(v["profile"].clone()).map_err(|e|e.to_string())?;p.validate()?;if profile.replace(p).is_some(){return Err("duplicate actual acquisition device profile".into())}continue}
+        if v["event"].as_str()==Some("actual_causal_event_frontier"){if frontier_seen{return Err("duplicate actual causal frontier".into())}frontier_seen=true;continue}
+        if v["event"].as_str()==Some("actual_device_service_profile"){return Err("retired hardware-service profile used in actual work ledger".into())}
         if v["event"].as_str()==Some("actual_learning_transaction"){
             let old=v["joint_weights"].get("actual_observation_acquisition_credit");let new=v["joint_weights"].get("actual_observation_service_credit");
-            if old.is_some(){return Err("historic modeled-cost acquisition group entered actual service objective".into())}
-            if let Some(w)=new{if !w.as_f64().is_some_and(|x|x.is_finite()&&x>0.){return Err("actual service objective weight is not active".into())}objective_seen=true;}
+            if old.is_some(){return Err("historic modeled-cost acquisition group entered actual work objective".into())}
+            if let Some(w)=new{if !w.as_f64().is_some_and(|x|x.is_finite()&&x>0.){return Err("actual work objective weight is not active".into())}objective_seen=true;}
             continue
         }
         if v["event"].as_str()!=Some("actual_runtime_event"){continue}
-        let p=profile.as_ref().ok_or("actual service-cost event preceded its fixed profile")?;
-        let ctx=v["context"].as_str().ok_or("actual service cost event lacks context")?.to_owned();let e=&v["record"];let t=num(&e["clock"],"external")?;
+        if !frontier_seen{return Err("actual work event preceded declaration".into())}
+        let ctx=v["context"].as_str().ok_or("actual optical work event lacks context")?.to_owned();let e=&v["record"];
         let Some(k)=e["kind"].as_object()else{continue};
         if let Some(z)=k.get("ObservationChoice"){
             let source=int(z,"source")?;let actual=num(z,"source_cost")?;let expected=accumulated.get(&(ctx.clone(),source)).copied().unwrap_or(0.);
-            if !within(actual,expected){return Err(format!("real source cost entering observation choice differs from device ledger: actual={actual} expected={expected}"))}actual_source_choices+=1;
+            if !within(actual,expected){return Err(format!("real source cost differs from actual work ledger: actual={actual} expected={expected}"))}actual_source_choices+=1;
         }
         if let Some(z)=k.get("ObserveRequested"){let id=int(z,"decision")?;let source=int(z,"source")?;let dt=num(z,"duration")?;let q=num(z,"precision")?;
-            if dt<=0.||q<0.||requests.insert((ctx.clone(),id),(source,t,dt,q)).is_some(){return Err("invalid actual eye request for finite cost".into())}}
-        if let Some(z)=k.get("SensorServiceScheduled"){let id=int(z,"decision")?;let ready=num(z,"ready")?;let readout=num(z,"readout_service")?;if schedule.insert((ctx.clone(),id),(ready,readout)).is_some(){return Err("duplicate actual eye service scheduling cost".into())}}
-        if let Some(z)=k.get("ActualSensorDeviceCost"){
-            let id=int(z,"decision")?;let source=int(z,"source")?;let key=(ctx.clone(),id);
-            let &(s,start,planned_exposure,_)=requests.get(&key).ok_or("physical cost lacks actual requested acquisition")?;
-            let &(ready,planned_readout)=schedule.get(&key).ok_or("physical cost lacks actual device schedule")?;
-            let complete=z["completed"].as_bool().ok_or("actual cost missing completed/canceled distinction")?;
-            let a=num(z,"physical_start")?;let b=num(z,"physical_end")?;let exp=num(z,"exposure")?;let rd=num(z,"readout_service")?;let elapsed=num(z,"consumed_time")?;
-            let frame=num(z,"reference_frame_time")?;let fc=num(z,"frame_cost")?;let pc=num(z,"pair_capacity_cost")?;let old=z["legacy_sample_cost"].as_f64();
-            let expected_exposure=elapsed.min(planned_exposure);let expected_readout=(elapsed-planned_exposure).max(0.).min(planned_readout);
-            if source!=s||z["profile_sha256"].as_str()!=Some(p.sha256())||!within(a,start)||!within(b,t)||elapsed<0.||!within(elapsed,b-a)||!within(exp,expected_exposure)||!within(rd,expected_readout)||!within(exp+rd,elapsed)||!within(frame,p.eye_frame)||!within(fc,elapsed/frame)||!within(pc,24.*fc){return Err("actual device cost fails fixed physical service units or true consumed work".into())}
-            if complete{if !within(b,ready)||!within(elapsed,planned_exposure+planned_readout)||old.is_none_or(|x|!x.is_finite()||x<=0.){return Err("completed optical cost lacks true scheduled service or legacy diagnostic".into())}full_cost+=fc;}
-            else{if b>=ready||old.is_some(){return Err("cancelled optical cost is fake device completion or fabricated old measurement".into())}canceled_cost+=fc;}
-            if costs.insert(key,(source,complete,fc,pc,b,old)).is_some(){return Err("duplicate charge for same true optical request".into())}*accumulated.entry((ctx.clone(),source)).or_insert(0.)+=fc;
+            if dt<=0.||q<0.||requests.insert((ctx.clone(),id),(source,dt,q)).is_some(){return Err("invalid real optical request".into())}}
+        if let Some(z)=k.get("SensorWorkRequested"){let id=int(z,"decision")?;let key=(ctx.clone(),id);if !requests.contains_key(&key)||!declared.insert(key){return Err("duplicate or unissued actual optical work".into())}}
+        if k.get("ActualSensorDeviceCost").is_some(){return Err("obsolete fixed service cost entered real work ledger".into())}
+        if let Some(z)=k.get("ActualSensorWorkCost"){
+            let id=int(z,"decision")?;let source=int(z,"source")?;let key=(ctx.clone(),id);let &(s,_,_)=requests.get(&key).ok_or("optical work charge lacks actual request")?;
+            let complete=z["completed"].as_bool().ok_or("actual work missing completed/canceled distinction")?;
+            let n=int(z,"processed_pairs")? as usize;let fc=num(z,"frame_cost")?;let old=z["legacy_sample_cost"].as_f64();
+            if source!=s||!declared.contains(&key)||!within(fc,n as f64/24.)||(complete&&(n==0||old.is_none_or(|x|!x.is_finite()||x<=0.)))||(!complete&&old.is_some()){return Err("invalid actual processed pairs or actual frame-work unit".into())}
+            if complete{full_cost+=fc;full_pairs+=n;}else{canceled_cost+=fc;canceled_pairs+=n;}
+            if costs.insert(key,(source,complete,n,fc,old)).is_some(){return Err("duplicate actual work charge".into())}
+            *accumulated.entry((ctx.clone(),source)).or_insert(0.)+=fc;
         }
         if let Some(z)=k.get("SensorPhysicalCaptured"){
-            let id=int(z,"decision")?;let n=z["pairs"].as_array().ok_or("missing actual captured support")?.len();if n==0||captures.insert((ctx.clone(),id),n).is_some(){return Err("invalid actual capture cost support".into())}
+            let id=int(z,"decision")?;let n=z["pairs"].as_array().ok_or("missing actual captured support")?.len();if n==0||captures.insert((ctx.clone(),id),n).is_some(){return Err("invalid actual optical work support".into())}
         }
         if let Some(z)=k.get("PhysicalConstraintNovelty"){
-            let id=int(z,"decision")?;let source=int(z,"source")?;let weight=num(z,"total_weight")?;if weight<0.||novelty.insert((ctx.clone(),id),(source,weight)).is_some(){return Err("duplicate/nonfinite actual constraint information receipt".into())}
+            let id=int(z,"decision")?;let source=int(z,"source")?;let weight=num(z,"total_weight")?;if weight<0.||novelty.insert((ctx.clone(),id),(source,weight)).is_some(){return Err("duplicate/nonfinite real constraint information".into())}
         }
-        if let Some(z)=k.get("SensorBrainReceived"){if z["state_fault"].is_null(){let id=int(z,"decision")?;if !successful.insert((ctx.clone(),id)){return Err("duplicate genuine brain acquisition receipt".into())}}}
-        if k.get("ActualObservationAcquisitionCredit").is_some(){return Err("old artificial modeled cost used as current true acquisition credit".into())}
+        if let Some(z)=k.get("SensorBrainReceived"){if z["state_fault"].is_null(){let id=int(z,"decision")?;if !successful.insert((ctx.clone(),id)){return Err("duplicate actual brain acquisition receipt".into())}}}
+        if k.get("ActualObservationAcquisitionCredit").is_some(){return Err("old artificial acquisition cost used in current real resource credit".into())}
         if let Some(z)=k.get("ActualObservationServiceCredit"){
-            let id=int(z,"decision")?;let source=int(z,"source")?;let key=(ctx.clone(),id);let &(s,complete,fc,pc,_,_)=costs.get(&key).ok_or("actual acquisition credit lacks true charged physical service")?;
-            let &(rs,weight)=novelty.get(&key).ok_or("actual acquisition credit lacks true constraint shrinkage")?;
+            let id=int(z,"decision")?;let source=int(z,"source")?;let key=(ctx.clone(),id);let &(s,complete,m,fc,_)=costs.get(&key).ok_or("actual acquisition credit lacks genuine charged work")?;
+            let &(rs,weight)=novelty.get(&key).ok_or("actual acquisition credit lacks real constraint shrinkage")?;
             let n=*captures.get(&key).ok_or("actual acquisition credit lacks actually captured pairs")?;
-            let (sum,count)=prior_eta.get(&(ctx.clone(),source)).copied().unwrap_or((0.,0));
-            let baseline=if count>0{sum/count as f64}else{0.};
+            let (sum,count)=prior_eta.get(&(ctx.clone(),source)).copied().unwrap_or((0.,0));let baseline=if count>0{sum/count as f64}else{0.};
             let eta=num(z,"eta")?;let coefficient=num(z,"coefficient")?;
-            if source!=s||source!=rs||!complete||weight>n as f64+1e-9||!(0. ..=1.+1e-9).contains(&eta)||!within(num(z,"novelty_weight")?,weight)||!within(num(z,"frame_cost")?,fc)||!within(num(z,"pair_capacity_cost")?,pc)||pc<=0.||!within(eta,weight/pc)||int(z,"baseline_count")? as usize!=count||!within(num(z,"baseline")?,baseline)||!within(coefficient,eta-baseline)||!credits.insert(key){return Err("actual service credit not real bounded info/consumed device capacity and causal historical baseline".into())}
+            if source!=s||source!=rs||!complete||m==0||m!=n||weight>n as f64+1e-9||!(0. ..=1.+1e-9).contains(&eta)||!within(num(z,"novelty_weight")?,weight)||!within(num(z,"frame_cost")?,fc)||!within(num(z,"pair_capacity_cost")?,m as f64)||!within(eta,weight/m as f64)||int(z,"baseline_count")? as usize!=count||!within(num(z,"baseline")?,baseline)||!within(coefficient,eta-baseline)||!credits.insert(key){return Err("actual work credit differs from true information/M and causal historical baseline".into())}
             prior_eta.insert((ctx.clone(),source),(sum+eta,count+1));eta_sum+=eta;
         }
     }
-    if profile.is_none()||costs.len()!=requests.len()||costs.len()!=schedule.len()||credits.iter().any(|k|!successful.contains(k))||!credits.is_empty()&&!objective_seen{return Err("actual service cost/constraint objective receipts incomplete".into())}
+    if !frontier_seen||costs.len()!=requests.len()||costs.len()!=declared.len()||credits.iter().any(|k|!successful.contains(k))||!credits.is_empty()&&!objective_seen{return Err("actual optical work/constraint objective receipts incomplete".into())}
     let mut completed=0usize;let mut canceled=0usize;
-    for (k,&(_,complete,_,_,_,old)) in &costs{if complete{let n=*captures.get(k).ok_or("completed charge without true physical capture")?;let &(_,_,_,q)=requests.get(k).unwrap();if !within(old.unwrap(),n as f64/(1.+4.*q)){return Err("legacy diagnostic physical cost differs from true chosen old measurement parameters".into())}completed+=1;}
-        else{if captures.contains_key(k)||credits.contains(k){return Err("cancelled physical service fabricated actual information or credit".into())}canceled+=1;}}
+    for(k,&(_,complete,m,_,old))in &costs{
+        if complete{let n=*captures.get(k).ok_or("completed work without true physical capture")?;let &(_,_,q)=requests.get(k).unwrap();if n!=m||!within(old.unwrap(),n as f64/(1.+4.*q)){return Err("real processed pairs or legacy diagnostic differ from actual measurement".into())}completed+=1;}
+        else{if captures.contains_key(k)||credits.contains(k){return Err("canceled/failed physical work fabricated actual information or credit".into())}canceled+=1;}
+    }
     if completed!=captures.len(){return Err("actual physical capture not charged exactly once".into())}
-    Ok(json!({"profile_sha256":profile.unwrap().sha256(),"true_completed_cost_receipts":completed,"true_cancelled_cost_receipts":canceled,"completed_frame_cost":full_cost,"cancelled_frame_cost":canceled_cost,"actual_source_choices_with_reconstructed_true_cost":actual_source_choices,"actual_successful_information_credits":credits.len(),"mean_eta_per_reference_pair_capacity":if credits.is_empty(){None}else{Some(eta_sum/credits.len() as f64)},"active_service_objective_present":objective_seen,"no_old_cost_objective":true}))
+    Ok(json!({"true_completed_cost_receipts":completed,"true_cancelled_or_failed_cost_receipts":canceled,"completed_actual_processed_pairs":full_pairs,"cancelled_or_failed_actual_processed_pairs":canceled_pairs,
+        "completed_frame_cost":full_cost,"cancelled_or_failed_frame_cost":canceled_cost,"actual_source_choices_with_reconstructed_true_cost":actual_source_choices,
+        "actual_successful_information_credits":credits.len(),"mean_eta_per_actual_processed_pair":if credits.is_empty(){None}else{Some(eta_sum/credits.len() as f64)},"active_work_objective_present":objective_seen,"no_old_cost_objective":true}))
 }
 pub fn verify_system_runtime(checkpoint:&Path,record:&Path,device:tch::Device)->Result<(),String>{
     if !device.is_cuda(){return Err("system smoke requires real CUDA".into())}
@@ -1461,8 +1490,8 @@ pub fn verify_system_runtime(checkpoint:&Path,record:&Path,device:tch::Device)->
     if first+correction==0{println!("terminal paired preference: no actual pair acquired (prepared={prepared}); preference mechanism NOT validated");}
     else{println!("actual terminal paired preference receipts: prepared={prepared}, first={first}, correction={correction}, signed_delta_sum={delta_sum}");}
 
-    let service_audit=verify_actual_service_frontier(record)?;println!("actual finite device service frontier witness: {service_audit}");
-    let cost_audit=verify_actual_service_acquisition_credit(record)?;println!("actual acquisition device cost/constraint credit witness: {cost_audit}");
+    let service_audit=verify_actual_event_frontier(record)?;println!("actual causal event frontier witness: {service_audit}");
+    let cost_audit=verify_actual_acquisition_work_credit(record)?;println!("actual acquisition work/constraint credit witness: {cost_audit}");
     let (opened,measured,canceled,autonomous)=verify_actual_sensor_commands(record)?;println!("actual CUDA self-command causal witness: {opened} actual opened, {measured} measured, {canceled} actually canceled, {autonomous} autonomously terminated; no self receipt counted as acquired source");
     println!("actual CUDA system smoke: {count} real independent attempts+feedback, {tile}-row physical tiles, parent_steps={parent_steps}, disposable_steps={}, parent_sha={original}, wall_seconds={:.6}; no saved weight/checkpoint",next.optimizer.steps,start.elapsed().as_secs_f64());Ok(())
 }

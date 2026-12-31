@@ -1209,6 +1209,8 @@ fn native_covector_change(chart:&EffectiveChart,row:&Tensor,opt:&OptimizerState,
  // other domains are separately calibrated against the current actual g.
  // Revision 7→8 changes source cost metadata and geometry policy credit:
  // all old shared covectors are shape priors only, never preserved history.
+ // Revision 10→11 changes the actual resource-credit units again: prior
+ // covectors are calibrated against current real g, not relabeled as new evidence.
  let preserve_policy=revised_risk&&!legacy&&opt.native_geometry_version==19&&CURRENT_V18_RISK_REVISION==7&&matches!(opt.moment_risk_revision,5|6);
  let mut moments=if legacy||revised_risk{BTreeMap::new()}else{clone_moments(&opt.moments)};
  if preserve_policy{
@@ -1683,7 +1685,7 @@ where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>>,S:FnMut(&BTreeMap<
 }
 /// One coordinate sum of true globally weighted tile gradients; parameters
 /// must remain fixed for every tile. No retained tile graph or fabricated rows.
-pub const CURRENT_V18_RISK_REVISION:u64=10; // same-real-H whole-response original joint physical NLL
+pub const CURRENT_V18_RISK_REVISION:u64=11; // raw same-H joint NLL + actual processed-pair source resource credit (no hardware profile)
 pub struct JointGradientAccumulator{chart:EffectiveChart,sum:Option<Tensor>,signed_sum:Option<Tensor>,signed_parts:BTreeMap<usize,Tensor>,vjp:VjpReport}
 impl JointGradientAccumulator{
  pub fn new(params:&BTreeMap<String,Tensor>)->R<Self>{Ok(Self{chart:EffectiveChart::new(params)?,sum:None,signed_sum:None,signed_parts:BTreeMap::new(),vjp:VjpReport::default()})}

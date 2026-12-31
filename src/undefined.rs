@@ -7,7 +7,6 @@ mod field;
 mod learn;
 mod motor_cv;
 mod runtime;
-mod service;
 mod education;
 mod runner;
 mod device;
@@ -84,37 +83,19 @@ fn main_result()->Result<(),String>{
             // Real I/O dispatch, no learning transaction. Resource limit is
             // not a statement of completion. Events permit new input while
             // a physical fragment is in flight.
-            let profile=if s.model.operator_version>=19{let p=service::load_or_calibrate(&s.model,s.working(),s.persistent())?;s.bind_device_service(&p)?;Some(p)}else{None};
+            s.bind_event_frontier()?;
             let mut time=s.clocks.external;
             s.begin_task(time)?;
-            s.publish_task_input(&RawSource::text(source),time)?;let mut committed=0;let mut valid_count=0;let mut attempted=0;
+            s.publish_task_input(&RawSource::text(source),time)?;
+            let mut committed=0;let mut valid_count=0;let mut attempted=0;
             let start=std::time::Instant::now();
-            if let Some(profile)=profile{
-                println!("physical device service profile={}",profile.sha256());
-                for _ in 0..16{
-                    let (_,_,deliveries)=Session::service_tick_batch(std::slice::from_mut(&mut s),std::slice::from_mut(&mut time),&[true],5.,2,0.1,false,&profile)?;
-                    for (_,r) in deliveries{attempted+=r.accepted;if r.complete{committed+=1;if r.valid==Some(true){valid_count+=1;}if !r.text.is_empty(){print!("{}",r.text)}}}
-                    if s.terminal_action().is_some(){break}
-                }
-                if s.terminal_action().is_none(){for r in s.close_device_service(time,"actual task resource exhausted",false,&profile)?{attempted+=r.accepted;if r.complete{committed+=1;if r.valid==Some(true){valid_count+=1;}if !r.text.is_empty(){print!("{}",r.text)}}}}
-            }else{
-            // Explicit historical frozen-run only. Current geometry uses the
-            // same physical-service runtime as actual learning above.
+            println!("actual causal event frontier (no artificial elapsed time for in-memory source)");
             for _ in 0..16{
-                // Independently chosen thought, physical acquisition and
-                // proposal. No token loop or forced target read.
-                s.tick(time,5.,2,0.1,false)?;
-                if s.terminal_action().is_some(){break}
-                if let Some(packet)=s.poll_output(24,time)?{
-                    let n=packet.carrier.size()[0] as usize;
-                    time+=n as f64/24.;
-                    let r=s.ack_output(packet.ticket,n,time,false)?;
-                    attempted+=n;
-                    if r.complete{committed+=1;if r.valid==Some(true){valid_count+=1;}if !r.text.is_empty(){print!("{}",r.text)}if s.terminal_action().is_some(){break}}
-                }else if let Some(t)=s.look_ready_at(){time=time.max(t)}else{time+=0.05;}
+                let (_,_,deliveries)=Session::event_tick_batch(std::slice::from_mut(&mut s),std::slice::from_mut(&mut time),&[true],5.,2,0.,false)?;
+                for (_,r) in deliveries{attempted+=r.accepted;if r.complete{committed+=1;if r.valid==Some(true){valid_count+=1;}if !r.text.is_empty(){print!("{}",r.text)}}}
                 if s.terminal_action().is_some(){break}
             }
-            }
+            if s.terminal_action().is_none(){for r in s.close_event_frontier(time,"actual task resource exhausted",false)?{attempted+=r.accepted;if r.complete{committed+=1;if r.valid==Some(true){valid_count+=1;}if !r.text.is_empty(){print!("{}",r.text)}}}}
             println!("\nphysical_blocks={committed} valid_blocks={valid_count} actual_pairs={attempted} clocks={:?} elapsed_wall={:.6}s",s.clocks,start.elapsed().as_secs_f64());
             for e in s.events(){println!("{:?}",e)}
             Ok(())
