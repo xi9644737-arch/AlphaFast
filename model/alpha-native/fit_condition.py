@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from controlled_data import SEED, examples
-from native_runtime import PRIVATE, MIX, EvidenceRelationAlpha, load, read_json, digest
+from legacy_runtime import PRIVATE, MIX, EvidenceRelationAlpha, load, read_json, digest
 from shared_relation import migrate_promoted_symbols
 
 RANK = 128

@@ -9,7 +9,7 @@ import argparse,json,time,hashlib
 from pathlib import Path
 import torch
 import torch.nn.functional as F
-from native_runtime import PRIVATE,load,respond
+from native_runtime import PRIVATE,load_historical as load,respond,NativeSession
 from evidence_relation import migrate_multimode
 from action_coordinate_correction import MultimodeGradientOptimizer
 
@@ -30,7 +30,9 @@ def run(m,h,lesson,teacher=False):
     packet,lengths,truth=lesson
     initial=h.expand(len(truth),*h.shape[1:])
     # Common hardware ceiling for both student and demonstration.
-    ep=m.adaptive_observe(initial,packet,lengths,budget=max(packet.shape[1]*2+2,4),demonstration=DEMO if teacher else None)
+    session=NativeSession(m,initial)
+    session.offer_packet(packet,lengths)
+    ep=session.observe(budget=max(packet.shape[1]*2+2,4),demonstration=DEMO if teacher else None)
     pred=m.predict_observation(ep['state'])[:,[0,2]]
     return ep,pred,truth
 @torch.no_grad()
@@ -123,7 +125,12 @@ def restore_course(a):
         pass
     else:raise ValueError('course transition is not appropriate')
     device='cuda' if torch.cuda.is_available() else 'cpu'
-    parent,s=load(a.parent,device=device);m,h=migrate_multimode(parent,s)
+    # Stable physical-coordinate birth ONLY during migration; restore does
+    # not consume the caller's learning/intervention sampling RNG.
+    cuda_devices=list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+    with torch.random.fork_rng(devices=cuda_devices):
+        torch.manual_seed(281106)
+        parent,s=load(a.parent,device=device);m,h=migrate_multimode(parent,s)
     state=torch.load(a.resume/'curriculum_state.pt',map_location=device,weights_only=True)
     # Extend the existing mixed external prediction with an independently
     # supervised participant-intention role; preserve all learned roles.
@@ -149,6 +156,11 @@ def restore_course(a):
         for key in target:
             if key in ('eye_decay.weight','eye_decay.bias','motor_logscale') or key.startswith('physical_codec.'):
                 if key not in state:state[key]=target[key].clone()
+    if geometry_version<6:
+        for key in ('physical_codec.geometry','physical_codec.eta_amplitude','physical_codec.eta_cross'):
+            if key not in state:state[key]=target[key].clone()
+        # New grouping, compact coordinates and legal boundary semantics.
+        if 'physical_codec.version_counter' in state:state['physical_codec.version_counter']=state['physical_codec.version_counter']+1
     incompat=m.load_state_dict(state,strict=False)
     if set(incompat.missing_keys)!=(added-present) or incompat.unexpected_keys:
         raise ValueError(f'unexpected migration mismatch: {incompat}')
@@ -158,8 +170,8 @@ def restore_course(a):
         old_angle=h[:,:24,1,1,1].clone()
         displaced=h[:,:24,1,1,0].detach().norm().item()
         h=m.with_observation_phase(h,old_angle)
-        m.physical_migration=dict(version=5,displaced_eye_amplitude_norm=displaced,codec='alpha-relation-lattice-v1',motor_new_rows=m.brain_motor.shape[0])
-    if geometry_version>=4:m.physical_migration=dict(version=5,previous_version=geometry_version,codec='alpha-relation-lattice-v1',motor_new_rows=m.brain_motor.shape[0],displaced_eye_amplitude_norm=0.)
+        m.physical_migration=dict(version=6,displaced_eye_amplitude_norm=displaced,codec='alpha-binary-cross-lattice-v2',motor_new_rows=m.brain_motor.shape[0])
+    if geometry_version>=4:m.physical_migration=dict(version=6,previous_version=geometry_version,codec='alpha-binary-cross-lattice-v2',motor_new_rows=m.brain_motor.shape[0],displaced_eye_amplitude_norm=0.)
     for start,end,rows in ((120,280,20),(280,440,20),(440,480,5)):
         X=m.unfold_tensor(h[:,start:end],rows)
         if not bool((torch.linalg.matrix_norm(X,ord=2)<1).all()):raise ValueError('initial brain matrix outside J domain; no silent projection')
@@ -191,6 +203,18 @@ def restore_course(a):
         affected=('brain_motor','brain_risk','motor_return.','motor_logscale','physical_codec.','eye_decay.','tensor_','observation_','gaze_','feedback_gate.','future_readout.','brain_write.','brain_duration.','brain_continue.','intent_drive.','view_uncertainty.','rec.','input_O','readout_W','extra_transfer.')
         for key in list(opt.moments):
             if key.startswith(affected):opt.moments.pop(key)
+    if geometry_version<6:
+        # Preserve all compatible tensors. Moment coordinates for altered
+        # physical sensing, output boundary and feedback are no longer the
+        # same objective. Internal target, exposure and intrinsic recurrent
+        # coordinates are retained where the previous geometry permits.
+        affected=('physical_codec.','brain_motor','motor_logscale','motor_return.',
+                  'tensor_eye_input','tensor_eye_output','tensor_eye_feedback',
+                  'observation_','gaze_','position_effect.','future_readout.',
+                  'brain_risk','tensor_expression_effect','expression_effect_bias')
+        removed=[k for k in opt.moments if k.startswith(affected)]
+        for k in removed:opt.moments.pop(k)
+        m.physical_migration['v6_reset_moments']=removed
     return m,h,opt
 
 @torch.no_grad()

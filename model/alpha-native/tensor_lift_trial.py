@@ -5,7 +5,7 @@ No added interaction or parameter; no new language/eye/brain functional slot.
 from pathlib import Path
 import argparse,copy,hashlib,json,time
 import torch
-from native_runtime import PRIVATE,load
+from legacy_runtime import PRIVATE,load
 from evidence_relation import migrate_coupled_eye_brain
 from coupling_small_sample import GROUPS,true_group_loss
 from eye_brain_trial import actual

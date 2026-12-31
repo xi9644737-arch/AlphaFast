@@ -4,8 +4,8 @@ One ongoing model, each lesson scene scored before actual feedback."""
 import argparse,json,time,math
 from pathlib import Path
 import torch
-import physical_prefix_codec as wire
-from native_runtime import PRIVATE
+import physical_relation_codec as physical
+from native_runtime import PRIVATE,NativeSession
 from developmental_curriculum import restore_course,lesson,assess
 from native_joint_language_lesson import measured,public
 SEED=214826
@@ -84,55 +84,55 @@ ST=[('我渴了，想喝开水。想喝什么？','开水',('开水','水')),('�
 ('我准备睡觉了。','晚安',('晚安','好梦')),('我下次再来。','再见',('再见','拜拜'))]
 def pairs(i,s):return [v for x,y in zip(i,s) for v in [('imit',(x[0],x[1],(x[1],))),('intent',y)]]
 TRAIN=pairs(I,S);TEST=pairs(IT,ST)
-def interrupted_plan(state,ep):
-    return dict(text='',stopped=False,intervened=False,transport_valid=True,interrupted=True,
-                thoughts=0,_state=state,_decision=state,_policy=[],_trajectory=[state])
 def trial(m,h,row,sample,learn):
     kind,item=row;question,teacher,_=item
-    ep=m.observe_text(h,[question],sample=sample,budget=8)
-    plan=m.plan_expression(ep['state'],max_actions=6,compute_limit=3,sample=sample) if bool(ep['finished'][0]) else interrupted_plan(ep['state'],ep)
-    ok,reply,loss=measured(item,plan,kind)
-    # Teacher actual complete demonstration AFTER student's action, evaluator receives full external reply.
-    fb=m.receive_actual_feedback(plan,reply,sample=sample,budget=8)
-    data,mask,_=wire.target(teacher,h);n=len(data)
-    intent=None;err=int(mask.sum())
-    if not plan['interrupted']:
+    session=NativeSession(m,h,learning=learn)
+    session.offer(question)
+    ep=session.observe(sample=sample,budget=8,explore_once=sample)
+    session.propose(max_actions=6,compute_limit=3,sample=False)
+    plan,(ok,reply,loss)=session.execute_actual(lambda actual:measured(item,actual,kind))
+    fb=session.deliver_feedback(reply,sample=sample,budget=8,explore_once=sample)
+    data=m.motor_target(teacher,h);n=data.numel();err=n
+    intent=None
+    if not plan['interrupted'] and n:
         try:
             intent=m.form_expression_intent(plan['_decision'])[0]
-            sig=m.motor_signal(intent,n+1)[0]
-            err=int(((sig[:n,1:25]>0)!=data.bool())[mask].sum())
+            sig=m.motor_signal(intent,(n+physical.HARDWARE-1)//physical.HARDWARE)[0,:,physical.HARDWARE:].flatten().tanh()[:n]
+            # Physical coordinate errors, not language accuracy or raw sign.
+            q=m.physical_codec.q;magnitude=m.physical_codec.amplitude(data)
+            err=int(((sig-data).abs()>magnitude/(q-1)).sum())
         except FloatingPointError as exc:plan['numeric_fault']=str(exc)
     record=dict(kind=kind,question=question,teacher=teacher,actual=public(plan),success=ok,loss=loss,
-                bit_errors=err,bit_count=int(mask.sum()),observed=int((ep['visits']>0).sum()),
-                feedback_observed=int((fb['visits']>0).sum()) if 'visits' in fb else 0,actual_feedback=reply,
-                acquisition_finished=bool(ep['finished'][0]),numeric_fault=plan.get("numeric_fault"),observation_faults=ep.get("numeric_faults",[]),feedback_faults=fb.get("numeric_faults",[]))
+                physical_errors=err,physical_count=n,bit_errors=err,bit_count=n,observed=int((ep['visits']>0).sum()),
+                feedback_observed=int((fb['visits']>0).sum()),actual_feedback=reply,
+                acquisition_finished=bool(ep['finished'][0]),numeric_fault=plan.get('numeric_fault'),observation_faults=ep.get('numeric_faults',[]),feedback_faults=fb.get('numeric_faults',[]))
     if not learn:return record,None
     vals,lens=m.physical_text_packet([question],h);aq=m.verified_acquisition_loss(h,ep,vals,lens)
     rv,rl=m.physical_text_packet([reply],h);received=m.verified_acquisition_loss(plan['_state'],fb,rv,rl)
     record.update(physical_prior=float(aq['prior'].detach().mean()),physical_after=float(aq['terminal'].detach().mean()),
                   physical_seen=int(aq['observed']),local_gain=float(aq['information'].detach()))
-    # No hidden correct response is regressed at a zero-read state.
-    # Actual consequences remain legitimate learning on every actual action,
-    # even without perceived request details.
     available=bool(aq['observed']) and intent is not None
     actual=m.learn_actual_expression(plan,loss,prior_loss=None)
     listener=m.real_listener_loss(plan,fb,understood=ok,complete=ok)
+    # Calibrate actual selected action mode with first exploratory decision
+    # and deterministic continuation; never score an unexecuted alternative.
+    qloss=m.observation_value_loss(ep,task_loss=loss,physical_loss=float(aq['terminal'].detach().mean()))
+    actual=actual+qloss
     if available:
         demo=m.expression_demonstration_loss(plan['_decision'],teacher,intent=intent)
         coords=m.whole_demonstration_coordinates(plan['_decision'],teacher,intent=intent)
-        # Teacher's own actual physical demonstration, not student's hidden intention.
+        # Actual external teacher demonstration follows student's action;
+        # evaluate precisely the same physical port, not hidden intent labels.
         p=m.demonstration_packet(teacher,h);text,ended,valid,_=m.transduce_motor(p)
         _,_,d_loss=measured(item,dict(text=text,stopped=ended,transport_valid=valid,interrupted=False),kind)
-        teacher_branch,natural=m.motor_branch(plan['_decision'],intent,p,len(p)-1,ended)
+        teacher_branch,natural=m.motor_branch(plan['_decision'],intent,p)
         actual=actual+m.measured_expression_loss(plan['_decision'],teacher_branch,observed_loss=d_loss)
-        # Execute and measure natural no-response branch in this external teaching world.
         _,_,nloss=measured(item,dict(text='',stopped=True,transport_valid=True,interrupted=False),kind)
         actual=actual+m.measured_expression_loss(plan['_decision'],natural,observed_loss=nloss)
         record.update(demo_loss=float(demo.detach()),teacher_actual_reply=text,teacher_success=bool(d_loss==0.))
     else:demo=actual*0;coords=None
-    # New acquired conditioning and actual policy consequences are distinct.
-    return record,dict(ep=ep,fb=fb,aq=aq,receipt=received,language=actual+listener+demo,coords=coords,
-                       state=plan['_decision'],action=plan['_state'],loss=loss,teacher=teacher,demo=demo)
+    return record,dict(session=session,ep=ep,fb=fb,aq=aq,receipt=received,language=actual+listener+demo,coords=coords,
+                       state=plan['_decision'],action=plan['_state'],plan=plan,loss=loss,teacher=teacher,demo=demo,row=row)
 @torch.no_grad()
 def exam(m,h,rows):
     answers=[trial(m,h,x,False,False)[0] for x in rows];groups={}
@@ -172,19 +172,44 @@ def main(a):
             return {'acquisition':acquisition,'language':language}
         def verify():
             seen=m.verified_evidence_replay(eps)
-            # Real prior teaching outcomes only; no held-out test labels.
-            actual_demonstrations=[m.expression_demonstration_loss(x['state'].detach(),x['teacher']) for x in records if x['coords'] is not None]
-            verified_language=torch.stack(actual_demonstrations).mean() if actual_demonstrations else seen.sum()*0
-            verified_risk=torch.stack([m.measured_expression_loss(x['state'].detach(),x['action'].detach(),observed_loss=x['loss']) for x in records]).mean()
-            return torch.cat((seen,verified_language.reshape(1),verified_risk.reshape(1)))
-        step=opt.step(m,objective,verify=verify);step.update(support=support,display=display,batch=len(records))
+            demonstrations=[];risks=[];observed_q=[]
+            for x in records:
+                replayed=m.replay_actual_episode(x['ep'],reencode_candidate=True);attained=replayed['state']
+                for span in x['plan'].get('_thought_spans',[]):attained=m.think(attained,span)
+                if x['coords'] is not None:demonstrations.append(m.expression_demonstration_loss(attained,x['teacher']))
+                intent=m.form_expression_intent(attained)[0]
+                wave=x['plan'].get('_proposal_wave')
+                if wave is not None:
+                    acted,natural=m.motor_branch(attained,intent,wave)
+                    risks.append(m.measured_expression_loss(attained,acted if x['plan']['intervened'] else natural,observed_loss=x['loss']))
+                observed_q.append(m.observation_value_loss(replayed,task_loss=x['loss']))
+            zero=seen.sum()*0
+            mean=lambda rows:torch.stack(rows).mean() if rows else zero
+            return torch.cat((seen,mean(demonstrations).reshape(1),mean(risks).reshape(1),mean(observed_q).reshape(1)))
+        step=NativeSession.learn_group([x['session'] for x in records],opt,objective,verify);step.update(support=support,display=display,batch=len(records))
+        if step.get('accepted'):
+            rep_session=records[0]['session'];rep_session.optimizer=opt
+            group=[x['row'] for x in records]
+            @torch.no_grad()
+            def measure():
+                outputs=[];support=0
+                for row in group:
+                    rec,_=trial(m,h,row,False,False);outputs.append(rec)
+                    support+=int(rec['observed']>0)
+                n=len(outputs)
+                # Actual committed task loss and actual mechanical delivery
+                # failure are separate. Zero-read candidates do not claim
+                # conditional success; cost is not a fixed intervention fee.
+                return [sum(r['loss'] for r in outputs)/n,
+                        sum(not r['actual']['transport_valid'] for r in outputs)/n],support
+            step['representation']=rep_session.learn_representation(measure,seed=SEED+display)
         history.append(step);used+=int(step.get('accepted',False))
         print('display',display,'actual independent sources',actual_total,'updates accepted',used,'last',step,flush=True)
         if used>=3:break
     after=exam(m,h,TEST);pa=assess(m,h,independent_numeric)
     result=dict(stage='09 native intent language 06 unified condition acquisition',seed=SEED,independent_train=display,actual_acquired=actual_total,actual_updates=used,independent_new=len(TEST),before=before,after=after,observation_before=pb,observation_after=pa,history=history,teaching=observations,seconds=time.perf_counter()-now,passed=after['groups']['all']['correct']>=22)
     a.out.mkdir(parents=True,exist_ok=False);(a.out/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
-    for name in ('native_unified_language_lesson.py','physical_prefix_codec.py','evidence_relation.py','developmental_curriculum.py','action_coordinate_correction.py','alpha.py','native_runtime.py','check_unified_native_25.py'):(a.out/name).write_bytes(Path(__file__).with_name(name).read_bytes())
+    for name in ('native_unified_language_lesson.py','physical_relation_codec.py','evidence_relation.py','developmental_curriculum.py','action_coordinate_correction.py','alpha.py','native_runtime.py','check_unified_native_28.py'):(a.out/name).write_bytes(Path(__file__).with_name(name).read_bytes())
     torch.save(m.state_dict(),a.out/'curriculum_state.pt');torch.save(h,a.out/'curriculum_initial.pt');torch.save(opt.state_dict(),a.out/'curriculum_optimizer.pt')
     print('actual acquired',actual_total,'display',display,'updates',used,'before',before['groups'],'after',after['groups'],'numerical',pb['complete'],pa['complete'],'seconds',result['seconds'],flush=True)
 if __name__=='__main__':

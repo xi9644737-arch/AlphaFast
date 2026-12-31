@@ -114,6 +114,60 @@ class PhysicalObservationPacket:
 
 
 
+class PackedPhysicalObservationPacket(PhysicalObservationPacket):
+    """Compact storage [batch,device_frame,48], logical positions are pairs.
+
+    Only the specifically requested pairs are gathered. The returned per-lane
+    mean and ordered moment are the existing native eye's physical operands.
+    The full packed waveform is never presented to the policy.
+    """
+    lanes=24
+    def __init__(self,values,lengths,channel_valid,source_data=None):
+        self._values=values
+        self.lengths=lengths
+        self.frame_lengths=(lengths+self.lanes-1)//self.lanes
+        self.channel_valid=channel_valid.bool()
+        self.source_data=source_data
+        self.per_channel=True
+        if values.ndim!=3 or values.shape[-1]!=2*self.lanes or self.channel_valid.shape!=values.shape:
+            raise ValueError('invalid compact physical layout')
+        if bool(((lengths<0)|(self.frame_lengths>values.shape[1])).any()):
+            raise ValueError('invalid pair extent')
+        self.index=torch.arange(max(1,int(lengths.max())),device=values.device)[None,:].expand(len(values),-1)
+        self.valid=self.index<lengths[:,None]
+        self.positions=2*self.index.to(values)/(lengths[:,None]-1).clamp_min(1)-1
+    def acquire(self,center,radius,precision,active,phase=None):
+        region=((self.index-center[:,None]).abs()<=radius[:,None])&self.valid&active[:,None]
+        row,col=region.nonzero(as_tuple=True)
+        frame,lane=col//self.lanes,col%self.lanes
+        # No value in any unselected lane is read, including for a coarse
+        # observation. Bounds and lane coordinates are public physical data.
+        pairs=self._values.reshape(len(self._values),-1,self.lanes,2)[row,frame,lane]
+        if phase is not None:
+            angle=phase[row,lane]
+            u=torch.stack((angle.cos(),angle.sin()),-1)
+            pairs=(pairs*u).sum(-1,keepdim=True)*u
+        if precision.is_floating_point():step=precision[row,None]
+        else:step=self._values.new_tensor(self.precision_steps)[precision[row],None]
+        rounded=(pairs/step.clamp_min(1e-12)).round()*step
+        measured=torch.where(step>0,rounded+(pairs-pairs.detach()),pairs)
+        pos=self.positions.gather(1,center[:,None])
+        relative=(self.positions[row,col]-pos[row,0])[:,None]
+        k=row*self.lanes+lane
+        zeros=self._values.new_zeros((len(center)*self.lanes,2))
+        counts=zeros[:,0].index_add(0,k,torch.ones_like(k,dtype=zeros.dtype)).clamp_min(1)
+        mean=(zeros.index_add(0,k,measured)/counts[:,None]).reshape(len(center),-1)
+        moment=(zeros.index_add(0,k,measured*relative)/counts[:,None]).reshape(len(center),-1)
+        measured_mask=torch.zeros_like(self.channel_valid)
+        measured_mask[row,frame,2*lane]=True;measured_mask[row,frame,2*lane+1]=True
+        factor=(1/(1+4*precision)) if precision.is_floating_point() else self._values.new_tensor(self.precision_costs)[precision]
+        cost=region.sum(-1).to(zeros)*factor
+        return PhysicalObservation(mean,moment,pos,region,cost,phase,measured_mask)
+    def frame_region(self,region):
+        n=self._values.shape[1]*self.lanes
+        return torch.nn.functional.pad(region,(0,n-region.shape[1])).reshape(len(region),-1,self.lanes).any(-1)
+
+
 def action_exposure(amplitude, reference):
     a = torch.as_tensor(amplitude, dtype=reference.dtype, device=reference.device)
     if a.ndim == 0:
@@ -817,7 +871,7 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
                         physical_truncated=physical_truncated|participating
                         break
                     measurement.append(dict(**ev,active=participating,physical_mean=acquired.mean.detach(),physical_moment=acquired.ordered_moment.detach(),
-                        physical_position=acquired.position.detach(),physical_region=acquired.region.detach(),physical_phase=angle.detach(),
+                        physical_position=acquired.position.detach(),physical_region=(source.frame_region(acquired.region) if isinstance(source,PackedPhysicalObservationPacket) else acquired.region).detach(),physical_logical_region=acquired.region.detach(),physical_phase=angle.detach(),
                         physical_channel_valid=acquired.channel_valid,per_channel=source.per_channel,actual_duration=dt.detach(),
                         actual_center=center.detach(),actual_radius=radius.detach(),actual_precision=prec.detach(),
                         prior_persistent=stepstate,prior_state=evalstate if tensor_mode else stepstate,post_state=updated))
@@ -857,10 +911,10 @@ class CoupledEyeBrainAlpha(EvidenceRelationAlpha):
             other_score=(wlp_sum+think_score+looking.to(lp.dtype)*(loclp+wlp+plp+dlp)+thinking.to(lp.dtype)*dlp*int(tensor_mode))*alive
             other_logps.append(other_score);logps.append(lp*alive+other_score)
             gates.append(gate);trace.append(h)
-            actions.append(dict(measurements=measurement,mode=act,position=center,radius=radius,width=width,precision=prec,dwell=span,features=features,region=region,phase=angle,physical_cost=physical,look=looking,alive=alive,mode_logits=mode,task_Q=task_Q,observation_Q=observation_Q,mode_sampled=sample_mode,think_written=think_written,think_completed=think_completed,think_seconds=think_seconds,entropy=(ent+looking*(locent+we+pe+de))*alive))
+            actions.append(dict(working_state=evaluation,persistent_state=h,measurements=measurement,mode=act,position=center,radius=radius,width=width,precision=prec,dwell=span,features=features,region=region,phase=angle,physical_cost=physical,look=looking,alive=alive,mode_logits=mode,task_Q=task_Q,observation_Q=observation_Q,mode_sampled=sample_mode,think_written=think_written,think_completed=think_completed,think_seconds=think_seconds,entropy=(ent+looking*(locent+we+pe+de))*alive))
             finished=finished|((act==2)&alive)|physical_truncated
         states=torch.stack(trace,1) if trace else h[:,None][:,:0]
-        return dict(state=evaluation if tensor_mode else h,persistent_state=h,trace=states,actions=actions,logp=logps,cost=cost,visits=visits,finished=finished&~physical_truncated,gates=gates,physical_channel_valid=source.channel_valid,interrupted=~finished|physical_truncated,physical_truncated=physical_truncated,numeric_faults=numeric_faults,other_logp=other_logps,initial_working=initial_working,initial_persistent=initial_persistent,source_data=source.source_data,source_values=source._values.detach(),source_lengths=lengths,source_per_channel=source.per_channel,encoding_seconds=getattr(source,'encoding_seconds',0.))
+        return dict(state=evaluation if tensor_mode else h,persistent_state=h,trace=states,actions=actions,logp=logps,cost=cost,visits=visits,finished=finished&~physical_truncated,gates=gates,physical_channel_valid=source.channel_valid,interrupted=~finished|physical_truncated,physical_truncated=physical_truncated,numeric_faults=numeric_faults,other_logp=other_logps,initial_working=initial_working,initial_persistent=initial_persistent,source_data=source.source_data,source_values=source._values.detach(),source_lengths=lengths,source_per_channel=source.per_channel,source_packed=isinstance(source,PackedPhysicalObservationPacket),source_version=getattr(source,'codec_version',None),source_frame_lengths=getattr(source,'frame_lengths',lengths),encoding_seconds=getattr(source,'encoding_seconds',0.))
 
     def observe_packet(self,h,o,lengths,*,read=True):
         result=self.adaptive_observe(h,o,lengths)
@@ -1359,7 +1413,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         if the brain declined durable storage.
         """
         values=external_packet.detach();positions=torch.arange(values.shape[1],device=values.device,dtype=values.dtype)
-        valid=positions[None,:]<lengths[:,None]
+        valid=positions[None,:]<episode.get('source_frame_lengths',lengths)[:,None]
         channel_valid=episode.get("physical_channel_valid",torch.ones_like(values,dtype=torch.bool))
         physical_mask=valid[:,:,None]&channel_valid
         scale=1+(values.square()*physical_mask).sum((1,2))/physical_mask.sum((1,2)).clamp_min(1)
@@ -1417,10 +1471,16 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         x=torch.cat(vectors);rank=int(torch.linalg.matrix_rank(x-x.mean(0)))
         return dict(sources=sources,measurements=len(x),distinct_rank=rank)
 
-    def replay_actual_episode(self,episode,*,initial=None,persistent_initial=None):
+    def replay_actual_episode(self,episode,*,initial=None,persistent_initial=None,reencode_candidate=False):
         persistent=episode['initial_persistent'].detach() if persistent_initial is None else persistent_initial
         evaluation=episode['initial_working'].detach() if initial is None else initial
-        if episode.get('source_data') is not None:source=self.physical_source_packet(episode['source_data'],evaluation)
+        if reencode_candidate and episode.get('source_data') is not None:
+            # Candidate replay is a fresh physical presentation of the
+            # previous *actual* source under the candidate representation.
+            # Preserve actual measurement coordinates, not old cached H.
+            source=self.physical_source_packet(episode['source_data'],evaluation)
+            if not torch.equal(source.lengths,episode['source_lengths']):raise ValueError('changed physical extent requires actual new acquisition')
+        elif episode.get('source_packed'):source=PackedPhysicalObservationPacket(episode['source_values'],episode['source_lengths'],episode['physical_channel_valid'])
         else:source=PhysicalObservationPacket(episode['source_values'],episode['source_lengths'],episode['physical_channel_valid'],per_channel=episode['source_per_channel'])
         measurements=[];risks=[];visits=torch.zeros_like(source.index);cost=evaluation.new_zeros(len(evaluation))
         for r in episode['actions']:
@@ -1437,7 +1497,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
                 actual_angle=angle+self.observation_phase_feedback(obs)*dt[:,None]
                 mask=active.reshape(len(active),1,1,1,1)
                 predicted=ev['evaluated_state']
-                measurements.append(dict(**ev,active=active,physical_mean=acquired.mean.detach(),physical_region=acquired.region,physical_phase=angle,
+                measurements.append(dict(**ev,active=active,physical_mean=acquired.mean.detach(),physical_region=(source.frame_region(acquired.region) if isinstance(source,PackedPhysicalObservationPacket) else acquired.region),physical_logical_region=acquired.region,physical_phase=angle,
                     physical_channel_valid=acquired.channel_valid,per_channel=source.per_channel,prior_state=evaluation,post_state=updated))
                 persistent=torch.where(mask,self.with_observation_phase(updated,actual_angle),persistent)
                 evaluation=torch.where(mask,self.with_observation_phase(predicted,actual_angle),evaluation)
@@ -1452,7 +1512,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
     def verified_evidence_replay(self,episodes):
         rows=[]
         for ep in episodes:
-            replay=self.replay_actual_episode(ep)
+            replay=self.replay_actual_episode(ep,reencode_candidate=True)
             rows.extend(self.conditional_evidence_record(m) for m in replay['measurements'] if bool(m['active'].any()))
         if not rows:raise ValueError('no actually acquired evidence for finite replay')
         absolute=torch.stack([r['posterior'].mean() for r in rows]).mean()
@@ -1471,7 +1531,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         if not n:return None
         for r in self.actual_measurements(episode):
             if not bool(r['active'][index]):continue
-            reg=r['physical_region'][index]
+            reg=r.get('physical_logical_region',r['physical_region'])[index]
             for lane in range(24):
                 positions=reg.nonzero().flatten()
                 positions=positions[positions.remainder(24)==lane]
@@ -1482,12 +1542,12 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
                 delta=float(prec) if prec.is_floating_point() else PhysicalObservationPacket.precision_steps[int(prec)]
                 observations[j].append((phi,meas,delta))
         if any(not x for x in observations):return None
-        like=episode['state'];levels=(2*torch.arange(4,device=like.device,dtype=like.dtype)/3-1)
+        like=episode['state'];levels=(2*torch.arange(self.physical_codec.q,device=like.device,dtype=like.dtype)/(self.physical_codec.q-1)-1)
         x,y=torch.meshgrid(levels,levels,indexing='ij');v=torch.stack((x.flatten(),y.flatten()),-1)
         angles=self.physical_codec.angles(n,v);restored=[]
         for j,rows in enumerate(observations):
             c,s=angles[j].cos(),angles[j].sin()
-            candidates=physical.GAMMA*torch.stack((c*v[:,0]-s*v[:,1],s*v[:,0]+c*v[:,1]),-1)
+            candidates=self.physical_codec.amplitude(v)*torch.stack((c*v[:,0]-s*v[:,1],s*v[:,0]+c*v[:,1]),-1)
             allowed=torch.ones(len(v),device=like.device,dtype=torch.bool)
             for phi,meas,delta in rows:
                 u=torch.stack((phi.cos(),phi.sin()))
@@ -1495,7 +1555,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
                 allowed&=((predicted-meas).abs()<=delta/2+2e-6).all(-1)
             if int(allowed.sum())!=1:return None
             restored.append(candidates[allowed][0])
-        try:return self.physical_codec.decode(torch.stack(restored),2*n,{'format':'utf8'})
+        try:return self.physical_codec.decode(torch.stack(restored),2*n,physical.source_pack(episode['source_data'][index],like.device,self.physical_codec.m)[1])
         except (ValueError,UnicodeError):return None
 
     def brain_only_features(self,h):
@@ -1517,7 +1577,8 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
 
     def physical_source_packet(self,sources,like):
         start=time.perf_counter();values,lengths,mask=self.physical_codec.field(sources,like)
-        packet=PhysicalObservationPacket(values,lengths,mask,per_channel=True,source_data=list(sources))
+        packet=PackedPhysicalObservationPacket(values,lengths,mask,source_data=list(sources))
+        packet.codec_version=int(self.physical_codec.version_counter)
         packet.encoding_seconds=time.perf_counter()-start
         return packet
 
@@ -1562,32 +1623,40 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # are produced in parallel from J, before sending any physical data.
         cont=signal[:,:physical.HARDWARE].flatten()
         loc=signal[:,physical.HARDWARE:].flatten()
+        m=self.physical_codec.m
+        # Boundary logits live on physical complete-byte extents. The
+        # brain chooses an entire finite drive and byte extent simultaneously;
+        # no value or symbol is decoded to choose continuation.
+        nbytes=0
+        while physical.physical_length(nbytes+1,m)<=len(loc):nbytes+=1
+        if not nbytes:raise ValueError('device capacity cannot hold one physical source byte')
+        ext=[physical.physical_length(i,m) for i in range(1,nbytes+1)]
+        indices=torch.tensor([n-1 for n in ext],device=loc.device)
+        c=cont.index_select(0,indices)
         if sample:
-            present=torch.bernoulli(cont.sigmoid()).bool()
+            present=torch.bernoulli(c.sigmoid()).bool()
             scale=torch.nn.functional.softplus(self.motor_logscale)+1e-4
             dist=torch.distributions.Normal(loc,scale);raw=dist.sample()
-        else:
-            present=cont>0;raw=loc
-        present=present.clone();present[0]=True
-        ends=(~present).nonzero().flatten();n=int(ends[0]) if len(ends) else len(present)
-        ended=bool(len(ends))
+        else:present=c>0;raw=loc
+        # Conditional nonempty proposal; a stop after byte k has probability
+        # prod_{j<k}P(continue_j)*(1-P(continue_k)).
+        stops=(~present).nonzero().flatten()
+        k=int(stops[0])+1 if len(stops) else nbytes
+        ended=bool(len(stops));n=ext[k-1]
         values=raw[:n].tanh()
-        rate=1+cont[1:].sigmoid().cumprod(0).sum()
+        rate=1+c[:-1].sigmoid().cumprod(0).sum()
         score=[]
         if sample:
-            end=n+int(ended)
-            if end>1:score.append(-torch.nn.functional.binary_cross_entropy_with_logits(cont[1:end],present[1:end].to(cont),reduction='sum'))
+            score.append(-torch.nn.functional.binary_cross_entropy_with_logits(c[:k],present[:k].to(c),reduction='sum'))
             score.append(dist.log_prob(raw)[:n].sum())
-        return dict(values=values,length=n,ended=ended,meta={'format':'utf8'},version=int(self.physical_codec.version_counter)),rate,score
+        return dict(values=values,length=n,ended=ended,meta={'format':'utf8','nbits':8*k},version=int(self.physical_codec.version_counter)),rate,score
 
     def intent_potential_loss(self,*args,**kwargs):
         raise RuntimeError('Teacher success cannot be a label on private student intention')
 
     def motor_efference(self,wave):
         values=wave['values'][:int(wave['length'])]
-        n=(len(values)+physical.HARDWARE-1)//physical.HARDWARE
-        pad=torch.nn.functional.pad(values,(0,n*physical.HARDWARE-len(values)))
-        return pad.reshape(n,physical.HARDWARE)
+        return self.physical_codec.pack_pairs(values.reshape(-1,2))[0]
 
     def motor_branch(self,root,intent,wave,n=None,ended=None):
         frames=self.motor_efference(wave)
@@ -1616,11 +1685,10 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         intent,world,goal,other=self.form_expression_intent(h)
         signal=self.motor_signal(intent,slots)[0]
         wave,rate,score=self.choose_expression_packet(h,intent,signal,sample=sample)
-        txt,ended,valid,_=self.transduce_motor(wave)
         acted,baseline=self.motor_branch(h,intent,wave)
         rn=self.whole_risk(h,baseline);ra=self.whole_risk(h,acted)
         return dict(intent=intent,world=world,goal=goal,other=other,signal=signal,
-                    text=txt,ended=ended,valid=valid,wave=wave,acted=acted,baseline=baseline,
+                    ended=bool(wave['ended']),wave=wave,acted=acted,baseline=baseline,
                     natural_risk=rn,action_risk=ra,rate=rate,proposal_score=score)
 
     def prospective_action_state(self,h,action_directions):
@@ -1635,19 +1703,26 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         if not L:return intent.sum()*0
         # Empty action is trained by real intervention results, not by
         # forcing a physically empty conditional nonempty proposal.
-        slots=(L+1+physical.HARDWARE-1)//physical.HARDWARE
+        slots=(L+physical.HARDWARE-1)//physical.HARDWARE
         z=self.motor_signal(intent,slots)[0]
         cont=z[:,:physical.HARDWARE].flatten();out=z[:,physical.HARDWARE:].flatten().tanh()
-        boundary=torch.nn.functional.softplus(-cont[1:L]).sum()+torch.nn.functional.softplus(cont[L])
+        nbytes=len(text.encode('utf8'));m=self.physical_codec.m
+        edge=torch.tensor([physical.physical_length(i,m)-1 for i in range(1,nbytes+1)],device=h.device)
+        c=cont.index_select(0,edge)
+        boundary=torch.nn.functional.softplus(-c[:-1]).sum()+torch.nn.functional.softplus(c[-1])
         return boundary+(out[:L]-data).square().mean()
 
     def whole_demonstration_coordinates(self,h,text,*,intent=None):
         if intent is None:intent=self.form_expression_intent(h)[0]
         data=self.motor_target(text,h);L=data.numel()
-        slots=max(1,(L+1+physical.HARDWARE-1)//physical.HARDWARE)
+        slots=max(1,(L+physical.HARDWARE-1)//physical.HARDWARE)
         z=self.motor_signal(intent,slots)[0]
         c=z[:,:physical.HARDWARE].flatten();v=z[:,physical.HARDWARE:].flatten().tanh()
-        return dict(data=v[:L],target=data,rate=1+c[1:].sigmoid().cumprod(0).sum(),length=L)
+        m=self.physical_codec.m;nbytes=0
+        while physical.physical_length(nbytes+1,m)<=len(c):nbytes+=1
+        edge=torch.tensor([physical.physical_length(i,m)-1 for i in range(1,nbytes+1)],device=h.device)
+        boundary=c.index_select(0,edge)
+        return dict(data=v[:L],target=data,rate=1+boundary[:-1].sigmoid().cumprod(0).sum(),length=L)
 
     @staticmethod
     def joint_distinction_loss(records):
@@ -1836,7 +1911,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         if actual.shape!=result['prediction'].shape:raise ValueError('incompatible physical outcome')
         return (result['prediction']-actual.detach()).square().mean()
 
-    def plan_expression(self,h,*,max_actions,compute_limit=16,sample=False,persistent=None):
+    def plan_expression(self,h,*,max_actions,compute_limit=16,sample=False,persistent=None,defer_execution=False):
         if len(h)!=1 or max_actions<1 or compute_limit<0:raise ValueError('invalid physical resource limit')
         durable=h if persistent is None else persistent
         h,steps,wants_think,policy,clock,thought_states=self.deliberate(h,compute_limit=compute_limit,sample=sample)
@@ -1856,7 +1931,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
             policy.extend(c['proposal_score'])
             policy.append(torch.nn.functional.logsigmoid((gain if executes else -gain)/(1+gain.detach().square()).sqrt()))
         wave=c['wave'];state=c['acted'] if executes else c['baseline']
-        text=c['text'] if executes else '';finished=c['ended'] if executes else True
+        text='';finished=c['ended'] if executes else True
         # Actual action creates a working state; its persistent storage
         # is itself a decision, not automatic promotion of earlier temporary info.
         msg=self.motor_return(self.motor_efference(wave)[0:1]) if executes and len(self.motor_efference(wave)) else h.new_zeros(1,48)
@@ -1866,15 +1941,30 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         durable=torch.where(write.reshape(1,1,1,1,1),state,durable)
         response=self.communicative_effect(state).sigmoid()[0]
         effect=self.predict_actual_action_outcome(state,c['baseline']) if executes else torch.zeros_like(c['world'])
-        return dict(ids=[],physical_length=wave['length'] if executes else 0,text=text,stopped=finished,intervened=executes,
+        plan=dict(ids=[],physical_length=wave['length'] if executes else 0,text=text,stopped=finished,intervened=executes,
                     understood_forecast=float(response[0].detach()),complete_forecast=float(response[1].detach()),
-                    transport_valid=c['valid'] if executes else True,interrupted=bool(executes and not finished),
+                    transport_valid=None if executes else True,interrupted=bool(executes and not finished),
                     world=c['world'][0].detach().tolist(),goal=c['goal'][0].detach().tolist(),participant=c['other'][0].detach().tolist(),
                     forecast=(c['world']+effect)[0].detach().tolist(),natural_risk=float(c['natural_risk'].detach()),
                     action_risk=float(c['action_risk'].detach()),thoughts=steps,score=float(gain.detach()),
                     extent=float(c['rate'].detach()),persistent_write=bool(write),
                     _state=state,_persistent=durable,_decision=h,_policy=policy,_clock=clock,_trajectory=thought_states,
                     _proposal_wave=wave,_intent=c['intent'],_natural_state=c['baseline'],_proposed_state=c['acted'],_thought_spans=list(self.last_thought_spans))
+        return plan if defer_execution else self.execute_expression(plan)
+
+    def execute_expression(self,plan):
+        """Commit the one selected physical action. No language search or
+        probabilistic decoding occurs in this deterministic physical port."""
+        if plan.get('_executed'):raise ValueError('physical action already executed')
+        result=dict(plan)
+        if result.get('intervened'):
+            text,ended,valid,wave=self.transduce_motor(result['_proposal_wave'])
+            result.update(text=text,stopped=ended,transport_valid=valid,interrupted=not ended,_actual_wave=wave)
+        else:
+            result['_actual_wave']=None
+        result['_executed']=True
+        return result
+
 
     def propose_continuous_action(self,h):
         """One unlabelled native physical action direction, not a teacher's

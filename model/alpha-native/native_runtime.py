@@ -1,337 +1,217 @@
-"""Load a native checkpoint and decode independent observations from one saved state."""
-
-import argparse
-import hashlib
-import json
+"""One native event-session runtime for the current 480-position relation field.
+Historical scalar/character replay is explicit via legacy_runtime, never an
+automatic fallback. A session owns both working and persistent state.
+"""
+from dataclasses import dataclass
 from pathlib import Path
-
+from types import SimpleNamespace
+import argparse,hashlib,json
 import torch
-from torch.nn.utils.rnn import pad_sequence
+from evidence_relation import MultimodeCoupledAlpha,PhysicalObservationPacket,PackedPhysicalObservationPacket
+from legacy_runtime import PRIVATE,MIX,read_json,digest,load as load_historical
 
-from actual_decision import prefix_legal
-from evidence_relation import EvidenceRelationAlpha
+@dataclass(frozen=True)
+class NativeEvent:
+    kind: str
+    external_time: int
+    internal_time: float
+    codec_version: int
+    working: torch.Tensor
+    persistent: torch.Tensor
+    data: dict
 
-PRIVATE = Path(__file__).resolve().parents[2] / "private"
-MIX = (
-    "eye_mix",
-    "residual_transport_strength",
-    "endpoint_transport_mix",
-    "endpoint_innovation_mix",
-    "curvature_transport_mix",
-    "closed_exposure_mix",
-)
-
-
-def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))
-
-
-def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def load(root=PRIVATE, device="cpu", reference=None):
-    cfg = read_json(root / "current.json")
-    if cfg["model"] != "EvidenceRelationAlpha":
-        raise ValueError("unexpected model")
-    for key in ("model", "symbols", "context"):
-        path = root / cfg[key + "_file"]
-        expected = cfg.get(key + "_sha256")
-        if expected and digest(path) != expected.lower():
-            raise ValueError(f"{key} checksum mismatch")
-    model = EvidenceRelationAlpha(
-        read_json(root / cfg["symbols_file"]),
-        cfg["rel_m"],
-        reference if reference is not None else cfg["normalization_reference_m"],
-        condition_rank=cfg.get("condition_rank", 0),
-        active_io=cfg.get("active_io", False),
-    )
-    model.load_state_dict(
-        torch.load(root / cfg["model_file"], map_location="cpu", weights_only=True)
-    )
-    for name in MIX:
-        setattr(model, name, cfg[name])
-    state = torch.tensor(read_json(root / cfg["context_file"])["state"], dtype=model.code.dtype)
-    if (
-        state.shape != (1, cfg["state_dim"])
-        or model.d != cfg["state_dim"]
-        or not state.isfinite().all()
-    ):
-        raise ValueError("invalid context")
-    if any(not p.isfinite().all() for p in model.state_dict().values()):
-        raise ValueError("non-finite checkpoint")
-    return model.to(device).eval(), state.to(device)
-
-
-def migrate_active_interface(parent, *, condition_rank=None):
-    """One candidate of the same native field. Parent tensors remain intact."""
-    rank = parent.condition_rank if condition_rank is None else condition_rank
-    model = EvidenceRelationAlpha(parent.symbols, parent.rel_m, parent.normalization_reference_m,
-                                  condition_rank=rank,active_io=True).to(parent.code)
-    source=parent.state_dict()
-    target=model.state_dict()
-    with torch.no_grad():
-        for key,tensor in source.items():
-            if key not in target or target[key].shape != tensor.shape:
-                raise ValueError(f"incompatible parent coordinate: {key}")
-            target[key].copy_(tensor)
-        model.load_state_dict(target)
-    for name in MIX:
-        setattr(model, name, getattr(parent, name))
-    return model
-
-
-def _select(logits, legal, sample):
-    if not any(legal):
-        raise ValueError('no available physical actions')
-    mask=torch.tensor(legal,device=logits.device, dtype=torch.bool)
-    dist=torch.distributions.Categorical(logits=logits.masked_fill(~mask, -torch.inf))
-    chosen=dist.sample() if sample else dist.logits.argmax(-1)
-    return int(chosen.item()), dist.log_prob(chosen)
-
-
-def autonomous_episode(model, state, packet, *, sample=False, offer_text=False, safety_limit=128):
-    """Single native field. The physical action readout, not the outer loop,
-    chooses when/where/how to look, write, think, speak, finish.
-
-    The safety_limit is a hardware bound, not an answer length or a prescribed
-    compute depth. The controller cannot access the external future result.
+class NativeSession:
+    """The sole active boundary for real source, thought, physical action,
+    feedback and learning. Native mathematical operators remain on the model.
+    Sessions do not fork weights or infer unselected external information.
     """
-    if hasattr(model,'form_expression_intent'):
-        if isinstance(packet,str):
-            evidence=model.observe_text(state,[packet],sample=sample,budget=safety_limit)
+    def __init__(self,model,working,*,persistent=None,optimizer=None,learning=False):
+        if not isinstance(model,MultimodeCoupledAlpha) or working.ndim!=5 or working.shape[1:]!=(480,2,2,2):
+            raise TypeError('current runtime requires exactly one 480-position native tensor field')
+        self.model=model;self.working=working
+        self.persistent=working if persistent is None else persistent
+        self.optimizer=optimizer;self.learning=bool(learning)
+        self.external_time=0;self.internal_time=0.
+        self.events=[];self.source=None;self.acquisition=None;self.pending=None;self.last_action=None
+        self._record('SESSION_BEGIN')
+    def _record(self,kind,**data):
+        self.events.append(NativeEvent(kind,self.external_time,self.internal_time,
+                           int(self.model.physical_codec.version_counter),self.working,self.persistent,data))
+    def offer(self,source):
+        # External source exists only behind the physical acquisition boundary.
+        packet=self.model.physical_source_packet([source],self.working)
+        return self.offer_packet(packet,packet.lengths,source_kind='raw')
+    def offer_packet(self,packet,lengths,*,source_kind='physical'):
+        if self.pending is not None:raise RuntimeError('execute or cancel pending action before new external information')
+        if not isinstance(packet,PhysicalObservationPacket):packet=PhysicalObservationPacket(packet,lengths)
+        if len(packet.lengths)!=len(self.working):raise ValueError('one external source per independent state')
+        self.source=packet;self.acquisition=None;self.external_time+=1
+        self._record('INPUT_AVAILABLE',lengths=packet.lengths.detach().clone(),source_kind=source_kind,
+                     encoding_seconds=getattr(packet,'encoding_seconds',0.))
+        return self
+    def observe(self,*,sample=False,budget=None,explore_once=False,demonstration=None):
+        if self.source is None:raise RuntimeError('no actual external input available')
+        ep=self.model.adaptive_observe(self.working,self.source,self.source.lengths,
+              sample=sample,budget=budget,explore_once=explore_once,persistent=self.persistent,demonstration=demonstration)
+        self.working=ep['state'];self.persistent=ep['persistent_state'];self.acquisition=ep
+        # Store actual event trajectory (including actual sampled choices and
+        # physical measurement records); no independent inference simulation.
+        for row in ep['actions']:
+            for measurement in row.get('measurements',[]):
+                self.internal_time+=float((measurement['actual_duration']*measurement['active']).sum().detach())
+                self.events.append(NativeEvent('MEASURED',self.external_time,self.internal_time,int(self.model.physical_codec.version_counter),
+                    measurement['evaluated_state'],measurement['post_state'],measurement))
+            if bool(row['think_completed'].any()):
+                self.internal_time+=float((row['dwell']*row['think_completed']).sum().detach())
+                self.events.append(NativeEvent('THINK',self.external_time,self.internal_time,int(self.model.physical_codec.version_counter),row['working_state'],row['persistent_state'],dict(decision=row)))
+            self.events.append(NativeEvent('OBSERVATION_DECISION',self.external_time,self.internal_time,int(self.model.physical_codec.version_counter),row['working_state'],row['persistent_state'],dict(decision=row)))
+        self._record('ACQUISITION_COMPLETE' if bool(ep['finished'].all()) else 'RESOURCE_INTERRUPTED',episode=ep)
+        return ep
+    def propose(self,*,max_actions=40,compute_limit=16,sample=False):
+        if self.pending is not None:raise RuntimeError('pending action exists')
+        if self.acquisition is not None and not bool(self.acquisition['finished'].all()):
+            h=self.working
+            self.pending=dict(text='',stopped=False,intervened=False,transport_valid=True,interrupted=True,
+                  thoughts=0,_state=h,_persistent=self.persistent,_decision=h,_policy=[],_trajectory=[h],_proposal_wave=None)
         else:
-            lengths=torch.full((len(packet),),packet.shape[1],device=state.device,dtype=torch.long)
-            evidence=model.adaptive_observe(state,packet,lengths,sample=sample,budget=safety_limit)
-        if not bool(evidence['finished'][0]):
-            return dict(answer='',finished=False,ids=[],trace=evidence['actions'],state=evidence['state'],interrupted=True)
-        plan=model.plan_expression(evidence['state'],max_actions=safety_limit,compute_limit=safety_limit,sample=sample,persistent=evidence.get('persistent_state')) if offer_text else None
-        return dict(answer=plan['text'] if plan else '',finished=plan['stopped'] if plan else True,ids=plan['ids'] if plan else [],
-                    trace=evidence['actions'],state=plan['_state'] if plan else evidence['state'],interrupted=plan['interrupted'] if plan else False)
-    if packet.shape[0]!=1 or state.shape[0]!=1 or packet.ndim!=3:
-        raise ValueError('one independently observed environment per episode')
-    n=packet.shape[1];eyes={};committed={};pending=set();observed=set();eye=None
-    output=[];trace=[];logp=[];prediction_losses=[];finished=False
-    for _ in range(safety_limit):
-        logits, address, amp=model.physical_control(state,eye,packet_length=n,pending=bool(pending))
-        novel=[i for i in range(n) if i not in observed]
-        legal=[bool(novel),bool(novel),bool(pending),True,offer_text,True]
-        if offer_text:
-            legal_ids,complete=prefix_legal(model,output)
-            legal[5]=complete
-        action,lp=_select(logits[0],legal,sample)
-        logp.append(lp); row={'mode':action}
-        if action in (0,1,2):
-            allowed=novel if action in (0,1) else sorted(pending)
-            locations=torch.tensor(allowed,device=state.device,dtype=state.dtype)/max(n-1,1)
-            # Continuous physical coordinate produces a differentiable location
-            # distribution over available addresses (never over semantic slots).
-            scores=-8*(locations-address[0]).square()
-            pick,lp=_select(scores,[True]*len(allowed),sample)
-            i=allowed[pick];logp.append(lp);row['address']=i
-            if action in (0,1):
-                if i not in eyes:
-                    eyes[i]=model.begin_observation(state,i,prior=eye)
-                eye=eyes[i]
-                eye,evidence=(model.observe_direction(state,packet,eye) if action==0
-                              else model.observe_full(state,packet,eye))
-                eyes[i]=eye;pending.add(i)
-                prediction_losses.append(model.prediction_loss(evidence))
-                if action==1 or eye.count>=model.m+model.k:
-                    observed.add(i)
-                row['measurement_error']=float(evidence.innovation.detach().square().mean())
-            else:
-                eye=eyes[i];previous=committed.get(i,torch.zeros_like(eye.known))
-                content=eye.known-previous
-                addressed=model.addressed_observation(content,i,n)
-                state=model.write_observation(state,addressed,amp)
-                committed[i]=eye.known;pending.remove(i);row['amplitude']=float(amp.detach())
-        elif action==3:
-            state=model.think(state,amp);row['amplitude']=float(amp.detach())
-        elif action==4:
-            z=model.read(state)[0]
-            valid=[int(i) in legal_ids and int(i)!=0 for i in range(model.vocab_size)]
-            k,lp=_select(z,valid,sample);logp.append(lp);output.append(k);row['emitted']=k
-            # Self-generated information becomes *available* to the eye at
-            # a new physical address. Only a later selected write uses it.
-            token=torch.tensor([[k]],device=state.device)
-            own=model.direction(token)+model.action_delta
-            packet=torch.cat((packet,own),1);n=packet.shape[1]
-            row['self_observation_address']=n-1
-        else:
-            finished=True;trace.append(row);break
-        trace.append(row)
-    forecast=model.predict_observation(state)
-    return {'state':state,'prediction':forecast,'trace':trace,'logp':logp,
-            'prediction_losses':prediction_losses,'finished':finished,'ids':output,
-            'answer':model.decode_bytes(output).decode('utf8','replace') if offer_text else None}
+            self.pending=self.model.plan_expression(self.working,max_actions=max_actions,compute_limit=compute_limit,sample=sample,
+                                                   persistent=self.persistent,defer_execution=True)
+            self.internal_time+=sum(float(torch.as_tensor(x).detach().sum()) for x in self.pending.get('_thought_spans',[]))
+        self._record('PROPOSE',plan=self.pending)
+        return self.pending
+    def execute_actual(self,environment=None):
+        if self.pending is None:raise RuntimeError('no pending whole physical action')
+        proposal=self.pending;self.pending=None
+        actual=self.model.execute_expression(proposal)
+        self.working=actual['_state'];self.persistent=actual['_persistent'];self.last_action=actual
+        self.external_time+=int(actual['intervened'])
+        self._record('EXECUTE' if actual['intervened'] else ('RESOURCE_INTERRUPTED' if actual['interrupted'] else 'NO_INTERVENTION'),
+                     plan=actual,physical_wave=actual.get('_actual_wave'))
+        result=None
+        if environment is not None:
+            result=environment(actual) # only now the real environment sees the action
+            self._record('RESULT',result=result)
+        self._record('COMMIT',written=actual.get('persistent_write',False))
+        return actual,result
+    def offer_own_action(self):
+        """Optional real self-observation: the same packed physical signal,
+        no reconstructed text. Only an actual emitted wave is available."""
+        if self.last_action is None or self.last_action.get('_actual_wave') is None:
+            raise RuntimeError('no actual physical output to observe')
+        wave=self.last_action['_actual_wave']
+        values,valid=self.model.physical_codec.pack_pairs(wave['values'][:wave['length']])
+        lengths=torch.tensor([wave['length']//2],device=values.device,dtype=torch.long)
+        packet=PackedPhysicalObservationPacket(values[None],lengths,valid[None])
+        packet.codec_version=wave['version']
+        return self.offer_packet(packet,lengths,source_kind='actual_self_wave')
+    def deliver_feedback(self,source,*,sample=False,budget=None,explore_once=False):
+        if self.last_action is None:raise RuntimeError('feedback requires the actual originating action')
+        self._record('REPLY',source_available=source is not None)
+        # Empty reply is still a genuine external event, not an imaginary loss.
+        self.offer('' if source is None else source)
+        return self.observe(sample=sample,budget=budget,explore_once=explore_once)
+    def learn(self,objective,verify):
+        if not self.learning or self.optimizer is None:raise RuntimeError('this session has no authorized learning transaction')
+        if not any(e.kind=='RESULT' for e in self.events):raise RuntimeError('learning needs a real observed external outcome')
+        result=self.optimizer.step(self.model,objective,verify=verify)
+        self._record('LEARN',result=result)
+        return result
+    @staticmethod
+    def learn_group(sessions,optimizer,objective,verify):
+        if not sessions:raise ValueError('empty actual learning group')
+        model=sessions[0].model
+        if any(x.model is not model or not x.learning or not any(e.kind=='RESULT' for e in x.events) for x in sessions):
+            raise ValueError('one native model and genuine actual outcomes required')
+        result=optimizer.step(model,objective,verify=verify)
+        for session in sessions:session._record('LEARN',result=result)
+        return result
+    def learn_representation(self,measure,*,sigma=.75,seed=214827):
+        if not self.learning or self.optimizer is None or not any(e.kind=='RESULT' for e in self.events):
+            raise RuntimeError('representation learning needs actual verified outcomes')
+        result=self.optimizer.step_representation(self.model,measure,sigma=sigma,seed=seed)
+        self._record('LEARN_REPRESENTATION',result=result)
+        return result
 
+    def learn_geometry(self,measure,proposals):
+        if not self.learning or self.optimizer is None or not any(e.kind=='RESULT' for e in self.events):
+            raise RuntimeError('geometry learning needs actual verified outcomes')
+        result=self.optimizer.step_geometry(self.model,measure,proposals)
+        self._record('LEARN_GEOMETRY',result=result)
+        return result
 
-def true_outcome_loss(episode, actual, *, verified_reward=None):
-    """Only called after the external outcome is independently revealed.
-
-    Supervised real predicted-state error and policy learning use separate
-    values. The policy gains from good actual outcomes, never from surprise.
+def select_active(manifest,resume,historical_migration_parent):
+    """Atomic, explicit publication of a single research checkpoint pointer.
+    The formal historical model and all checkpoint bytes are preserved.
+    Call only after actual checkpoint/migration verification.
     """
-    prediction=episode['prediction']
-    if prediction.shape != actual.shape:
-        raise ValueError('actual consequence and prediction do not match')
-    future=(prediction-actual.detach()).square().mean()
-    local=(torch.stack(episode['prediction_losses']).mean() if episode['prediction_losses'] else future.new_zeros(()))
-    reward=-future.detach() if verified_reward is None else torch.as_tensor(verified_reward,dtype=future.dtype,device=future.device)
-    if not episode['finished']:
-        reward=reward-1
-    policy=-reward*torch.stack(episode['logp']).mean() if episode['logp'] else future.new_zeros(())
-    return future+local+policy, dict(future=float(future.detach()),observation=float(local.detach()),reward=float(reward.detach()))
+    path=Path(manifest);resume=Path(resume).resolve();parent=Path(historical_migration_parent).resolve()
+    names=('curriculum_state.pt','curriculum_initial.pt','curriculum_optimizer.pt')
+    cfg=dict(runtime='native-event-v28',selection='continuous_research',resume=str(resume),
+             historical_migration_parent=str(parent),sha256={n:digest(resume/n) for n in names})
+    path.parent.mkdir(parents=True,exist_ok=True)
+    tmp=path.with_name(path.name+'.tmp');tmp.write_text(json.dumps(cfg,ensure_ascii=False,indent=2),encoding='utf8')
+    tmp.replace(path)
+    return cfg
 
+def load_active(manifest,device=None):
+    """Explicit unique active checkpoint. Never silently selects historical 435."""
+    from developmental_curriculum import restore_course
+    p=Path(manifest);cfg=read_json(p)
+    if cfg.get('runtime')!='native-event-v28' or cfg.get('selection')!='continuous_research':
+        raise ValueError('need current native event manifest')
+    resume=Path(cfg['resume']);parent=Path(cfg['historical_migration_parent'])
+    for name,expected in cfg['sha256'].items():
+        if digest(resume/name)!=expected:raise ValueError('active checkpoint checksum mismatch: '+name)
+    m,h,opt=restore_course(SimpleNamespace(parent=parent,resume=resume))
+    if device is not None:m=m.to(device);h=h.to(device)
+    m.eval()
+    return m,h,opt
 
-def receive_ordered(model, ids):
-    """Capture a full input; no brain step is taken by this interface."""
-    return model.receive(ids)
+def load(root=PRIVATE,device=None,reference=None):
+    if reference is not None:raise ValueError('use legacy_runtime for historical replay')
+    manifest=Path(root)
+    if manifest.is_dir():manifest=manifest/'runtime_current.json'
+    m,h,_=load_active(manifest,device)
+    return m,h
 
-
-def evolve_observation(model, state, packet, decisions):
-    """Execute a variable-length sequence chosen by a caller or learned policy.
-
-    Decisions are physical observation addresses, directed probes, writes or
-    internal ticks. Observation and emission never implicitly advance state.
-    """
-    eye = None
-    evidence = None
-    for command in decisions:
-        action = command['action']
-        if action == 'look':
-            position = command['position']
-            if eye is None or eye.index != position:
-                eye = model.begin_observation(state, position, prior=eye)
-            if command.get('full', False):
-                eye, evidence = model.observe_full(state, packet, eye)
-            else:
-                eye, evidence = model.observe_direction(state, packet, eye, command.get('direction'))
-        elif action == 'write':
-            if evidence is None:
-                raise ValueError('write requires real observed evidence')
-            amount = command.get('amplitude')
-            if amount is None:
-                amount = model.proposed_amplitude(state, eye, evidence)
-            state = model.write_observation(state, evidence.effective, amount)
-            evidence = None  # a repeated read is not a repeated write
-        elif action == 'think':
-            state = model.think(state, command.get('amplitude', 1.))
-        elif action == 'stop':
-            break
-        else:
-            raise ValueError('unknown native action')
-    return state, eye, model.read(state)
-
+def autonomous_episode(model,state,packet,*,sample=False,offer_text=False,safety_limit=128):
+    session=NativeSession(model,state)
+    if isinstance(packet,str):session.offer(packet)
+    elif isinstance(packet,PhysicalObservationPacket):session.offer_packet(packet,packet.lengths)
+    else:session.offer_packet(packet,torch.full((len(packet),),packet.shape[1],device=state.device,dtype=torch.long))
+    ep=session.observe(sample=sample,budget=safety_limit,explore_once=sample)
+    plan=None
+    if offer_text:
+        session.propose(max_actions=safety_limit,compute_limit=safety_limit,sample=sample)
+        plan,_=session.execute_actual()
+    return dict(answer=plan['text'] if plan else '',finished=plan['stopped'] if plan else bool(ep['finished'].all()),
+                ids=[],trace=ep['actions'],state=session.working,persistent_state=session.persistent,
+                interrupted=plan['interrupted'] if plan else bool(ep['interrupted'].any()),_session=session,_plan=plan)
 
 @torch.inference_mode()
 def express_from_state(model,h,ready,*,limit=40,return_state=False,persistent=None):
-    """Actual brain expression from attained state; no semantic input to mouth."""
-    if hasattr(model,'plan_expression'):
-        result=[];attained=[]
-        for i,available in enumerate(ready):
-            if not available:
-                result.append(dict(answer='',stopped=False,ids=[],acquisition_finished=False,interrupted=True))
-                attained.append(h[i:i+1]);continue
-            plan=model.plan_expression(h[i:i+1],max_actions=limit,persistent=None if persistent is None else persistent[i:i+1])
-            acted=plan.pop('_state');plan={k:v for k,v in plan.items() if not k.startswith('_')}
-            answer=plan.pop('text')
-            result.append(dict(**plan,answer=answer,acquisition_finished=True))
-            attained.append(acted)
-        return (result,torch.cat(attained,0)) if return_state else result
-    # Historical non-multimode implementations remain readable.
-    # Resource exhaustion is not a brain decision to start speaking.
-    # Only a brain-selected transition out of observation offers speech.
-    outputs=[[] for _ in range(h.shape[0])];stopped=[False]*h.shape[0]
-    for _ in range(limit):
-        z=model.read(h)
-        events=[0]*len(outputs);active=[];options=[]
-        for i,prefix in enumerate(outputs):
-            if stopped[i] or not ready[i]:continue
-            legal,complete=prefix_legal(model,prefix)
-            # All physically legal outgoing events compete, grouped only
-            # for actual parallel evaluation of independent previews.
-            active.append(i)
-            options.append(list(dict.fromkeys([int(k) for k in legal if k!=0]+([0] if complete else []))))
-        if active:
-            indices=torch.tensor(active,device=h.device)
-            chosen=model.choose_expression_batch(h.index_select(0,indices),options,z.index_select(0,indices).log_softmax(-1))
-            for i,k in zip(active,chosen):
-                events[i]=k
-                if k==0:stopped[i]=True
-                else:outputs[i].append(k)
-        if all(done or not avail for done,avail in zip(stopped,ready)):break
-        t=torch.tensor(events,device=h.device);nxt=model.observe_single(h,model.direction(t)+model.action_delta)
-        h=torch.where((t!=0).reshape(h.shape[0], *([1]*(h.ndim-1))),nxt,h)
-    return [dict(answer=model.decode_bytes(x).decode('utf8','replace'),stopped=done,ids=x,acquisition_finished=avail) for x,done,avail in zip(outputs,stopped,ready)]
-
+    rows=[];states=[]
+    for i,available in enumerate(ready):
+        session=NativeSession(model,h[i:i+1],persistent=None if persistent is None else persistent[i:i+1])
+        if available:
+            session.propose(max_actions=limit);plan,_=session.execute_actual()
+            rows.append(dict(answer=plan['text'],acquisition_finished=True,**{k:v for k,v in plan.items() if not k.startswith('_') and k!='text'},_session=session,_plan=plan))
+        else:rows.append(dict(answer='',stopped=False,interrupted=True,acquisition_finished=False,_session=session))
+        states.append(session.working)
+    return (rows,torch.cat(states,0)) if return_state else rows
 
 @torch.inference_mode()
-def respond(model, state, questions, limit=40):
-    if not questions or limit < 1:
-        raise ValueError("need questions and positive generation limit")
-    if model.active_io and not hasattr(model,'form_expression_intent'):
-        result=[]
-        for text in questions:
-            ids=torch.tensor([model.encode(text)],device=state.device,dtype=torch.long)
-            packet=model.receive(ids)
-            episode=autonomous_episode(model,state,packet,offer_text=True,safety_limit=limit*8)
-            result.append(dict(answer=episode['answer'],stopped=episode['finished'],ids=episode['ids'],actions=len(episode['trace'])))
-        return result
+def respond(model,state,questions,limit=40):
+    if not questions or limit<1:raise ValueError('need actual independent questions and positive limit')
+    result=[]
+    for question in questions:
+        session=NativeSession(model,state);session.offer(question);ep=session.observe(budget=limit*8)
+        session.propose(max_actions=limit,compute_limit=limit);plan,_=session.execute_actual()
+        result.append(dict(answer=plan['text'],acquisition_finished=bool(ep['finished'][0]),**{k:v for k,v in plan.items() if not k.startswith('_') and k!='text'},_session=session,_plan=plan))
+    return result
 
-    if hasattr(model,'form_expression_intent'):
-        h=state.expand(len(questions),*state.shape[1:])
-        acquisition=model.observe_text(h,questions)
-        return express_from_state(model,acquisition['state'],acquisition['finished'].tolist(),limit=limit,persistent=acquisition.get('persistent_state'))
-    seq = [torch.tensor(model.encode(q), dtype=torch.long) for q in questions]
-    lengths = torch.tensor(list(map(len, seq)), device=state.device)
-    ids = pad_sequence(seq, batch_first=True).to(state.device)
-    h = state.expand(len(seq), *state.shape[1:])
-    _,h,_=model.advance_directions(model.direction(ids),lengths,h,read=False)
-    outputs = [[] for _ in seq]
-    stopped = [False] * len(seq)
-    full, _ = prefix_legal(model, [])
-    for _ in range(limit):
-        z = model.read(h).cpu()
-        if not z.isfinite().all():
-            raise FloatingPointError("non-finite output")
-        stop = (z.softmax(-1)[:, 0] >= 0.5).tolist()
-        best = z[:, full].argmax(-1).tolist()
-        events = []
-        for i, prefix in enumerate(outputs):
-            k = 0
-            if not stopped[i]:
-                legal, complete = (
-                    (full, True)
-                    if not prefix or prefix[-1] < 128 or prefix[-1] >= 256
-                    else prefix_legal(model, prefix)
-                )
-                stopped[i] = complete and stop[i]
-                if not stopped[i]:
-                    k = full[best[i]] if complete else legal[int(z[i, legal].argmax())]
-                    prefix.append(k)
-            events.append(k)
-        if all(stopped):
-            break
-        t = torch.tensor(events, device=h.device)
-        event = model.direction(t) + model.action_delta
-        nxt = model.observe_single(h,event) if hasattr(model,"observe_single") else model.advance(h,event)
-        h = torch.where((t != 0).reshape(h.shape[0], *([1]*(h.ndim-1))), nxt, h)
-    return [
-        dict(answer=model.decode_bytes(s).decode("utf8", "replace"), stopped=b, ids=s)
-        for s, b in zip(outputs, stopped)
-    ]
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("questions", nargs="+")
-    parser.add_argument(
-        "--reference", type=int, help="explicit normalization override for historical replay"
-    )
-    parser.add_argument("--root", type=Path, default=PRIVATE)
-    args = parser.parse_args()
-    torch.set_num_threads(1)
-    for row in respond(*load(args.root, reference=args.reference), args.questions):
-        print(json.dumps(row, ensure_ascii=False))
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('questions',nargs='+');p.add_argument('--manifest',type=Path,default=PRIVATE/'runtime_current.json')
+    a=p.parse_args();torch.set_num_threads(1)
+    m,h,_=load_active(a.manifest)
+    for row in respond(m,h,a.questions):print(json.dumps({k:v for k,v in row.items() if not k.startswith('_')},ensure_ascii=False))

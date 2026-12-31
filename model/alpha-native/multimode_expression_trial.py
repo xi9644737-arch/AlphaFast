@@ -5,7 +5,7 @@ active observation path, one eye/brain field, deterministic external codec.
 import argparse,copy,hashlib,json,time
 from pathlib import Path
 import torch
-from native_runtime import PRIVATE,load
+from legacy_runtime import PRIVATE,load
 from evidence_relation import migrate_coupled_eye_brain,migrate_multimode
 from action_coordinate_correction import MultimodeGradientOptimizer
 from coupling_small_sample import GROUPS,question_states

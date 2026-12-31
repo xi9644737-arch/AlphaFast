@@ -6,7 +6,7 @@ import argparse,copy,hashlib,json,time,importlib.util,sys
 from pathlib import Path
 import torch
 from evidence_relation import migrate_multimode
-from native_runtime import load,PRIVATE
+from legacy_runtime import load,PRIVATE
 from action_coordinate_correction import MultimodeGradientOptimizer
 
 SEED=913480
@@ -150,7 +150,7 @@ def main(a):
     v=h.new_zeros(1,48);v[:,0]=1
     e1=model.receive_eye(h,v)[:,:120].norm();e2=model.receive_eye(h,10*v)[:,:120].norm()
     assert e2>e1
-    from native_runtime import respond
+    from legacy_runtime import respond
     expression=respond(model,h,['盒子里面有红球吗？'],limit=3)
     results['interface_check']=dict(coarse=coarse.mean.tolist(),fine=fine.mean.tolist(),revisit_equal=True,unselected_independence=True,zero_read_stop=True,phase_0=a0.tolist(),phase_90=a90.tolist(),phase_360=a360.tolist(),eye_amplitude=[float(e1),float(e2)],actual_expression=expression)
     a.out.mkdir(parents=True,exist_ok=False)

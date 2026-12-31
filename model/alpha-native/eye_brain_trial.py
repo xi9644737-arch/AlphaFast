@@ -6,7 +6,7 @@ import argparse,copy,hashlib,json,random,time
 from pathlib import Path
 import torch
 from torch.nn.utils.rnn import pad_sequence
-from native_runtime import PRIVATE,load,respond
+from legacy_runtime import PRIVATE,load,respond
 from evidence_relation import migrate_coupled_eye_brain
 
 SEED=480120360

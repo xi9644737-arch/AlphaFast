@@ -6,7 +6,7 @@ physical coordinates, not model memory addresses. No future value is in cue.
 import argparse,json,random,time,hashlib
 from pathlib import Path
 import torch
-from native_runtime import PRIVATE,load
+from legacy_runtime import PRIVATE,load
 from evidence_relation import migrate_coupled_eye_brain
 
 SEED=480120362

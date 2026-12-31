@@ -2,7 +2,7 @@
 
 import random
 import torch
-from native_runtime import load
+from legacy_runtime import load
 from relation_evaluation import cases, evaluate_group, stats
 from relation_scenes import DOMAINS, CHECKPOINT, pack, sample
 from relation_training import RUN, objective, SEED, GROUPS, STEPS

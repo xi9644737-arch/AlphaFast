@@ -7,7 +7,7 @@ is provided to the learner or used for checkpoint selection.
 import argparse, copy, hashlib, json, math, random, time
 from pathlib import Path
 import torch
-from native_runtime import PRIVATE, load, migrate_active_interface, autonomous_episode, true_outcome_loss, respond
+from legacy_runtime import PRIVATE, load, migrate_active_interface, autonomous_episode, true_outcome_loss, respond
 
 SEED=20261231
 

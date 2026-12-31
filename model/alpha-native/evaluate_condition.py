@@ -11,7 +11,7 @@ import torch
 
 from controlled_data import examples
 from fit_condition import RUN, write_json
-from native_runtime import PRIVATE, digest, load, read_json, respond
+from legacy_runtime import PRIVATE, digest, load, read_json, respond
 
 LANG = ("person", "object", "switch")
 MATH = ("add", "subtract", "compare")

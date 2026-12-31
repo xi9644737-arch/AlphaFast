@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from native_runtime import PRIVATE, digest, load, read_json
+from legacy_runtime import PRIVATE, digest, load, read_json
 from fit_condition import RUN, write_json
 from relation_scenes import CHECKPOINT, DOMAINS, ROLES, pack, sample
 

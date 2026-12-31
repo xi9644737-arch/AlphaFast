@@ -15,7 +15,7 @@ from pathlib import Path
 
 import torch
 from evidence_relation import EvidenceRelationAlpha, scaled_boost
-from native_runtime import load, PRIVATE, evolve_observation
+from legacy_runtime import load, PRIVATE, evolve_observation
 
 SEED = 20261231
 

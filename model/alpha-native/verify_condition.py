@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from evaluate_condition import SYSTEMS, make_cases, summary, hit
-from native_runtime import PRIVATE, load, read_json, respond, digest
+from legacy_runtime import PRIVATE, load, read_json, respond, digest
 from fit_condition import RUN, write_json
 from transfer_set import transfer, joint
 

@@ -5,7 +5,7 @@ import argparse, copy, hashlib, json, time
 from pathlib import Path
 import torch
 from torch.nn.utils.rnn import pad_sequence
-from native_runtime import PRIVATE,load
+from legacy_runtime import PRIVATE,load
 from evidence_relation import migrate_coupled_eye_brain
 from action_coordinate_correction import NativeDecisionOptimizer
 from actual_decision import actual_decision_margins

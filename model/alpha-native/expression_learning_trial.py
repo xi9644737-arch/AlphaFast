@@ -6,7 +6,7 @@ import argparse,json,time,hashlib
 from pathlib import Path
 import torch
 from torch.nn.utils.rnn import pad_sequence
-from native_runtime import PRIVATE,load,respond
+from legacy_runtime import PRIVATE,load,respond
 from evidence_relation import migrate_multimode
 from action_coordinate_correction import MultimodeGradientOptimizer
 

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
-from native_runtime import digest, load, respond, read_json
+from legacy_runtime import digest, load, respond, read_json
 from relation_training import OUT, RUN, write_json
 from relation_scenes import CHECKPOINT, DOMAINS, ROLES, family
 

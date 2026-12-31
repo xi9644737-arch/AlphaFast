@@ -5,7 +5,7 @@ import argparse,copy,json,time,hashlib
 from pathlib import Path
 import torch
 from torch.nn.utils.rnn import pad_sequence
-from native_runtime import PRIVATE,load,respond
+from legacy_runtime import PRIVATE,load,respond
 from evidence_relation import migrate_coupled_eye_brain
 from eye_brain_trial import actual
 
