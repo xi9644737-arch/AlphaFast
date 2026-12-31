@@ -334,12 +334,42 @@ pub struct PhysicalBoundary{
     pub version:u64,
 }
 
+/// Exact rows from a completed physical acquisition, before any lane mean or
+/// position moment. The coordinates have been projected and quantized by the
+/// actual device. An observed projected coordinate is not a claim of full
+/// two-dimensional identifiability. No hidden carrier is retained here.
+/// Access to this record belongs to the caller's actual source permission.
+pub struct PairMeasurements{
+    pub global_pairs:Vec<u64>,
+    pub local_pairs:Vec<usize>,
+    pub frames:Vec<u64>,
+    pub lanes:Vec<usize>,
+    pub versions:Vec<u64>,
+    pub values:Tensor,
+    pub phase:Option<Tensor>,
+    pub valid:Tensor,
+    pub precision:f64,
+}
+impl PairMeasurements{
+    pub fn snapshot(&self)->Self{
+        Self{global_pairs:self.global_pairs.clone(),local_pairs:self.local_pairs.clone(),frames:self.frames.clone(),lanes:self.lanes.clone(),versions:self.versions.clone(),values:self.values.detach().copy(),phase:self.phase.as_ref().map(|p|p.detach().copy()),valid:self.valid.detach().copy(),precision:self.precision}
+    }
+    /// Re-read only indices of previously acquired rows, never unselected
+    /// raw source values. Device permission and actual cost are caller duties.
+    pub fn select(&self,indices:&[usize])->Result<Self,String>{
+        if indices.iter().any(|&i|i>=self.global_pairs.len()){return Err("record index outside actual acquisition".into());}
+        let ids=Tensor::from_slice(&indices.iter().map(|&i|i as i64).collect::<Vec<_>>()).to_device(self.values.device());
+        Ok(Self{global_pairs:indices.iter().map(|&i|self.global_pairs[i]).collect(),local_pairs:indices.iter().map(|&i|self.local_pairs[i]).collect(),frames:indices.iter().map(|&i|self.frames[i]).collect(),lanes:indices.iter().map(|&i|self.lanes[i]).collect(),versions:indices.iter().map(|&i|self.versions[i]).collect(),values:self.values.index_select(0,&ids),phase:self.phase.as_ref().map(|p|p.index_select(0,&ids)),valid:self.valid.index_select(0,&ids),precision:self.precision})
+    }
+}
 /// Actual visible measurement of selected physical coordinates only.
 /// This is a discrete finite-memory device, not a simulated optical
 /// integrator. Completion obtains the actual selected pairs once, whatever
 /// the positive elapsed scheduling delay. Duration does not multiply the
 /// acquired values, their precision or their sample count a second time.
 pub struct Measurement{
+    pub pairs:PairMeasurements,
+    // Historical aggregate operands only; not sufficient physical evidence.
     pub mean:Tensor,
     pub ordered_moment:Tensor,
     pub position:Tensor,
@@ -474,7 +504,10 @@ impl PhysicalPacket{
         let samples=region.len();
         let sample_cost=samples as f64/(1.+4.*step);
         let terminal_boundary=if hi==n-1{self.terminal}else{None};
-        Ok(Measurement{mean,ordered_moment:moment,position:Tensor::from(pos).to_kind(kind).to_device(dev).reshape([1,1]),region,channel_valid,samples,precision:step,sample_cost,duration,terminal_boundary,quantization_bound:step*0.5,phase:phase_copy})
+        let global_pairs:Vec<u64>=region.iter().map(|&j|self.pair_offset+j as u64).collect();
+        let versions=region.iter().map(|&j|self.blocks.iter().find(|(first,count,_)|j>=*first&&j-*first<*count).map(|x|x.2).ok_or("actual pair has no arrived block")).collect::<Result<Vec<_>,_>>()?;
+        let actual=PairMeasurements{frames:global_pairs.iter().map(|&j|j/LANES as u64).collect(),lanes:lane.iter().map(|&x|x as usize).collect(),global_pairs,local_pairs:region.clone(),versions,values:measured.copy(),phase:phase_copy.as_ref().map(|p|p.reshape([LANES as i64]).index_select(0,&lanes)),valid:Tensor::ones([samples as i64,2],(Kind::Bool,dev)),precision:step};
+        Ok(Measurement{pairs:actual,mean,ordered_moment:moment,position:Tensor::from(pos).to_kind(kind).to_device(dev).reshape([1,1]),region,channel_valid,samples,precision:step,sample_cost,duration,terminal_boundary,quantization_bound:step*0.5,phase:phase_copy})
     }
 }
 
@@ -728,6 +761,89 @@ mod tests{
         assert_eq!(empty.pair_count(),0);
         assert_eq!(empty.available_boundary().unwrap().end_pair,7);
         assert!(empty.acquire(0,0,0.,None,1.).is_err());
+    }
+
+
+    fn counterexample_codec()->PhysicalCodec{
+        let c=PhysicalCodec::identity(2,48,Device::Cpu,Kind::Double).unwrap();
+        let p=(0.375/GAMMA-0.25)/0.75;
+        PhysicalCodec::new(2,48,19,c.eta_d,c.eta_cross,c.eta_c,Tensor::from((p/(1.-p)).ln())).unwrap()
+    }
+    fn legal_carrier(c:&PhysicalCodec,x:&[i64])->PhysicalBlock{
+        let raw=source_unpack(&c.lift(x,true).unwrap(),x.len()*c.m,c.m,SourceFormat::Bits).unwrap();
+        let b=c.encode(&raw,0).unwrap();
+        assert_eq!(c.decode(&b).unwrap(),raw);
+        b
+    }
+    #[test]
+    fn actual_legal_three_and_five_frame_measurement_counterexamples(){
+        let c=counterexample_codec();
+        let angle=Tensor::zeros([24],(Kind::Double,Device::Cpu));
+        let make=|seq:&[i64]|{
+            let mut z=vec![1i64;seq.len()*48];
+            for (f,v) in seq.iter().enumerate(){z[48*f]=*v;}
+            let p=PhysicalPacket::new_ended(legal_carrier(&c,&z)).unwrap();
+            p.acquire(0,p.pair_count(),0.125,Some(&angle),1.).unwrap()
+        };
+        let a=make(&[1,2,1]);let b=make(&[2,0,2]);
+        close(&vec64(&a.mean),&vec64(&b.mean),1e-14);
+        close(&vec64(&a.ordered_moment),&vec64(&b.ordered_moment),1e-14);
+        let diff=&b.pairs.values-&a.pairs.values;
+        assert!((diff.square().sum(Kind::Double).double_value(&[])-3./8.).abs()<1e-14);
+        assert_eq!(a.pairs.global_pairs,(0..72u64).collect::<Vec<_>>());
+        let selected=a.pairs.select(&[0,24,48]).unwrap();
+        assert_eq!(selected.frames,vec![0,1,2]);assert_eq!(selected.lanes,vec![0,0,0]);
+        assert_eq!(selected.versions,vec![19;3]);assert!(a.pairs.select(&[72]).is_err());
+        let a=make(&[0,0,1,2,0]);let b=make(&[1,2,0,0,1]);
+        let diff=&b.pairs.values-&a.pairs.values;
+        assert!((diff.square().sum(Kind::Double).double_value(&[])-11./16.).abs()<1e-14);
+        let d=(5f64.sqrt()-1.)/2.;
+        let x=vec64(&diff);let mut acc=0.;let mut moment=0.;
+        for f in 0..5{acc+=d.powi(4-f as i32)*x[48*f];moment+=(f as f64)*d.powi(4-f as i32)*x[48*f];}
+        assert!(acc.abs()<1e-14);assert!(moment.abs()<1e-14);
+    }
+    #[test]
+    fn finite_lattice_single_angle_margin_and_axis_collision(){
+        let c=counterexample_codec();
+        let dmin=2.*c.amplitude().double_value(&[])/(3.*17f64.sqrt());
+        let delta=dmin/4.;
+        let phi=4f64.atan();
+        let ph=Tensor::full([24],phi,(Kind::Double,Device::Cpu));
+        let axis=Tensor::zeros([24],(Kind::Double,Device::Cpu));
+        let mut seen=Vec::<Vec<f64>>::new();
+        let mut axis_seen=Vec::<Vec<f64>>::new();
+        for x in 0..4{for y in 0..4{
+            let p=PhysicalPacket::new_ended(legal_carrier(&c,&[x,y])).unwrap();
+            let m=p.acquire(0,0,delta,Some(&ph),1.).unwrap();
+            let a=p.acquire(0,0,delta,Some(&axis),1.).unwrap();
+            let v=vec64(&m.pairs.values);assert!(!seen.contains(&v));seen.push(v);
+            let v=vec64(&a.pairs.values);if !axis_seen.contains(&v){axis_seen.push(v);}
+            assert_eq!(m.pairs.phase.as_ref().unwrap().size(),[1]);
+        }}
+        assert_eq!(seen.len(),16);assert_eq!(axis_seen.len(),4);
+    }
+
+
+    #[test]
+    fn whole_block_inverse_is_not_prefix_inverse(){
+        let c=non_identity(2,7,Kind::Double);
+        let source=RawSource::text("真实完整块");
+        let block=c.encode(&source,0).unwrap();
+        let partial=PhysicalBlock::new(block.carrier.narrow(0,0,1),block.format.clone(),block.nbits,block.pair_offset,block.version).unwrap();
+        assert!(c.decode(&partial).is_err());
+        assert_eq!(c.decode(&block).unwrap(),source);
+        // Construct two full post-lifting lattice blocks with equal first pair
+        // but different later neighbor. A nontrivial shared lifting makes
+        // their first pre-lifting groups ambiguous from that common prefix.
+        let base=PhysicalCodec::identity(2,8,Device::Cpu,Kind::Double).unwrap();
+        let coeff=Tensor::from_slice(&[0.,0.,1.5,0.,0.,0.,0.,0.,0.,0.,0.,0.]).reshape([2,6]);
+        let c=PhysicalCodec::new(2,8,20,coeff,base.eta_cross,base.eta_c,base.eta_amplitude).unwrap();
+        let za=vec![1,1,1,1];let zb=vec![1,1,3,1];
+        let ra=c.lift(&za,true).unwrap();let rb=c.lift(&zb,true).unwrap();
+        assert_ne!(ra[1],rb[1]);
+        let a=legal_carrier(&c,&za);let b=legal_carrier(&c,&zb);
+        close(&vec64(&a.carrier.narrow(0,0,1)),&vec64(&b.carrier.narrow(0,0,1)),0.);
+        assert_ne!(c.decode(&a).unwrap(),c.decode(&b).unwrap());
     }
 
 }

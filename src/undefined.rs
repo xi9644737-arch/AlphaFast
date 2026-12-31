@@ -16,13 +16,44 @@ use field::Model;
 use physical::RawSource;
 use runtime::Session;
 
+/// One explicit geometry migration for the current learning path. The old
+/// 480 tensor positions and actual event history stay intact; only h0 is
+/// appended from archived prior relation coefficients. No filesystem write.
+fn migrate_query_history(cp:&mut checkpoint::Checkpoint)->Result<String,String>{
+    let old=cp.optimizer.native_geometry_version;
+    let calibration=if old<10{Some(learn::migrate_native_v10(&mut cp.parameters,&mut cp.optimizer)?)}else{None};
+    let audit=if old<=11{Some(learn::migrate_native_v11(&mut cp.parameters,&mut cp.optimizer)?)}else{None};
+    if old<11{
+        let model=Model::new_at(cp.parameters.iter().map(|(k,v)|(k.clone(),v.shallow_clone())).collect(),cp.manifest.legacy_geometry.residual_transport_strength,11)?;
+        cp.initial=model.extend_state(&cp.initial)?.detach();
+        if let Some(q)=cp.runtime.as_mut(){q.working=model.extend_state(&q.working)?.detach();q.persistent=model.extend_state(&q.persistent)?.detach();}
+        for q in cp.contexts.values_mut(){q.working=model.extend_state(&q.working)?.detach();q.persistent=model.extend_state(&q.persistent)?.detach();}
+    }
+    Ok(format!("v11 migration calibration={calibration:?} query={audit:?}"))
+}
+fn migrate_information(cp:&mut checkpoint::Checkpoint)->Result<String,String>{
+    let history=if cp.optimizer.native_geometry_version<12{Some(migrate_query_history(cp)?)}else{None};
+    let info=learn::migrate_native_v12(&mut cp.parameters,&mut cp.optimizer)?;Ok(format!("v12 {history:?} information={info:?}"))
+}
+fn migrate_current(cp:&mut checkpoint::Checkpoint)->Result<String,String>{
+    let old=cp.optimizer.native_geometry_version;
+    if old<12{return Err("select explicit saved v12 information parent before wide migration".into())}
+    let audit=learn::migrate_native_v13(&mut cp.parameters,&mut cp.optimizer)?;
+    if old==12{
+        let model=Model::new_at(cp.parameters.iter().map(|(k,v)|(k.clone(),v.shallow_clone())).collect(),cp.manifest.legacy_geometry.residual_transport_strength,13)?;
+        cp.initial=model.extend_state(&cp.initial)?.detach();
+        if let Some(q)=cp.runtime.as_mut(){q.working=model.extend_state(&q.working)?.detach();q.persistent=model.extend_state(&q.persistent)?.detach();}
+        for q in cp.contexts.values_mut(){q.working=model.extend_state(&q.working)?.detach();q.persistent=model.extend_state(&q.persistent)?.detach();}
+    }
+    Ok(format!("v13 explicit capacity migration {audit:?}"))
+}
 fn load(path:&Path,explicit:bool)->Result<Session,String>{
     let device=selected_device()?;
     let mut ck=if explicit{load_checkpoint(path,device)}else{load_active_checkpoint(path,device)}.map_err(|e|e.to_string())?;
-    let migration=learn::migrate_native_v8(&mut ck.parameters,&mut ck.optimizer)?;
+    let migration=if ck.optimizer.native_geometry_version==13{format!("{:?}",learn::migrate_native_v13(&mut ck.parameters,&mut ck.optimizer)?)}else if ck.optimizer.native_geometry_version==12{format!("{:?}",learn::migrate_native_v12(&mut ck.parameters,&mut ck.optimizer)?)}else if ck.optimizer.native_geometry_version==11{format!("{:?}",learn::migrate_native_v11(&mut ck.parameters,&mut ck.optimizer)?)}else if ck.optimizer.native_geometry_version==10{format!("{:?}",learn::migrate_native_v10(&mut ck.parameters,&mut ck.optimizer)?)}else{format!("{:?}",learn::migrate_native_v9(&mut ck.parameters,&mut ck.optimizer)?)};
     println!("native device={device:?} migration={migration:?}");
     let residual=ck.manifest.legacy_geometry.residual_transport_strength;
-    let model=Model::new(ck.parameters,residual)?;
+    let model=Model::new_at(ck.parameters,residual,ck.optimizer.native_geometry_version)?;
     match ck.runtime{Some(st)=>Session::restore(model,st),None=>Session::new(model,ck.initial,None)}
 }
 fn main_result()->Result<(),String>{
@@ -64,22 +95,39 @@ fn main_result()->Result<(),String>{
             for e in s.events(){println!("{:?}",e)}
             Ok(())
         },
-        [op,import,destination] if op=="migrate"=>{
-            let mut cp=load_checkpoint(Path::new(import),Device::Cpu).map_err(|e|e.to_string())?;
-            let audit=learn::migrate_native_v8(&mut cp.parameters,&mut cp.optimizer)?;
+        [op,import,destination] if op=="migrate-info"=>{
+            let mut cp=load_checkpoint(Path::new(import),selected_device()?).map_err(|e|e.to_string())?;
+            let audit=learn::migrate_native_v12(&mut cp.parameters,&mut cp.optimizer)?;
             checkpoint::save_checkpoint(&cp,Path::new(destination)).map_err(|e|e.to_string())?;
-            println!("v8 migration {audit:?}; original raw checkpoint untouched; no pointer changed");Ok(())
+            println!("v12 info migration {audit:?}; original parent untouched, no pointer changed");Ok(())
+        },
+        [op,import,destination] if op=="migrate"=>{
+            let mut cp=load_checkpoint(Path::new(import),selected_device()?).map_err(|e|e.to_string())?;
+            let audit=migrate_current(&mut cp)?;
+            checkpoint::save_checkpoint(&cp,Path::new(destination)).map_err(|e|e.to_string())?;
+            println!("v13 migration {audit}; original raw checkpoint untouched; no pointer changed");Ok(())
         },
         [op,root,generation] if op=="activate"=>{
             checkpoint::commit_active(Path::new(root),generation).map_err(|e|e.to_string())?;
             println!("Selected one native Rust checkpoint: {generation}");Ok(())
+        },
+        [op,root,parent_generation,task_file,next_generation,record] if op=="learn-from"=>{
+            let r=Path::new(root).canonicalize().map_err(|e|e.to_string())?;
+            let parent=r.join(parent_generation).canonicalize().map_err(|e|e.to_string())?;
+            if parent.parent()!=Some(r.as_path())||Path::new(next_generation).components().count()!=1{return Err("explicit candidate parent/generation must remain in model root".into())}
+            let cp=load_checkpoint(&parent,selected_device()?).map_err(|e|e.to_string())?;
+            if cp.optimizer.native_geometry_version!=13{return Err("explicit course parent must be v13 frozen migration".into())}
+            let tasks=runner::load_tasks(Path::new(task_file))?;
+            let next=runner::execute_continuous_tasks(cp,tasks,Path::new(env!("CARGO_MANIFEST_DIR")),Path::new(record),32)?;
+            let dest=r.join(next_generation);checkpoint::save_checkpoint(&next,&dest).map_err(|e|e.to_string())?;
+            println!("Explicit parent candidate saved: {}; no active pointer changed.",dest.display());Ok(())
         },
         [op,root,task_file,next_generation,record] if op=="learn"=>{
             // Explicit active checkpoint; no automatic migration/fallback
             // and no learning before this command is requested.
             let r=Path::new(root);
             let mut cp=load_active_checkpoint(r,selected_device()?).map_err(|e|e.to_string())?;
-            let audit=learn::migrate_native_v8(&mut cp.parameters,&mut cp.optimizer)?;println!("native migration: {audit:?}");
+            let audit=migrate_current(&mut cp)?;println!("native migration: {audit:?}");
             let tasks=runner::load_tasks(Path::new(task_file))?;
             let next=runner::execute_continuous_tasks(cp,tasks,Path::new(env!("CARGO_MANIFEST_DIR")),Path::new(record),32)?;
             let dest=r.join(next_generation);
@@ -89,7 +137,7 @@ fn main_result()->Result<(),String>{
             println!("Candidate generation saved: {}; no active pointer changed.",dest.display());
             Ok(())
         },
-        _=>Err("Usage: undefined inspect CHECKPOINT_DIR | run PRIVATE_ROOT SOURCE | frozen-run CHECKPOINT_DIR SOURCE (explicit frozen audit) | migrate IMPORT_DIR NEW_DIR | activate PRIVATE_ROOT GENERATION | learn PRIVATE_ROOT TASK_JSON NEW_GENERATION RECORD_JSONL; history: alpha".into())
+        _=>Err("Usage: undefined inspect CHECKPOINT_DIR | run PRIVATE_ROOT SOURCE | frozen-run CHECKPOINT_DIR SOURCE (explicit frozen audit) | migrate-info IMPORT_DIR NEW_DIR | migrate IMPORT_DIR NEW_DIR | learn-from PRIVATE_ROOT PARENT_GENERATION TASK_JSON NEW_GENERATION RECORD_JSONL | activate PRIVATE_ROOT GENERATION | learn PRIVATE_ROOT TASK_JSON NEW_GENERATION RECORD_JSONL; history: alpha".into())
     }
 }
 #[cfg(test)]

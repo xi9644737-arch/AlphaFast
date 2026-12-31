@@ -8,7 +8,7 @@ use tch::{no_grad, Kind, Tensor};
 type R<T> = Result<T, String>;
 const CHART: [&str;4] = ["code","rec.weight","sensor.weight","visual_residual"];
 const VERSION: &str = "physical_codec.version_counter";
-pub const NATIVE_GEOMETRY_VERSION:u64=8;
+pub const NATIVE_GEOMETRY_VERSION:u64=13;
 pub const NATIVE_COORDINATE_SYSTEM:&str="native_relation_event_direct_v2";
 /// Kept as exact archival tensors in the 68-value checkpoint schema. None
 /// participates in the current native model; never compensate or optimize them.
@@ -90,6 +90,166 @@ pub fn migrate_native_v8(params:&mut BTreeMap<String,Tensor>,optimizer:&mut Opti
         audit.reset_changed_moments.sort();audit.reset_changed_moments.dedup();optimizer.native_geometry_version=8;audit.current_geometry=8;audit.retained_moments=optimizer.moments.keys().cloned().collect();
     }Ok(audit)
 }
+/// 1251 unified manuscript changed physical source interaction, measured
+/// frame fold, pairwise prediction and actual terminal-policy roles. Nothing
+/// else is reset, and all retained coordinates keep their accepted block clock.
+pub const REVISED_V9_MOMENTS:[&str;11]=["observation_action.weight","observation_action.bias","tensor_expression_effect","expression_effect_bias","eye_decay.weight","eye_decay.bias","tensor_eye_input","tensor_eye_feedback","tensor_eye_output","future_readout.weight","future_readout.bias"];
+pub fn migrate_native_v9(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState)->R<MigrationAudit>{
+ let prior=optimizer.native_geometry_version;
+ let mut audit=if prior>=6&&prior<=8{migrate_native_v8(params,optimizer)?}else if prior==9{if optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM||!live_native(params)||DORMANT_PARAMETERS.iter().any(|n|params.get(*n).map(|t|t.requires_grad()).unwrap_or(true))||optimizer.moments.keys().any(|n|DORMANT_PARAMETERS.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str())){return Err("invalid direct geometry9 continuation".into());}MigrationAudit{previous_geometry:9,current_geometry:9,steps:optimizer.steps,dormant_parameters:DORMANT_PARAMETERS.iter().map(|x|(*x).into()).collect(),archived_dormant_moments:vec![],reset_changed_moments:vec![],retained_moments:optimizer.moments.keys().cloned().collect()}}else{return Err("unsupported native geometry version".into())};
+ if prior<9{for n in REVISED_V9_MOMENTS{if optimizer.moments.remove(n).is_some(){audit.reset_changed_moments.push(n.into());}}audit.reset_changed_moments.sort();audit.reset_changed_moments.dedup();optimizer.native_geometry_version=9;audit.current_geometry=9;audit.retained_moments=optimizer.moments.keys().cloned().collect();}Ok(audit)
+}
+/// One-time positive row-unit rescaling of the inherited expression scores.
+/// This is a parameter-coordinate migration, not runtime normalization or a
+/// target probability. For every h the old score/sign/order is preserved up
+/// to a positive row-dependent factor. Actual probability law necessarily
+/// changes, so historical mixed path gradients cannot be reused.
+pub fn migrate_native_v10(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState)->R<(MigrationAudit,Vec<f64>)>{
+    let prior=optimizer.native_geometry_version;
+    if prior==10{
+        if optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM||!live_native(params)||DORMANT_PARAMETERS.iter().any(|n|params.get(*n).is_none_or(|t|t.requires_grad()))||optimizer.moments.keys().any(|n|DORMANT_PARAMETERS.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str())){return Err("invalid native conditional flow continuation".into());}
+        return Ok((MigrationAudit{previous_geometry:10,current_geometry:10,steps:optimizer.steps,dormant_parameters:DORMANT_PARAMETERS.iter().map(|x|(*x).into()).collect(),archived_dormant_moments:vec![],reset_changed_moments:vec![],retained_moments:optimizer.moments.keys().cloned().collect()},vec![]))
+    }
+    let mut audit=migrate_native_v9(params,optimizer)?;
+    let w=params.get("tensor_expression_effect").ok_or("missing inherited expression score")?;
+    let b=params.get("expression_effect_bias").ok_or("missing inherited expression bias")?;
+    let norms=(w.to_kind(Kind::Double).flatten(1,-1).square().sum_dim_intlist(&[1i64][..],false,Kind::Double)+b.to_kind(Kind::Double).square()).sqrt();
+    let divisor=norms.where_self(&norms.gt(0.),&Tensor::ones_like(&norms));
+    let scales=Vec::<f64>::try_from(&divisor.to_device(tch::Device::Cpu)).map_err(|e|e.to_string())?;
+    if !scales.iter().all(|v|v.is_finite()&&*v>0.){return Err("nonfinite control coordinate unit".into())}
+    let nw=(w/&divisor.to_kind(w.kind()).reshape([2,1,1,1,1])).detach().set_requires_grad(w.requires_grad());
+    let nb=(b/&divisor.to_kind(b.kind())).detach().set_requires_grad(b.requires_grad());
+    params.insert("tensor_expression_effect".into(),nw);params.insert("expression_effect_bias".into(),nb);
+    // F changed globally: no old accumulated gradient block has proven
+    // independence of the new causal trajectory. Reset all live mixed-path
+    // moments, not θ or H or global steps. Original checkpoint retains them.
+    audit.reset_changed_moments.extend(optimizer.moments.keys().cloned());audit.reset_changed_moments.sort();audit.reset_changed_moments.dedup();
+    optimizer.moments.clear();optimizer.native_geometry_version=10;audit.previous_geometry=prior;audit.current_geometry=10;audit.retained_moments.clear();
+    Ok((audit,scales))
+}
+/// Retired nonlinear field role parameters; retained as exact history.
+pub const V11_RETIRED:[&str;12]=["tensor_target","tensor_phase","tensor_exposure.weight","tensor_exposure.bias","duration","evidence_step","rec.weight","rec.bias","condition_input.weight","condition_state.weight","condition_out.weight","extra_transfer.weight"];
+pub const QUERY_PARAMETER_SHAPES:[(&str,&[i64]);10]=[
+ ("query_K",&[3,32,48]),("query_A",&[48,48]),("query_C",&[48,48]),
+ ("query_B",&[48,90]),("query_D",&[48,90]),("query_a",&[48]),
+ ("query_V1",&[40,187]),("query_V2",&[40,187]),("query_V3",&[10,187]),("query_w",&[3,187]),
+];
+/// Deterministic initialization, not a claim of functional equivalence.
+/// Enumerate inherited coefficients row-major, repeat/truncate, and map the
+/// coefficient RMS to a small fan-in-scaled unit. This carries signs and
+/// variation from prior learning without a hand-assigned semantic axis.
+fn inherited_query(source:&Tensor,shape:&[i64])->R<Tensor>{
+    let n: i64=shape.iter().product();let flat=source.detach().flatten(0,-1);
+    if !finite(&flat)||flat.numel()==0{return Err("missing finite inherited query coefficients".into())}
+    let candidate=flat.repeat([(n+flat.numel() as i64-1)/(flat.numel() as i64)]).narrow(0,0,n);
+    let rms=candidate.to_kind(Kind::Double).square().mean(Kind::Double).sqrt().double_value(&[]);
+    if !rms.is_finite()||rms<=0.{return Err("no nonzero inherited query coefficients".into())}
+    let fan=*shape.last().unwrap_or(&1) as f64;
+    Ok((candidate*(0.25/(rms*fan.sqrt()))).reshape(shape).detach().set_requires_grad(true))
+}
+/// Native replacement changes the entire path measure, hence every mixed
+/// historical moment is obsolete, while global accepted updates and every
+/// historical parameter value remain intact. Reload is validation only.
+pub fn migrate_native_v11(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState)->R<MigrationAudit>{
+    let prior=optimizer.native_geometry_version;
+    if optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM||!(9..=11).contains(&prior)||!live_native(params){return Err("unsupported query field source geometry".into())}
+    let dormant:Vec<_>=DORMANT_PARAMETERS.iter().chain(V11_RETIRED.iter()).copied().collect();
+    if dormant.iter().any(|n|!params.contains_key(*n)){return Err("missing inherited archived field parameter".into())}
+    let sources=["rec.weight","condition_out.weight","condition_state.weight","tensor_target","tensor_phase","tensor_target","tensor_eye_input","tensor_eye_feedback","tensor_feedback","tensor_expression_effect"];
+    let template=params.get("rec.weight").ok_or("missing original relation")?;
+    if prior==11 {
+        for (n,shape) in QUERY_PARAMETER_SHAPES {let x=params.get(n).ok_or("missing live query parameter")?;if x.size()!=shape||!x.requires_grad()||x.kind()!=template.kind()||x.device()!=template.device()||!finite(x){return Err(format!("invalid live query coordinate {n}"))}}
+        if dormant.iter().any(|n|params[*n].requires_grad())||optimizer.moments.keys().any(|n|dormant.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str())){return Err("v11 dormant coordinates must be frozen".into())}
+        return Ok(MigrationAudit{previous_geometry:prior,current_geometry:11,steps:optimizer.steps,dormant_parameters:dormant.iter().map(|n|(*n).into()).collect(),archived_dormant_moments:vec![],reset_changed_moments:vec![],retained_moments:optimizer.moments.keys().cloned().collect()})
+    }
+    if QUERY_PARAMETER_SHAPES.iter().any(|(n,_)|params.contains_key(*n)){return Err("partially migrated query coordinates".into())}
+    let mut generated=Vec::new();
+    for ((n,shape),source) in QUERY_PARAMETER_SHAPES.iter().zip(sources){
+        let inherited=params.get(source).ok_or_else(||format!("missing inherited map {source}"))?;
+        generated.push(((*n).to_string(),inherited_query(inherited,shape)?));
+    }
+    let reset=optimizer.moments.keys().cloned().collect();
+    let archived=optimizer.moments.keys().filter(|n|dormant.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str())).cloned().collect();
+    for n in &dormant{params.insert((*n).into(),params[*n].detach());}
+    for (n,x) in generated{params.insert(n,x);}
+    optimizer.moments.clear();optimizer.native_geometry_version=11;
+    Ok(MigrationAudit{previous_geometry:prior,current_geometry:11,steps:optimizer.steps,dormant_parameters:dormant.iter().map(|n|(*n).into()).collect(),archived_dormant_moments:archived,reset_changed_moments:reset,retained_moments:vec![]})
+}
+/// One-time control coordinate rescaling. Preserve each affine row's sign
+/// and direction while bounding its joint Euclidean coefficient norm by 1.
+/// No physical range floor, forced read, added reward or hidden information.
+/// This changes sampling probabilities, so all mixed path moments reset.
+pub fn migrate_native_v12(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState)->R<(MigrationAudit,Vec<f64>)>{
+    let prior=optimizer.native_geometry_version;
+    if !(11..=12).contains(&prior)||optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM||!live_native(params){return Err("v12 requires explicit native query field".into())}
+    let dormant:Vec<_>=DORMANT_PARAMETERS.iter().chain(V11_RETIRED.iter()).copied().collect();
+    if dormant.iter().any(|n|params.get(*n).is_none_or(|t|t.requires_grad()))||optimizer.moments.keys().any(|n|dormant.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str()))||QUERY_PARAMETER_SHAPES.iter().any(|(n,s)|params.get(*n).is_none_or(|t|!t.requires_grad()||t.size()!=*s||!finite(t))){return Err("invalid v12 native query active coordinates".into())}
+    let mut audit=MigrationAudit{previous_geometry:prior,current_geometry:12,steps:optimizer.steps,dormant_parameters:dormant.iter().map(|n|(*n).into()).collect(),archived_dormant_moments:vec![],reset_changed_moments:vec![],retained_moments:optimizer.moments.keys().cloned().collect()};
+    if prior==12{return Ok((audit,vec![]))}
+    let w=params.get("observation_action.weight").ok_or("missing observation control matrix")?;
+    let b=params.get("observation_action.bias").ok_or("missing observation control bias")?;
+    if w.size()!=[12,19]||b.size()!=[12]||!finite(w)||!finite(b){return Err("invalid observation row units".into())}
+    let norms=(w.to_kind(Kind::Double).square().sum_dim_intlist(&[1i64][..],false,Kind::Double)+b.to_kind(Kind::Double).square()).sqrt();
+    let divisor=norms.clamp_min(1.);
+    let scales=Vec::<f64>::try_from(&divisor.to_device(tch::Device::Cpu)).map_err(|e|e.to_string())?;
+    if scales.iter().any(|x|!x.is_finite()||*x<1.){return Err("invalid finite observation control conversion".into())}
+    let nw=(w/&divisor.to_kind(w.kind()).reshape([12,1])).detach().set_requires_grad(w.requires_grad());
+    let nb=(b/&divisor.to_kind(b.kind())).detach().set_requires_grad(b.requires_grad());
+    params.insert("observation_action.weight".into(),nw);params.insert("observation_action.bias".into(),nb);
+    audit.reset_changed_moments=optimizer.moments.keys().cloned().collect();optimizer.moments.clear();audit.retained_moments.clear();
+    optimizer.native_geometry_version=12;
+    Ok((audit,scales))
+}
+pub const QUERY_V13_SHAPES:[(&str,&[i64]);11]=[
+ ("query_K",&[3,32,1312]),("query_A",&[1312,1312]),("query_C",&[1312,1312]),
+ ("query_B",&[1312,90]),("query_D",&[1312,90]),("query_a",&[1312]),
+ ("query_V1",&[40,2715]),("query_V2",&[40,2715]),("query_V3",&[10,2715]),("query_w",&[3,2715]),("query_k",&[3,32]),
+];
+/// Explicit embedding of c_old=[h48,q90,h_next48,1] into the enlarged chart.
+pub fn v13_old_context_indices()->Vec<i64>{(0..187).map(|i|if i<48{i}else if i<138{1312+i-48}else if i<186{1402+i-138}else{2714}).collect()}
+/// Small deterministic nonsemantic extension of inherited coefficients.
+/// Mix using two independent integer index cycles, so repeated source blocks
+/// do not force new coordinates to be identical. RMS scaling is only an
+/// initialization unit; no runtime normalization, frozen direction or limit.
+fn expanded_query(old:&Tensor,name:&str,shape:&[i64])->R<Tensor>{
+    let n:i64=shape.iter().product();let fan=*shape.last().unwrap() as f64;
+    let flat=old.detach().flatten(0,-1);let old_n=flat.numel() as i64;
+    if old_n==0||!finite(&flat){return Err("nonfinite query expansion source".into())}
+    let idx=Tensor::arange(n,(Kind::Int64,old.device()));
+    let perm=(&idx*104729+idx.floor_divide_scalar(97)*8191+17).remainder(old_n);
+    let phase=((&idx*65537+idx.floor_divide_scalar(101)*4051+13).remainder(1048573)).to_kind(Kind::Double);
+    let source=flat.index_select(0,&perm).to_kind(Kind::Double);
+    let seed=source*(phase*(2.*std::f64::consts::PI/1048573.)).cos();
+    let rms=seed.square().mean(Kind::Double).sqrt().double_value(&[]);
+    if !rms.is_finite()||rms<=0.{return Err(format!("no inherited nonzero expansion for {name}"))}
+    let new=(seed*(0.01/(rms*fan.sqrt()))).to_kind(old.kind()).reshape(shape);
+    no_grad(||{
+        match name{
+            "query_K"=>{new.narrow(2,0,48).copy_(old);},
+            "query_A"|"query_C"=>{new.narrow(0,0,48).narrow(1,0,48).copy_(old);},
+            "query_B"|"query_D"|"query_a"=>{new.narrow(0,0,48).copy_(old);},
+            _=>{let indices=Tensor::from_slice(&v13_old_context_indices()).to_device(old.device());let mut v=new.shallow_clone();let _=v.index_copy_(1,&indices,old);}
+        }
+    });
+    Ok(new.detach().set_requires_grad(true))
+}
+/// v12->v13: exact embedding of old learned coefficients, not proof of
+/// dynamic equivalence. The old checkpoint stays available. Whole mixed
+/// trajectory moments lose coordinate meaning and reset; global step stays.
+pub fn migrate_native_v13(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState)->R<MigrationAudit>{
+    let prior=optimizer.native_geometry_version;
+    if !(12..=13).contains(&prior)||optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM||!live_native(params){return Err("v13 requires explicit calibrated query field".into())}
+    let dormant:Vec<_>=DORMANT_PARAMETERS.iter().chain(V11_RETIRED.iter()).copied().collect();
+    if dormant.iter().any(|n|params.get(*n).is_none_or(|t|t.requires_grad()))||optimizer.moments.keys().any(|n|dormant.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str())){return Err("v13 retired field must stay frozen".into())}
+    let expected:&[(&str,&[i64])]=if prior==13{&QUERY_V13_SHAPES}else{&QUERY_PARAMETER_SHAPES};
+    for(n,s)in expected {if params.get(*n).is_none_or(|t|t.size()!=*s||!t.requires_grad()||!finite(t)){return Err(format!("invalid v13 source parameter {n}"))}}
+    let mut audit=MigrationAudit{previous_geometry:prior,current_geometry:13,steps:optimizer.steps,dormant_parameters:dormant.iter().map(|n|(*n).into()).collect(),archived_dormant_moments:vec![],reset_changed_moments:vec![],retained_moments:optimizer.moments.keys().cloned().collect()};
+    if prior==13{return Ok(audit)}
+    let mut generated=Vec::new();for(n,s)in QUERY_V13_SHAPES{let x=if n=="query_k"{if params.contains_key(n){return Err("partially migrated query direction bias".into())}Tensor::zeros(s,(params["query_K"].kind(),params["query_K"].device())).set_requires_grad(true)}else{expanded_query(&params[n],n,s)?};generated.push((n.to_string(),x));}
+    for(n,x)in generated{params.insert(n,x);}
+    audit.reset_changed_moments=optimizer.moments.keys().cloned().collect();optimizer.moments.clear();audit.retained_moments.clear();optimizer.native_geometry_version=13;
+    Ok(audit)
+}
 /// Log-density of exactly the sampled full physical decision. A deterministic
 /// component contributes no policy gradient; no alternate-policy probability.
 pub struct DecisionCredit { pub decision_id:u64, pub event_seq:u64, pub log_prob:Tensor }
@@ -124,8 +284,8 @@ pub struct PolicyTrial {pub trial_id:u64,pub condition_id:u64,pub first_decision
 /// leave-one-out b_i = sum_{j!=i} L_j/(n-1). Identical observed losses give
 /// exactly zero (including all failures) without claiming the whole policy
 /// support is known. A singleton may have informative credit against a real
-/// pre-action baseline. Otherwise its task-policy gradient is unidentified:
-/// None, not a false zero-loss label and not an assumed b=0. Actual risk and
+/// pre-action baseline. Otherwise use the mathematically unbiased zero baseline:
+/// b=0, with possibly high variance and no claim of actual improvement. Actual risk and
 /// conditional physical losses remain legitimate even when this is None.
 pub fn policy_advantages(trials:&[PolicyTrial])->R<Vec<Option<f64>>>{
     let mut ids=BTreeSet::new();let mut conditions:BTreeMap<u64,Vec<usize>>=BTreeMap::new();
@@ -144,7 +304,7 @@ pub fn policy_advantages(trials:&[PolicyTrial])->R<Vec<Option<f64>>>{
             for &i in indices{
                 result[i]=Some(if same{0.}else{let total=indices.iter().filter(|&&j|j!=i).map(|&j|trials[i].actual_loss-trials[j].actual_loss).sum::<f64>();total/((indices.len()-1) as f64)});
             }
-        }else{let i=indices[0];result[i]=trials[i].past_baseline.map(|b|trials[i].actual_loss-b.value);}
+        }else{let i=indices[0];result[i]=Some(trials[i].actual_loss-trials[i].past_baseline.map_or(0.,|b|b.value));}
     }
     if result.iter().flatten().any(|x|!x.is_finite()){return Err("invalid detached actual credit".into());}Ok(result)
 }
@@ -205,6 +365,16 @@ pub fn bernoulli_log_prob(logit:&Tensor, actual:bool)->R<Tensor> {
 }
 
 pub struct LossGroup { pub name:String, pub loss:Tensor }
+/// Numerator and fixed actual sample weight, never an already-normalized
+/// microscopic batch mean. The denominator's unit belongs to its group:
+/// actual physical pairs/observations or independent complete trajectories.
+pub struct PooledLossGroup{pub name:String,pub numerator:Tensor,pub denominator:f64}
+pub fn pool_loss_groups(batches:&[Vec<PooledLossGroup>])->R<Vec<LossGroup>>{
+ let mut pool:BTreeMap<String,(Vec<Tensor>,f64)>=BTreeMap::new();
+ for batch in batches{for g in batch{if g.name.is_empty()||!g.denominator.is_finite()||g.denominator<=0.||g.numerator.numel()!=1||!finite(&g.numerator){return Err("invalid actual pooled numerator/denominator".into());}let x=pool.entry(g.name.clone()).or_insert_with(||(vec![],0.));x.0.push(g.numerator.shallow_clone().reshape([]));x.1+=g.denominator;}}
+ if pool.is_empty(){return Err("no actual weighted evidence".into());}
+ pool.into_iter().map(|(name,(items,denominator))|{if !denominator.is_finite(){return Err("invalid total actual sample weight".into())}let kind=items[0].kind();Ok(LossGroup{name,loss:Tensor::stack(&items,0).sum(kind)/denominator})}).collect()
+}
 #[derive(Clone,Debug)]
 pub struct VerifiedLoss { pub name:String,pub value:f64 }
 #[derive(Clone,Debug)]
@@ -311,17 +481,45 @@ fn direction(name:&str,g:&Tensor,axes:usize,b1:f64,b2:f64,steps:u64,moments:&mut
     if !finite(&d) || !finite(&m) || !finite(&v) || cs.iter().any(|x|!finite(x)){return Err(format!("invalid moment proposal {name}"));}
     moments.insert(name.into(),Moment{m:m.detach(),v:v.detach(),covariance:cs.into_iter().map(|x|x.detach()).collect(),t});Ok(-d)
 }
+/// Square root of a positive block metric using the *previous* accepted
+/// second moment and axis covariances. No momentum is treated as a metric.
+/// All blocks are self-adjoint, strictly positive; the axis factors act on
+/// distinct tensor axes and commute. Unknown blocks use identity.
+fn metric_root(name:&str,x:&Tensor,axes:usize,opt:&OptimizerState)->R<Tensor>{
+ let Some(m)=opt.moments.get(name)else{return Ok(x.shallow_clone())};
+ if m.t==0||!(m.m.size()==x.size()||(x.dim()==m.m.dim()+1&&x.size()[1..]==m.m.size()))||m.covariance.len()!=axes{return Err(format!("invalid previous metric {name}"))}
+ let v=&m.v/(1.-opt.beta2.powf(m.t as f64));let mut out=x*(v.clamp_min(0.).sqrt()+1e-8).pow_tensor_scalar(-0.5);
+ if axes>0{for(k,axis)in (x.dim()-axes..x.dim()).enumerate(){let c=&m.covariance[k];let scale=c.diagonal(0,-2,-1).mean(c.kind()).clamp_min(1e-20);let reg=c/scale+Tensor::eye(c.size()[0],(c.kind(),c.device()))*0.1;let(e,q)=reg.linalg_eigh("L");let root=(&q*e.clamp_min(0.1).pow_tensor_scalar(-0.25/(axes as f64))).matmul(&q.transpose(0,1));out=out.movedim_int(axis as i64,-1).matmul(&root).movedim_int(-1,axis as i64);}}
+ if !finite(&out){return Err("nonfinite positive metric transformation".into())}Ok(out)
+}
+fn chart_metric_root(chart:&EffectiveChart,x:&Tensor,opt:&OptimizerState)->R<Tensor>{
+ let batched=x.dim()==2;let axis=if batched{1}else{0};let mut off=0;let mut pieces=vec![];
+ for(name,size)in chart.names.iter().zip(&chart.sizes){
+  let mut shape=chart.base[name].size();if batched{shape.insert(0,x.size()[0]);}
+  let g=x.narrow(axis,off,*size as i64).reshape(&shape);off+=*size as i64;
+  let d=if name=="code"&&chart.effective.is_some(){let(d,o,_,_)=chart.effective.as_ref().unwrap();let col=if batched{2}else{1};Tensor::cat(&[metric_root("readout_W",&g.narrow(col,0,*d),0,opt)?,metric_root("input_O",&g.narrow(col,*d,*o),0,opt)?],col)}else{metric_root(name,&g,tensor_axes(name),opt)?};
+  // The coordinate count, not the number of existing tensor axes, defines this block. In particular a scalar parameter is [B] before repacking, and must become [B,1].
+  pieces.push(if batched{d.reshape([x.size()[0],*size as i64])}else{d.reshape([*size as i64])});
+ }
+ Ok(Tensor::cat(&pieces,axis))
+}
+fn metric_common_direction(chart:&EffectiveChart,rows:&Tensor,opt:&OptimizerState)->R<Tensor>{
+ let transformed=chart_metric_root(chart,rows,opt)?;
+ let(q,_)=common_direction(&transformed)?;let mapped=chart_metric_root(chart,&q,opt)?;
+ // Original covectors must agree after mapping, in finite precision.
+ if rows.matmul(&mapped).max().double_value(&[])>1e-8{return Ok(common_direction(rows)?.0)}Ok(mapped)
+}
 /// Exact small active-set simplex minimum in normalized actual covectors.
 /// A zero active direction means conflict or missing identifiable credit.
 pub fn common_direction(rows:&Tensor)->R<(Tensor,Vec<f64>)>{
     if rows.dim()!=2 || rows.size()[0]==0 || rows.size()[1]==0 || !finite(rows){return Err("invalid actual covectors".into());}
-    let all_norms:Vec<f64>=(0..rows.size()[0]).map(|i|norm(&rows.get(i))).collect();
+    let norms_tensor=rows.norm_scalaropt_dim(2.,[1i64],false).to_kind(Kind::Double).to_device(tch::Device::Cpu);let all_norms=Vec::<f64>::try_from(&norms_tensor).map_err(|e|e.to_string())?;
     let active:Vec<i64>=all_norms.iter().enumerate().filter(|(_,n)|**n>1e-12).map(|(i,_)|i as i64).collect();
     if active.is_empty(){return Ok((Tensor::zeros_like(&rows.get(0)),all_norms))}
     if active.len()>64{return Err("too many independent objective groups for finite common-direction verification".into());}
     let u=Tensor::stack(&active.iter().map(|i|rows.get(*i)/all_norms[*i as usize]).collect::<Vec<_>>(),0);
     let gram=u.matmul(&u.transpose(0,1)).to_kind(Kind::Double);let k=active.len();
-    if k>8 {
+    if k>12 {
         // Same convex minimum as the small exact simplex, solved by pairwise
         // mass exchanges for many real independent outcome groups. No need to
         // delete an actually measured group merely because edge/world/physical
@@ -338,17 +536,30 @@ pub fn common_direction(rows:&Tensor)->R<(Tensor,Vec<f64>)>{
         let d=Tensor::from_slice(&a).to_kind(u.kind()).to_device(u.device()).unsqueeze(0).matmul(&u).squeeze_dim(0);
         if !finite(&d)||u.matmul(&d).min().double_value(&[])< -1e-7{return Err("no numerically valid common descent across actual groups".into());}return Ok((-d,all_norms));
     }
-    let mut best:Option<(f64,Tensor)>=None;
-    for mask in 1..(1usize<<k){
-        let ix:Vec<i64>=(0..k).filter(|i|mask&(1<<i)!=0).map(|i|i as i64).collect();
-        let ti=Tensor::from_slice(&ix).to_device(gram.device());let m=ix.len() as i64;
-        let g=gram.index_select(0,&ti).index_select(1,&ti);let a=&g+Tensor::eye(m,(Kind::Double,gram.device()))*1e-12;
-        let ones=Tensor::ones([m,1],(Kind::Double,gram.device()));let w=Tensor::linalg_solve(&a,&ones,true).squeeze_dim(-1);
-        let w=&w/w.sum(Kind::Double);if !finite(&w) || w.min().double_value(&[])< -1e-8{continue;}
-        let w=w.clamp_min(0.);let w=&w/w.sum(Kind::Double);let v=w.unsqueeze(0).matmul(&g).matmul(&w.unsqueeze(1)).double_value(&[0,0]);
-        if best.as_ref().map(|b|v<b.0).unwrap_or(true){let dir=w.to_kind(u.kind()).unsqueeze(0).matmul(&u.index_select(0,&ti)).squeeze_dim(0);best=Some((v,dir));}
+    // All subset solves remain on the model device. Batch equal-size faces
+    // into one small solve, then bring back only finite objective scalars for
+    // selecting the mathematically identical active set. Never materialize
+    // millions of coordinates for losing faces.
+    let mut best:Option<(f64,usize,Vec<i64>,Tensor)>=None;
+    for m in 1..=k {
+        let faces:Vec<(usize,Vec<i64>)>=(1..1usize<<k).filter(|mask|mask.count_ones() as usize==m).map(|mask|(mask,(0..k).filter(|i|mask&(1<<i)!=0).map(|i|i as i64).collect())).collect();
+        let n=faces.len() as i64;let mm=m as i64;
+        let indices:Vec<i64>=faces.iter().flat_map(|(_,ix)|ix.iter().flat_map(move |i|ix.iter().map(move |j|i*k as i64+j))).collect();
+        let ids=Tensor::from_slice(&indices).to_device(gram.device());
+        let g=gram.flatten(0,-1).index_select(0,&ids).reshape([n,mm,mm]);
+        let a=&g+Tensor::eye(mm,(Kind::Double,gram.device()))*1e-12;
+        let ones=Tensor::ones([n,mm,1],(Kind::Double,gram.device()));
+        let w=Tensor::linalg_solve(&a,&ones,true).squeeze_dim(-1);
+        let w=&w/w.sum_dim_intlist(&[1i64][..],true,Kind::Double);
+        let valid=w.isfinite().all_dim(1,false).logical_and(&w.min_dim(1,false).0.ge(-1e-8));
+        let w=w.clamp_min(0.);let w=&w/w.sum_dim_intlist(&[1i64][..],true,Kind::Double);
+        let vals=w.unsqueeze(1).bmm(&g).bmm(&w.unsqueeze(2)).reshape([n]);
+        let scores=vals.where_self(&valid,&Tensor::full_like(&vals,f64::INFINITY)).to_device(tch::Device::Cpu);
+        let scores=Vec::<f64>::try_from(&scores).map_err(|e|e.to_string())?;
+        for (i,v) in scores.into_iter().enumerate(){if !v.is_finite(){continue}let(mask,ix)=&faces[i];if best.as_ref().is_none_or(|b|v<b.0||(v==b.0&&*mask<b.1)){best=Some((v,*mask,ix.clone(),w.get(i as i64)));}}
     }
-    let Some((_,d))=best else{return Err("no finite common simplex direction".into())};
+    let Some((_,_,ix,w))=best else{return Err("no finite common simplex direction".into())};
+    let ti=Tensor::from_slice(&ix).to_device(u.device());let d=w.to_kind(u.kind()).unsqueeze(0).matmul(&u.index_select(0,&ti)).squeeze_dim(0);
     if u.matmul(&d).min().double_value(&[])< -1e-7{return Err("no common descent".into())}Ok((-d,all_norms))
 }
 fn evaluate<F>(replay:&mut F,params:&BTreeMap<String,Tensor>,names:&BTreeSet<String>)->R<Vec<VerifiedLoss>> where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>> {
@@ -370,30 +581,42 @@ fn set_candidate_version(chart:&EffectiveChart,params:&mut BTreeMap<String,Tenso
 /// callback is mandatory; no unconditional parameter update path exists.
 /// A rejection restores parameters, codec version, and all optimizer moments;
 /// the owning session commits its persistent state/event pointer only on accept.
-pub fn verified_step<F>(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState,groups:&[LossGroup],mut replay:F)->R<UpdateReport>
+pub fn verified_step<F>(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState,groups:&[LossGroup],replay:F)->R<UpdateReport>
+where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>> {
+    verified_step_with_real_guard(params,optimizer,groups,replay,None)
+}
+/// Optional actual-risk guard. Its callback is responsible for genuine
+/// matched external outcomes and fixed reference/tolerance, not proxy losses.
+/// When supplied, the guard decides admissibility after finite local replay;
+/// a worsening proxy alone is not a hard protection on established capability.
+/// An independent frozen external evaluation is still necessary to claim
+/// capability improvement; a callback used for candidate selection is training.
+pub fn verified_step_with_real_guard<F>(params:&mut BTreeMap<String,Tensor>,optimizer:&mut OptimizerState,groups:&[LossGroup],mut replay:F,mut real_guard:Option<&mut dyn FnMut(&BTreeMap<String,Tensor>)->R<bool>>)->R<UpdateReport>
 where F:FnMut(&BTreeMap<String,Tensor>)->R<Vec<VerifiedLoss>> {
     if groups.is_empty() || groups.iter().any(|g|g.loss.numel()!=1||!finite(&g.loss)){return Err("no valid scalar real outcome groups".into());} if optimizer.steps==u64::MAX || !optimizer.beta1.is_finite() || !optimizer.beta2.is_finite() || !(0.0..1.0).contains(&optimizer.beta1) || !(0.0..1.0).contains(&optimizer.beta2) {return Err("invalid optimizer state before transaction".into());}
     let names:BTreeSet<_>=groups.iter().map(|g|g.name.clone()).collect();if names.len()!=groups.len(){return Err("duplicate actual objective names".into());}
-    if live_native(params) && (optimizer.native_geometry_version!=NATIVE_GEOMETRY_VERSION || optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM || DORMANT_PARAMETERS.iter().any(|k|params.get(*k).map(|t|t.requires_grad()).unwrap_or(true)) || optimizer.moments.keys().any(|n|DORMANT_PARAMETERS.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str()))) {return Err("live native optimization requires explicit one-time geometry v8 migration".into());} let chart=EffectiveChart::new(params)?;
+    if (11..=13).contains(&optimizer.native_geometry_version){if V11_RETIRED.iter().any(|n|params.get(*n).is_none_or(|t|t.requires_grad()))||optimizer.moments.keys().any(|n|V11_RETIRED.contains(&n.as_str()))||(if optimizer.native_geometry_version==13{&QUERY_V13_SHAPES[..]}else{&QUERY_PARAMETER_SHAPES[..]}).iter().any(|(n,s)|params.get(*n).is_none_or(|t|!t.requires_grad()||t.size()!=*s)){return Err("invalid active native query optimizer coordinates".into());}} if live_native(params) && (!(9..=NATIVE_GEOMETRY_VERSION).contains(&optimizer.native_geometry_version) || optimizer.coordinate_system!=NATIVE_COORDINATE_SYSTEM || DORMANT_PARAMETERS.iter().any(|k|params.get(*k).map(|t|t.requires_grad()).unwrap_or(true)) || optimizer.moments.keys().any(|n|DORMANT_PARAMETERS.contains(&n.as_str())||LEGACY_SPLIT_MOMENTS.contains(&n.as_str()))) {return Err("live native optimization requires explicit versioned native migration".into());} let chart=EffectiveChart::new(params)?;
     let mut report=UpdateReport::rejected("no strict common improvement");report.objective_names=groups.iter().map(|g|g.name.clone()).collect();report.objective_values=groups.iter().map(|g|g.loss.reshape([]).double_value(&[])).collect();
     let run=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->R<Option<BTreeMap<String,Moment>>>{
         let rows=Tensor::stack(&groups.iter().enumerate().map(|(i,g)|chart.row(params,&g.loss,i+1<groups.len())).collect::<R<Vec<_>>>()?,0);
-        let (common,norms)=common_direction(&rows)?;report.gradient_norms=norms;
+        let (euclidean,norms)=common_direction(&rows)?;report.gradient_norms=norms;let common=if optimizer.moments.is_empty(){euclidean}else{metric_common_direction(&chart,&rows,optimizer).unwrap_or(euclidean)};
         if norm(&common)<1e-8{return Ok(None);}
         let raw=-&common;let mut moments=clone_moments(&optimizer.moments);let mut off=0;let mut pieces=vec![];
         for (name,size) in chart.names.iter().zip(&chart.sizes){let g=raw.narrow(0,off,*size as i64).reshape(chart.base[name].size());off+=*size as i64;
             let d=if name=="code" && chart.effective.is_some(){let (d,o,_,_)=chart.effective.as_ref().unwrap();Tensor::cat(&[direction("readout_W",&g.narrow(1,0,*d),0,optimizer.beta1,optimizer.beta2,optimizer.steps,&mut moments)?,direction("input_O",&g.narrow(1,*d,*o),0,optimizer.beta1,optimizer.beta2,optimizer.steps,&mut moments)?],1)}else{direction(name,&g,tensor_axes(name),optimizer.beta1,optimizer.beta2,optimizer.steps,&mut moments)?};pieces.push(d.flatten(0,-1));}
-        let mut change=Tensor::cat(&pieces,0)*optimizer.lr;
+        // The common direction already includes the square-root metric transformation. Momentum can determine scalar length only; never rotate the mapped common direction.
+        let adaptive_norm=norm(&Tensor::cat(&pieces,0));let common_norm=norm(&common);
+        let change=&common/common_norm*(optimizer.lr*adaptive_norm);
         if !finite(&change) || !optimizer.lr.is_finite() || optimizer.lr<=0.{return Err("invalid actual update".into());}
         let bad=|slopes:&Tensor|->bool {(0..groups.len()).any(|i|report.gradient_norms[i]>1e-12 && slopes.double_value(&[i as i64])>1e-10)};
-        if bad(&rows.matmul(&change)){change=&common/norm(&common)*norm(&change);}
+        
         if bad(&rows.matmul(&change)){report.reason="moment/preconditioner conflict with actual common descent".into();return Ok(None);}
         report.verified_before=evaluate(&mut replay,params,&names)?;
         for scale in [1.,0.5,0.25,0.125,0.0625,0.03125,0.015625]{
             chart.write(params,&change,scale)?;set_candidate_version(&chart,params)?;
             let current=match evaluate(&mut replay,params,&names){Ok(v)=>v,Err(e)=>{report.reason=e;chart.restore(params)?;continue;}};
-            let good=current.iter().zip(&report.verified_before).all(|(a,b)|a.value<=b.value+1e-8) && current.iter().zip(&report.verified_before).any(|(a,b)|a.value<b.value-1e-8);
-            if good {report.accepted=true;report.actual_scale=scale;report.verified_after=current;report.reason="finite same-event objective replay passed; real capability improvement requires new actual tasks".into();report.accepted_update_norm=norm(&(&change*scale));let slopes=rows.matmul(&(&change*scale));report.slopes=(0..groups.len()).map(|i|slopes.double_value(&[i as i64])).collect();report.codec_version=codec_version(params);return Ok(Some(moments));}
+            let good=if let Some(guard)=real_guard.as_deref_mut(){no_grad(||guard(params))?}else{current.iter().zip(&report.verified_before).all(|(a,b)|a.value<=b.value+1e-8) && current.iter().zip(&report.verified_before).any(|(a,b)|a.value<b.value-1e-8)};
+            if good {report.accepted=true;report.actual_scale=scale;report.verified_after=current;report.reason=if real_guard.is_some(){"finite candidate plus supplied actual-risk admissibility passed; independent capability evaluation still required"}else{"finite same-event objective replay passed; real capability improvement requires new actual tasks"}.into();report.accepted_update_norm=norm(&(&change*scale));let slopes=rows.matmul(&(&change*scale));report.slopes=(0..groups.len()).map(|i|slopes.double_value(&[i as i64])).collect();report.codec_version=codec_version(params);return Ok(Some(moments));}
         }Ok(None)
     }));
     match run {Ok(Ok(Some(moments)))=>{optimizer.steps=optimizer.steps.checked_add(1).ok_or("optimizer step overflow")?;optimizer.moments=moments;Ok(report)},Ok(Ok(None))=>{chart.restore(params)?;Ok(report)},Ok(Err(e))=>{chart.restore(params)?;Err(e)},Err(_)=>{chart.restore(params)?;Err("tensor backend panic; complete parameter/codec rollback".into())}}
@@ -501,7 +724,7 @@ pub fn actual_information_loss(credit:&DecisionCredit,before:&Tensor,after:&Tens
 /// prevents crediting unexecuted/replaced plans or decisions after feedback.
 pub fn joint_causal_credit(credits:&[DecisionCredit],receipts:&[OutcomeReceipt],baselines:&BTreeMap<u64,f64>)->R<Tensor>{
     if receipts.is_empty(){return Err("no actual outcome credit receipts".into());}
-    let mut terms=vec![];let mut seen=BTreeSet::new();for r in receipts{if !seen.insert(r.decision_id){return Err("duplicate actual decision credit".into());}let c=credits.iter().find(|c|c.decision_id==r.decision_id).ok_or("missing original selected action log-density")?;terms.push(causal_score_loss(c,r,*baselines.get(&r.decision_id).ok_or("missing causal baseline; use actual matched contrast or omit unidentified credit")?)?);}
+    let mut terms=vec![];let mut seen=BTreeSet::new();for r in receipts{if !seen.insert(r.decision_id){return Err("duplicate actual decision credit".into());}let c=credits.iter().find(|c|c.decision_id==r.decision_id).ok_or("missing original selected action log-density")?;terms.push(causal_score_loss(c,r,*baselines.get(&r.decision_id).unwrap_or(&0.))?);}
     let k=terms[0].kind();Ok(Tensor::stack(&terms,0).sum(k))
 }
 #[cfg(test)]mod measurement_tests{
@@ -533,7 +756,7 @@ pub fn joint_causal_credit(credits:&[DecisionCredit],receipts:&[OutcomeReceipt],
     // Re-established active moments on later loads must never be reset again.
     opt.moments.insert("brain_write.weight".into(),Moment{m:Tensor::from(0.4_f64),v:Tensor::from(0.2_f64),covariance:vec![],t:1});
     let again=migrate_native_v7(&mut p,&mut opt).unwrap();assert!(again.archived_dormant_moments.is_empty()&&again.reset_changed_moments.is_empty());assert_eq!(opt.moments["brain_write.weight"].m.double_value(&[]),0.4);
-    migrate_native_v8(&mut p,&mut opt).unwrap();let g=LossGroup{name:"real".into(),loss:p["rec.weight"].square()};let report=verified_step(&mut p,&mut opt,&[g],|m|Ok(vec![VerifiedLoss{name:"real".into(),value:m["rec.weight"].square().double_value(&[])}])).unwrap();
+    migrate_native_v9(&mut p,&mut opt).unwrap();let g=LossGroup{name:"real".into(),loss:p["rec.weight"].square()};let report=verified_step(&mut p,&mut opt,&[g],|m|Ok(vec![VerifiedLoss{name:"real".into(),value:m["rec.weight"].square().double_value(&[])}])).unwrap();
     assert!(report.accepted);assert_eq!(opt.steps,190);assert!(p["rec.weight"].double_value(&[])<1.);for n in DORMANT_PARAMETERS{assert!(p[n].equal(&original[n]));}assert!(!opt.moments.contains_key("readout_W")&&!opt.moments.contains_key("input_O"));
  }
  #[test]fn direct_optimizer_rejects_unmigrated_native_field(){let(mut p,mut opt)=native_fixture();let g=LossGroup{name:"real".into(),loss:p["rec.weight"].square()};assert!(verified_step(&mut p,&mut opt,&[g],|_|Ok(vec![VerifiedLoss{name:"real".into(),value:1.}])).is_err());assert_eq!(opt.steps,189);}
@@ -578,8 +801,8 @@ pub fn joint_causal_credit(credits:&[DecisionCredit],receipts:&[OutcomeReceipt],
     let rows:Vec<_>=trials.iter().enumerate().map(|(i,t)|WeightedPolicyTrajectory{trial:*t,credits:&credits[i],receipts:&receipts[i],weight:1.}).collect();
     assert_eq!(policy_advantages(&trials).unwrap(),vec![Some(-1.),Some(1.)]);let loss=shared_policy_loss(&rows).unwrap().unwrap();let d=Tensor::run_backward(&[loss],&[theta],false,false).remove(0).double_value(&[]);assert!((d+0.5).abs()<1e-12,"successful actual choice must gain probability under descent: {d}");
  }
- #[test]fn unrelated_or_singleton_trials_require_actual_past_baseline(){
-    assert_eq!(policy_advantages(&[trial(1,1,1.,None),trial(2,2,0.,None)]).unwrap(),vec![None,None]);
+ #[test]fn unrelated_or_singleton_trials_use_actual_zero_or_past_baseline(){
+    assert_eq!(policy_advantages(&[trial(1,1,1.,None),trial(2,2,0.,None)]).unwrap(),vec![Some(1.),Some(0.)]);
     let t=trial(1,1,1.,Some(PastBaseline{known_at_seq:8,value:0.2}));assert_eq!(policy_advantages(&[t]).unwrap(),vec![Some(0.8)]); // real nonzero contrast not suppressed just because this attempt failed
     assert!(policy_advantages(&[trial(1,1,1.,Some(PastBaseline{known_at_seq:13,value:1.}))]).is_err());
     assert!(policy_advantages(&[trial(1,1,1.,None),trial(1,1,1.,None)]).is_err());
@@ -597,5 +820,159 @@ pub fn joint_causal_credit(credits:&[DecisionCredit],receipts:&[OutcomeReceipt],
     for (n,t) in &ck.parameters{assert_eq!(bytes(t),bytes(&params[n]));}for(n,m)in &ck.optimizer.moments{let o=&old[n];assert_eq!(m.t,o.t);assert_eq!(bytes(&m.m),bytes(&o.m));assert_eq!(bytes(&m.v),bytes(&o.v));for(a,b)in m.covariance.iter().zip(&o.covariance){assert_eq!(bytes(a),bytes(b));}}
     let again=migrate_native_v8(&mut ck.parameters,&mut ck.optimizer).unwrap();assert!(again.reset_changed_moments.is_empty());assert_eq!(std::fs::read(path.join("manifest.json")).unwrap(),manifest);assert_eq!(std::fs::read(path.join("tensors.bin")).unwrap(),payload);
     println!("actual 09h geometry8: {} untouched tensors, {} retained moments, {} reset changed roles, step {}",ck.parameters.len(),ck.optimizer.moments.len(),audit.reset_changed_moments.len(),audit.steps);
+ }
+}
+
+
+
+
+
+#[cfg(test)]mod unified1251_tests{
+ use super::*;
+ #[test]fn exact_pool_unequal_microbatches(){let x=Tensor::from(2f64).set_requires_grad(true);let a=vec![PooledLossGroup{name:"pair".into(),numerator:x.square(),denominator:1.}];let b=vec![PooledLossGroup{name:"pair".into(),numerator:(&x-1.).square()*3.,denominator:3.}];let g=pool_loss_groups(&[a,b]).unwrap();assert_eq!(g[0].loss.double_value(&[]),1.75);let d=Tensor::run_backward(&[&g[0].loss],&[&x],false,false).remove(0);assert_eq!(d.double_value(&[]),2.5);}
+ #[test]fn metric_transform_before_common_preserves_counterexample(){let mut p=BTreeMap::new();p.insert("x".into(),Tensor::zeros([2],(Kind::Double,tch::Device::Cpu)).set_requires_grad(true));let mut moments=BTreeMap::new();moments.insert("x".into(),Moment{m:Tensor::zeros([2],(Kind::Double,tch::Device::Cpu)),v:Tensor::from_slice(&[0.0625f64,1.])*0.02,covariance:vec![],t:1});let o=OptimizerState{steps:1,lr:0.01,beta1:0.9,beta2:0.98,coordinate_system:"test".into(),native_geometry_version:9,moments};let chart=EffectiveChart::new(&p).unwrap();let rows=Tensor::from_slice(&[1f64,0.,-0.6,0.8]).reshape([2,2]);let euclidean=common_direction(&rows).unwrap().0;let wrong=&euclidean*Tensor::from_slice(&[4f64,1.]);assert!(rows.matmul(&wrong).max().double_value(&[])>0.);let actual=metric_common_direction(&chart,&rows,&o).unwrap();assert!(rows.matmul(&actual).max().double_value(&[])<0.);}
+ #[test]fn singleton_unbiased_and_equal_actual_matched_zero(){let t=PolicyTrial{trial_id:1,condition_id:1,first_decision_seq:5,outcome_seq:8,actual_loss:1.,past_baseline:None};assert_eq!(policy_advantages(&[t]).unwrap(),vec![Some(1.)]);let t2=PolicyTrial{trial_id:2,first_decision_seq:10,outcome_seq:12,..t};assert_eq!(policy_advantages(&[t,t2]).unwrap(),vec![Some(0.),Some(0.)]);}
+ #[test]fn zero_gradient_local_guard_is_still_evaluated(){let mut p=BTreeMap::new();p.insert("x".into(),Tensor::from(0f64).set_requires_grad(true));let mut o=OptimizerState{steps:0,lr:0.1,beta1:0.9,beta2:0.98,coordinate_system:"test".into(),native_geometry_version:9,moments:BTreeMap::new()};let g=vec![LossGroup{name:"proxy".into(),loss:(&p["x"]-1.).square()},LossGroup{name:"at_zero_grad".into(),loss:p["x"].square()}];let r=verified_step(&mut p,&mut o,&g,|p|Ok(vec![VerifiedLoss{name:"proxy".into(),value:(&p["x"]-1.).square().double_value(&[])},VerifiedLoss{name:"at_zero_grad".into(),value:p["x"].square().double_value(&[])}])).unwrap();assert!(!r.accepted);assert_eq!(p["x"].double_value(&[]),0.);}
+}
+
+#[cfg(test)]
+mod actual_v9_217_migration {
+    use super::*;
+    #[test]
+    fn retained_actual_217_values_and_moments(){
+        let path=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("private/native30_course_09i");
+        let manifest=std::fs::read(path.join("manifest.json")).unwrap();let payload=std::fs::read(path.join("tensors.bin")).unwrap();
+        let mut cp=crate::checkpoint::load_checkpoint(&path,tch::Device::Cpu).unwrap();assert_eq!(cp.optimizer.steps,217);
+        let old=clone_moments(&cp.optimizer.moments);let parameters=clone_map(&cp.parameters);let working=cp.runtime.as_ref().unwrap().working.copy();let persistent=cp.runtime.as_ref().unwrap().persistent.copy();
+        let a=migrate_native_v9(&mut cp.parameters,&mut cp.optimizer).unwrap();assert_eq!(a.previous_geometry,8);assert_eq!(a.current_geometry,9);assert_eq!(cp.optimizer.steps,217);
+        for (n,t) in &cp.parameters{assert!(t.equal(&parameters[n]));}for(n,m)in &cp.optimizer.moments{let o=&old[n];assert_eq!(m.t,o.t);assert!(m.m.equal(&o.m)&&m.v.equal(&o.v));for(a,b)in m.covariance.iter().zip(&o.covariance){assert!(a.equal(b));}}
+        assert!(working.equal(&cp.runtime.as_ref().unwrap().working)&&persistent.equal(&cp.runtime.as_ref().unwrap().persistent));
+        assert_eq!(std::fs::read(path.join("manifest.json")).unwrap(),manifest);assert_eq!(std::fs::read(path.join("tensors.bin")).unwrap(),payload);
+        println!("actual 217 v9: {} unchanged parameter tensors, {} retained old effective blocks, {} role-changed reset, dual H unchanged",cp.parameters.len(),a.retained_moments.len(),a.reset_changed_moments.len());
+    }
+}
+
+#[cfg(test)]
+mod query_v11_migration_tests{
+    use super::*;
+    #[test]
+    fn actual_09j_query_migration_no_old_value_change_or_step_reset(){
+        let path=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("private/native31_course_09j");
+        if !path.exists(){return;}
+        let manifest=std::fs::read(path.join("manifest.json")).unwrap();let payload=std::fs::read(path.join("tensors.bin")).unwrap();
+        let mut cp=crate::checkpoint::load_checkpoint(&path,tch::Device::Cpu).unwrap();
+        let old=clone_map(&cp.parameters);let old_count=cp.optimizer.moments.len();let step=cp.optimizer.steps;
+        let audit=migrate_native_v11(&mut cp.parameters,&mut cp.optimizer).unwrap();
+        assert_eq!(audit.current_geometry,11);assert_eq!(step,219);assert_eq!(cp.optimizer.steps,step);
+        assert_eq!(audit.reset_changed_moments.len(),old_count);assert!(cp.optimizer.moments.is_empty());assert_eq!(cp.parameters.len(),old.len()+10);
+        for (n,x) in old {assert!(cp.parameters[&n].equal(&x));}
+        for n in V11_RETIRED {assert!(!cp.parameters[n].requires_grad())}
+        for(n,sh)in QUERY_PARAMETER_SHAPES {let x=&cp.parameters[n];assert_eq!(x.size(),sh);assert!(x.requires_grad()&&finite(x));let rms=x.to_kind(Kind::Double).square().mean(Kind::Double).sqrt().double_value(&[]);assert!((rms-0.25/(*sh.last().unwrap() as f64).sqrt()).abs()<1e-6);}
+        let first=clone_map(&cp.parameters);let again=migrate_native_v11(&mut cp.parameters,&mut cp.optimizer).unwrap();assert!(again.reset_changed_moments.is_empty());
+        for(n,x)in first{assert!(cp.parameters[&n].equal(&x));}
+        assert_eq!(std::fs::read(path.join("manifest.json")).unwrap(),manifest);assert_eq!(std::fs::read(path.join("tensors.bin")).unwrap(),payload);
+        println!("actual 09j geometry11: {} unchanged old values, 10 inherited query values, {} historical moments reset, steps {}",cp.parameters.len()-10,old_count,step);
+    }
+}
+#[cfg(test)]
+mod query_v12_migration_tests{
+    use super::*;
+    #[test]
+    fn actual_09l_observation_joint_units_no_unrelated_change(){
+        let path=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("private/native33_v11_09l");
+        if !path.exists(){return;}
+        let manifest=std::fs::read(path.join("manifest.json")).unwrap();let payload=std::fs::read(path.join("tensors.bin")).unwrap();
+        let mut cp=crate::checkpoint::load_checkpoint(&path,tch::Device::Cpu).unwrap();
+        let old=clone_map(&cp.parameters);let old_count=cp.optimizer.moments.len();let step=cp.optimizer.steps;
+        let (audit,scales)=migrate_native_v12(&mut cp.parameters,&mut cp.optimizer).unwrap();
+        assert_eq!(audit.current_geometry,12);assert_eq!(step,218);assert_eq!(cp.optimizer.steps,step);
+        assert_eq!(audit.reset_changed_moments.len(),old_count);assert!(cp.optimizer.moments.is_empty());assert_eq!(cp.parameters.len(),old.len());assert_eq!(scales.len(),12);
+        for (n,x) in &old {if n!="observation_action.weight"&&n!="observation_action.bias"{assert!(cp.parameters[n].equal(x));}}
+        let w=&cp.parameters["observation_action.weight"];let b=&cp.parameters["observation_action.bias"];
+        let d=Tensor::from_slice(&scales).to_kind(w.kind());
+        assert!((w*&d.reshape([12,1])-&old["observation_action.weight"]).abs().max().double_value(&[])<2e-6);
+        assert!((b*&d-&old["observation_action.bias"]).abs().max().double_value(&[])<2e-6);
+        let norms=(w.to_kind(Kind::Double).square().sum_dim_intlist(&[1i64][..],false,Kind::Double)+b.to_kind(Kind::Double).square()).sqrt();
+        assert!(norms.max().double_value(&[])<=1.000001);
+        let first=clone_map(&cp.parameters);let (_,scales2)=migrate_native_v12(&mut cp.parameters,&mut cp.optimizer).unwrap();assert!(scales2.is_empty());
+        for(n,x)in first{assert!(cp.parameters[&n].equal(&x));}
+        assert_eq!(std::fs::read(path.join("manifest.json")).unwrap(),manifest);assert_eq!(std::fs::read(path.join("tensors.bin")).unwrap(),payload);
+        println!("actual 09l geometry12: observation positive row divisors {:?}, {} historical moments reset, steps {}",scales,old_count,step);
+    }
+}
+#[cfg(test)]
+mod query_v13_migration_tests{
+    use super::*;
+    #[test]
+    fn actual_v12_expansion_old_coordinates_and_nonzero_new_trainable(){
+        let path=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("private/native34_v12_info_1m_218");
+        if !path.exists(){return;}
+        let manifest=std::fs::read(path.join("manifest.json")).unwrap();let payload=std::fs::read(path.join("tensors.bin")).unwrap();
+        let mut cp=crate::checkpoint::load_checkpoint(&path,tch::Device::Cpu).unwrap();
+        let old=clone_map(&cp.parameters);let step=cp.optimizer.steps;let moment_count=cp.optimizer.moments.len();
+        let old_count=cp.parameters.values().filter(|x|x.requires_grad()).map(Tensor::numel).sum::<usize>();
+        let audit=migrate_native_v13(&mut cp.parameters,&mut cp.optimizer).unwrap();
+        assert_eq!(step,218);assert_eq!(audit.current_geometry,13);assert_eq!(cp.optimizer.steps,step);assert_eq!(audit.reset_changed_moments.len(),moment_count);
+        for (name,x) in &old {if !name.starts_with("query_"){assert!(cp.parameters[name].equal(x));}}
+        let idx=Tensor::from_slice(&v13_old_context_indices());
+        for(n,sh)in QUERY_V13_SHAPES{
+            let x=&cp.parameters[n];assert_eq!(x.size(),sh);assert!(x.requires_grad()&&finite(x));
+            if n=="query_k"{assert_eq!(x.abs().max().double_value(&[]),0.);continue;}
+            let mut mask=Tensor::zeros_like(x);
+            let embedded=match n{
+                "query_K"=>{let _=mask.narrow(2,0,48).fill_(1.);x.narrow(2,0,48)},
+                "query_A"|"query_C"=>{let _=mask.narrow(0,0,48).narrow(1,0,48).fill_(1.);x.narrow(0,0,48).narrow(1,0,48)},
+                "query_B"|"query_D"|"query_a"=>{let _=mask.narrow(0,0,48).fill_(1.);x.narrow(0,0,48)},
+                _=>{let _=mask.index_fill_(1,&idx,1.);x.index_select(1,&idx)}
+            };
+            assert!(embedded.equal(&old[n]),"{n} old coordinate changed");
+            let new=x.masked_select(&mask.eq(0.));assert!(new.numel()>0&&new.std(false).double_value(&[])>0.);assert!(new.abs().max().double_value(&[])>0.);
+        }
+        let new_count=cp.parameters.values().filter(|x|x.requires_grad()).map(Tensor::numel).sum::<usize>();
+        let expected_add:usize=QUERY_V13_SHAPES.iter().zip(QUERY_PARAMETER_SHAPES).map(|((_,a),(_,b))|(a.iter().product::<i64>()-b.iter().product::<i64>()) as usize).sum::<usize>()+96;
+        assert_eq!(new_count-old_count,expected_add);
+        let again=migrate_native_v13(&mut cp.parameters,&mut cp.optimizer).unwrap();assert!(again.reset_changed_moments.is_empty());
+        assert_eq!(std::fs::read(path.join("manifest.json")).unwrap(),manifest);assert_eq!(std::fs::read(path.join("tensors.bin")).unwrap(),payload);
+        println!("actual v13 query expansion: old trainable {}, new trainable {}, added {}, step {}",old_count,new_count,expected_add,step);
+    }
+}
+#[cfg(test)]
+mod batched_optimizer_math_tests{
+ use super::*;
+ #[test] fn cuda_actual_v13_metric_scalar_block_after_observation(){
+    assert!(crate::device::cuda_available().unwrap(),"actual CUDA required");
+    let dev=tch::Device::Cuda(0);
+    let path=std::path::Path::new("private/native36_v13_parallel_09n");
+    let mut cp=crate::checkpoint::load_checkpoint(path,dev).unwrap();
+    assert_eq!(cp.optimizer.steps,226);assert_eq!(cp.optimizer.native_geometry_version,13);
+    let state=cp.runtime.take().unwrap();
+    let mut s=crate::runtime::Session::new(crate::field::Model::new_at(cp.parameters,cp.manifest.legacy_geometry.residual_transport_strength,13).unwrap(),state.working,Some(state.persistent)).unwrap();
+    let source=s.publish_available(&crate::physical::RawSource::text("actual measured CUDA scalar-coordinate regression"),0.,None).unwrap();
+    let n=s.available()[0].pairs;
+    let mut c=s.model.observation_control(s.working(),n,0.,0.,false).unwrap();
+    c.mode=0;c.center=n/2;c.radius=2;c.duration=0.02;c.precision=0.;c.latent=None;c.logp=s.working().sum(s.working().kind())*0.;
+    let id=s.start_observation(source,c,0.,false).unwrap();s.complete_observation(id,0.03,false).unwrap();
+    let groups=s.actual_objectives(&[]).unwrap();assert!(groups.len()>=2);
+    let chart=EffectiveChart::new(&s.model.parameters).unwrap();
+    let scalars=chart.names.iter().filter(|k|chart.base[*k].dim()==0).cloned().collect::<Vec<_>>();assert!(!scalars.is_empty());
+    let rows=Tensor::stack(&groups.iter().enumerate().map(|(i,g)|chart.row(&s.model.parameters,&g.loss,i+1<groups.len()).unwrap()).collect::<Vec<_>>(),0);
+    let batch=chart_metric_root(&chart,&rows,&cp.optimizer).unwrap();
+    let serial=Tensor::stack(&(0..rows.size()[0]).map(|i|chart_metric_root(&chart,&rows.get(i),&cp.optimizer).unwrap()).collect::<Vec<_>>(),0);
+    let rel=(&batch-&serial).abs().max().double_value(&[])/(1.+serial.abs().max().double_value(&[]));assert!(rel<1e-5,"actual scalar block relative error {rel}");
+    let d=metric_common_direction(&chart,&rows,&cp.optimizer).unwrap();assert!(finite(&d));
+    let slopes=rows.matmul(&d);println!("actual 226 CUDA, {} objective groups, scalar blocks {:?}, shape {:?}, relative error {}, max slope {}",groups.len(),scalars,batch.size(),rel,slopes.max().double_value(&[]));
+ }
+ #[test] fn batched_metric_and_gpu_small_faces_keep_common_descent(){
+    let dev=if tch::Cuda::is_available(){tch::Device::Cuda(0)}else{tch::Device::Cpu};
+    let mut p=BTreeMap::new();p.insert("tensor_brain_read".into(),Tensor::zeros([2,2,2],(Kind::Double,dev)).set_requires_grad(true));
+    let mut ms=BTreeMap::new();let cov=Tensor::from_slice(&[2.,0.2,0.2,1.]).to_device(dev).reshape([2,2]);
+    ms.insert("tensor_brain_read".into(),Moment{m:Tensor::zeros([2,2,2],(Kind::Double,dev)),v:Tensor::from(0.5f64).to_device(dev),covariance:vec![cov.shallow_clone(),cov.shallow_clone(),cov],t:1});
+    let opt=OptimizerState{steps:1,lr:0.01,beta1:0.9,beta2:0.98,coordinate_system:"test".into(),native_geometry_version:9,moments:ms};let chart=EffectiveChart::new(&p).unwrap();
+    let rows=Tensor::from_slice(&[1.,0.2,0.3,0.4,0.2,0.1,0.1,0.2, -0.1,0.7,0.6,0.1,0.1,0.2,0.3,0.4, 0.2,-0.1,0.8,0.2,0.3,0.5,0.4,0.2]).to_device(dev).reshape([3,8]);
+    let batch=chart_metric_root(&chart,&rows,&opt).unwrap();
+    let serial=Tensor::stack(&(0..3).map(|i|chart_metric_root(&chart,&rows.get(i),&opt).unwrap()).collect::<Vec<_>>(),0);
+    assert!((&batch-&serial).abs().max().double_value(&[])<1e-12);
+    let dir=metric_common_direction(&chart,&rows,&opt).unwrap();
+    assert!(rows.matmul(&dir).max().double_value(&[])<0.);
  }
 }
