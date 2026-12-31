@@ -81,6 +81,47 @@ pub struct MomentRecord {
     pub t: u64,
 }
 
+fn is_false(x:&bool)->bool{!*x}
+fn is_zero_u64(x:&u64)->bool{*x==0}
+fn is_zero_f64(x:&f64)->bool{*x==0.}
+/// Last actually accepted covector update. No synthetic trust estimate
+/// is installed when importing or merely resuming a historical checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedCovectorTrust {
+    pub step:u64,
+    pub before:f64,
+    pub after:f64,
+    pub slope:f64,
+    pub delta_norm:f64,
+    /// Historical score references predate the bounded signed proxy.
+    #[serde(default,skip_serializing_if="is_false")]
+    pub bounded_score_reference: bool,
+}
+/// Actual finite comparison of a candidate line, including rejected
+/// finite trials. This is process evidence, not an optimizer moment or
+/// the receipt for an accepted parameter update.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FiniteDirectionHint {
+    pub step:u64,
+    #[serde(default,skip_serializing_if="is_zero_u64")]
+    pub risk_revision:u64,
+    #[serde(default,skip_serializing_if="is_zero_u64")]
+    pub metric_revision:u64,
+    pub family:u8,
+    pub positive_work:f64,
+    pub curvature_per_work2:f64,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub rest_curvature_per_work2:Option<f64>,
+    pub domain_work:[f64;3],
+    pub support:usize,
+    pub scale:f64,
+    pub accepted:bool,
+}
+fn all_line_hints_absent(hints:&[Option<FiniteDirectionHint>;5])->bool{
+    hints.iter().all(Option::is_none)
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptimizerRecord {
@@ -91,6 +132,12 @@ pub struct OptimizerRecord {
     pub beta2: f64,
     pub steps: u64,
     pub moments: BTreeMap<String, MomentRecord>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub trust: Option<AcceptedCovectorTrust>,
+    #[serde(default,skip_serializing_if="all_line_hints_absent")]
+    pub line_trust: [Option<FiniteDirectionHint>;5],
+    #[serde(default,skip_serializing_if="is_zero_u64")]
+    pub moment_risk_revision:u64,
 }
 
 /// Runtime continuation is persisted only at an explicitly verified,
@@ -124,9 +171,19 @@ pub struct RuntimeRecord {
     pub next_input_pair: u64,
     pub next_event_seq: u64,
     pub history_sha256: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub device_service_sha: Option<String>,
     pub sent: Vec<SentRecord>,
     #[serde(default)]
     pub closed_actual_ids: Vec<u64>,
+    #[serde(default)]
+    pub actual_loss_sum: f64,
+    #[serde(default)]
+    pub actual_loss_count: u64,
+    #[serde(default,skip_serializing_if="is_zero_f64")]
+    pub actual_physical_policy_loss_sum: f64,
+    #[serde(default,skip_serializing_if="is_zero_u64")]
+    pub actual_physical_policy_loss_count: u64,
 }
 pub struct SentState {
     pub action: u64,
@@ -143,8 +200,13 @@ pub struct RuntimeState {
     pub next_input_pair: u64,
     pub next_event_seq: u64,
     pub history_sha256: String,
+    pub device_service_sha: Option<String>,
     pub sent: Vec<SentState>,
     pub closed_actual_ids: Vec<u64>,
+    pub actual_loss_sum: f64,
+    pub actual_loss_count: u64,
+    pub actual_physical_policy_loss_sum: f64,
+    pub actual_physical_policy_loss_count: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -183,6 +245,9 @@ pub struct OptimizerState {
     pub beta2: f64,
     pub steps: u64,
     pub moments: BTreeMap<String, Moment>,
+    pub trust: Option<AcceptedCovectorTrust>,
+    pub line_trust: [Option<FiniteDirectionHint>;5],
+    pub moment_risk_revision:u64,
 }
 
 pub struct Checkpoint {
@@ -198,6 +263,8 @@ pub struct Checkpoint {
     pub loaded_manifest_sha256: String,
     // Retained only for the v12→13 chart transition to verify old state slices.
     source_v12_payload: Vec<u8>,
+    // Actual source-device old physical scale, captured before mutation.
+    source_v17_noise_bits: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -287,6 +354,73 @@ fn encode_tensor(t:&Tensor,payload:&mut Vec<u8>,grad:bool)->Result<TensorRecord>
     Ok(TensorRecord{dtype,shape,offset,nbytes:data.len() as u64,sha256:sha(data),requires_grad:grad})
 }
 
+/// Build the original record layout first, then copy each same-device and
+/// dtype tensor group in one transfer. Record order, dtype, shape, grad bit,
+/// IEEE payload (including signed zero) and SHA remain exactly unchanged.
+fn encode_batch(entries:&[(&Tensor,bool)])->Result<(Vec<TensorRecord>,Vec<u8>)>{
+    struct Group{device:Device,dtype:DType,indices:Vec<usize>}
+    let mut groups:Vec<Group>=Vec::new();
+    let mut records=Vec::with_capacity(entries.len());
+    let mut total=0usize;
+    for (i,(t,grad)) in entries.iter().enumerate(){
+        let dtype=match t.kind(){
+            Kind::Float=>DType::F32,Kind::Double=>DType::F64,Kind::Int64=>DType::I64,
+            k=>return fail(format!("unsupported checkpoint kind {k:?}")),
+        };
+        if *grad&&dtype==DType::I64{return fail("integer tensor cannot require gradients");}
+        let shape=t.size();let nbytes=checked_numel(&shape)?.checked_mul(dtype.size())
+            .ok_or_else(||CheckpointError("tensor byte count overflow".into()))?;
+        records.push(TensorRecord{dtype,shape,offset:total as u64,nbytes:nbytes as u64,
+            sha256:String::new(),requires_grad:*grad});
+        total=total.checked_add(nbytes).ok_or_else(||CheckpointError("payload length overflow".into()))?;
+        let device=t.device();
+        if let Some(g)=groups.iter_mut().find(|g|g.device==device&&g.dtype==dtype){g.indices.push(i);}
+        else{groups.push(Group{device,dtype,indices:vec![i]});}
+    }
+    let mut payload=vec![0u8;total];
+    for g in groups{
+        let mut flattened=Vec::with_capacity(g.indices.len());
+        let mut n=0usize;
+        for &i in &g.indices{
+            let count=checked_numel(&records[i].shape)?;
+            n=n.checked_add(count).ok_or_else(||CheckpointError("batch element count overflow".into()))?;
+            flattened.push(entries[i].0.detach().f_reshape([count as i64])?);
+        }
+        if n==0{continue}
+        // No scalar/GPU synchronization per record; one device-to-host
+        // transfer for this whole dtype. Only CPU data is inspected below.
+        let flat=Tensor::f_cat(&flattened,0)?.f_to_device(Device::Cpu)?.f_contiguous()?;
+        macro_rules! copy_group {
+            ($ty:ty,$finite:expr)=>{
+                {
+                    let mut data=vec![0 as $ty;n];flat.f_copy_data(&mut data,n)?;
+                    let mut cursor=0usize;
+                    for &i in &g.indices {
+                        let r=&records[i];let count=(r.nbytes as usize)/g.dtype.size();
+                        let dst=&mut payload[r.offset as usize..(r.offset+r.nbytes) as usize];
+                        for (x,b) in data[cursor..cursor+count].iter().zip(dst.chunks_exact_mut(g.dtype.size())){
+                            if !($finite)(*x){return fail("refuse saving nonfinite tensor");}
+                            b.copy_from_slice(&x.to_le_bytes());
+                        }
+                        cursor+=count;
+                    }
+                    if cursor!=n{return fail("batch checkpoint element count mismatch");}
+                }
+            };
+        }
+        match g.dtype{
+            DType::F32=>copy_group!(f32,|x:f32|x.is_finite()),
+            DType::F64=>copy_group!(f64,|x:f64|x.is_finite()),
+            DType::I64=>copy_group!(i64,|_:i64|true),
+        }
+    }
+    for r in &mut records{r.sha256=sha(&payload[r.offset as usize..(r.offset+r.nbytes) as usize]);}
+    Ok((records,payload))
+}
+fn next_record(it:&mut impl Iterator<Item=TensorRecord>)->Result<TensorRecord>{
+    it.next().ok_or_else(||CheckpointError("batch checkpoint record order exhausted".into()))
+}
+
 /// Explicitly frozen import schema. A present but missing/renamed old
 /// tensor is an error, even if a malicious manifest's count still equals 68.
 fn legacy_shapes()->BTreeMap<&'static str,Vec<i64>>{
@@ -353,9 +487,16 @@ fn validate_runtime_record<'a>(rt:&'a RuntimeRecord,initial:&TensorRecord,steps:
             ||rt.epoch>steps||rt.next_id==0||rt.next_event_seq==0||!is_hash(&rt.history_sha256){
             return fail("invalid runtime causal clocks/history cursor");
         }
+        if rt.device_service_sha.as_ref().is_some_and(|x|!is_hash(x)){
+            return fail("invalid device service profile SHA");
+        }
         if rt.closed_actual_ids.iter().any(|&id| id==0||id>=rt.next_id)
             ||rt.closed_actual_ids.windows(2).any(|x|x[0]>=x[1]) {
             return fail("invalid closed actual-action provenance IDs");
+        }
+        if !rt.actual_loss_sum.is_finite()||(rt.actual_loss_count==0&&rt.actual_loss_sum!=0.){return fail("invalid actual outcome baseline history")}
+        if !rt.actual_physical_policy_loss_sum.is_finite()||rt.actual_physical_policy_loss_sum<0.||rt.actual_physical_policy_loss_sum>rt.actual_physical_policy_loss_count as f64+f64::EPSILON*(1.+rt.actual_physical_policy_loss_count as f64)||(rt.actual_physical_policy_loss_count==0&&rt.actual_physical_policy_loss_sum!=0.){
+            return fail("invalid actual physical policy baseline history");
         }
         let mut total=0u64;
         for sent in &rt.sent{
@@ -404,21 +545,56 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
         11 if opt.coordinate_system=="native_relation_event_direct_v2"&&manifest.operator_semantics_id.as_deref()==Some("ellipsoid_query_single_write_v11")=>{},
         12 if opt.coordinate_system=="native_relation_event_direct_v2"&&manifest.operator_semantics_id.as_deref()==Some("ellipsoid_query_information_v12")=>{},
         13 if opt.coordinate_system=="native_relation_event_direct_v2"&&manifest.operator_semantics_id.as_deref()==Some("free_relation_local_query_wide_v13")=>{},
+        14 if opt.coordinate_system=="native_relation_event_direct_v2"&&manifest.operator_semantics_id.as_deref()==Some("free_relation_local_transport_continuous_v14")=>{},
+        15 if opt.coordinate_system=="native_relation_event_direct_v2"&&manifest.operator_semantics_id.as_deref()==Some("free_relation_local_transport_continuous_orthogonal_v15")=>{},
+        16 if matches!(opt.coordinate_system.as_str(),"native_relation_event_direct_v2"|"native_relation_event_covector_v3")&&manifest.operator_semantics_id.as_deref()==Some("free_relation_full_native_state_read_receipt_v16")=>{},
+        17 if matches!(opt.coordinate_system.as_str(),"native_relation_event_direct_v2"|"native_relation_event_covector_v3")&&manifest.operator_semantics_id.as_deref()==Some("free_relation_full_native_physical_receipt_v17")=>{},
+        18 if matches!(opt.coordinate_system.as_str(),"native_relation_event_direct_v2"|"native_relation_event_covector_v3")&&manifest.operator_semantics_id.as_deref()==Some("free_relation_full_native_physical_receipt_logscale_v18")=>{},
+        19 if matches!(opt.coordinate_system.as_str(),"native_relation_event_direct_v2"|"native_relation_event_covector_v3")&&manifest.operator_semantics_id.as_deref()==Some("free_relation_full_native_self_eye_command_v19")=>{},
         _=>return fail("unsupported or mismatched optimizer coordinate chart"),
     }
     if opt.coordinate_system.is_empty()||!opt.lr.is_finite()||opt.lr<=0.
         ||!opt.beta1.is_finite()||!(0. ..1.).contains(&opt.beta1)||!opt.beta2.is_finite()||!(0. ..1.).contains(&opt.beta2){
         return fail("invalid optimizer metadata");
     }
-    let state_positions=match manifest.native_geometry_version{13=>644,11|12=>486,_=>480};
+    if let Some(t)=opt.trust {
+        if opt.coordinate_system!="native_relation_event_covector_v3"||t.step!=opt.steps
+            ||[t.before,t.after,t.slope,t.delta_norm].iter().any(|v|!v.is_finite())
+            ||t.after>=t.before||t.slope>=0.||t.delta_norm<=0.{
+            return fail("invalid accepted covector trust receipt");
+        }
+    }
+    if opt.moment_risk_revision>10||(opt.moment_risk_revision>=6&&manifest.native_geometry_version!=19)||(opt.moment_risk_revision>=2&&!matches!(manifest.native_geometry_version,18|19))||(opt.moment_risk_revision!=0
+        &&(!matches!(manifest.native_geometry_version,17|18|19)||opt.coordinate_system!="native_relation_event_covector_v3")){
+        return fail("invalid optimizer moment risk revision");
+    }
+    for (family,hint) in opt.line_trust.iter().enumerate(){
+        if let Some(h)=hint{
+            if h.family as usize!=family||h.step>opt.steps||h.support==0
+                ||h.risk_revision>10||(h.risk_revision>=6&&manifest.native_geometry_version!=19)||(h.risk_revision>=2&&(!matches!(manifest.native_geometry_version,18|19)||opt.coordinate_system!="native_relation_event_covector_v3"))
+                ||(h.risk_revision!=0&&!matches!(manifest.native_geometry_version,17|18|19))
+                ||h.metric_revision>3||(h.metric_revision!=0&&!matches!(manifest.native_geometry_version,18|19))
+                ||!h.positive_work.is_finite()||h.positive_work<=0.
+                ||!h.curvature_per_work2.is_finite()||h.rest_curvature_per_work2.is_some_and(|v|!v.is_finite()||v<=0.)
+                ||!h.scale.is_finite()||h.scale<=0.
+                ||h.domain_work.iter().any(|v|!v.is_finite()||*v<0.){
+                return fail("invalid finite direction comparison hint");
+            }
+        }
+    }
+    let state_positions=match manifest.native_geometry_version{13|14|15|16|17|18|19=>644,11|12=>486,_=>480};
     if manifest.initial.shape!=[1,state_positions,2,2,2]||manifest.initial.dtype==DType::I64||manifest.initial.requires_grad{
         return fail("invalid high-order initial state shape/dtype");
     }
-    if (11..=13).contains(&manifest.native_geometry_version) {
+    if (11..=19).contains(&manifest.native_geometry_version) {
         let old=legacy_shapes();
-        let query=if manifest.native_geometry_version==13{query_v13_shapes()}else{query_v11_shapes()};
-        if manifest.parameters.len()!=old.len()+query.len(){return fail("V11 exact parameter count mismatch");}
-        for (name,shape) in old {
+        let query=if manifest.native_geometry_version>=13{query_v13_shapes()}else{query_v11_shapes()};
+        if manifest.parameters.len()!=old.len()+query.len()+(if manifest.native_geometry_version>=18{1}else{0})+(if manifest.native_geometry_version>=19{3}else{0}){return fail("V11 exact parameter count mismatch");}
+        for (name,mut shape) in old {
+            if manifest.native_geometry_version>=16{
+                if let Some((axis,extent))=v16_expanded_axis(name){shape[axis]=extent;}
+            }
+            if manifest.native_geometry_version>=17&&name=="tensor_eye_input"{shape[1]=144;}
             let rec=manifest.parameters.get(name).ok_or_else(||CheckpointError(format!("missing V11 inherited parameter {name}")))?;
             let dtype=if name=="physical_codec.geometry"||name=="physical_codec.version_counter"{DType::I64}else{DType::F32};
             if rec.shape!=shape||rec.dtype!=dtype||(V11_FROZEN_HISTORICAL.contains(&name)&&rec.requires_grad){return fail(format!("V11 inherited parameter shape/dtype/retired-role mismatch {name}"));}
@@ -426,6 +602,20 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
         for (name,shape) in query {
             let rec=manifest.parameters.get(name).ok_or_else(||CheckpointError(format!("missing V11 query parameter {name}")))?;
             if rec.shape!=shape||rec.dtype!=manifest.initial.dtype||!rec.requires_grad{return fail(format!("V11 query parameter shape/dtype/trainability mismatch {name}"));}
+        }
+    }
+    if manifest.native_geometry_version>=18{
+        let anchor=manifest.parameters.get("motor_scale_anchor").ok_or_else(||CheckpointError("missing V18 physical scale anchor".into()))?;
+        if !anchor.shape.is_empty()||anchor.dtype!=DType::F32||anchor.requires_grad{return fail("V18 scale anchor must be a frozen f32 scalar");}
+        let scale=f32::from_le_bytes(tensor_bytes(anchor,payload)?.try_into().unwrap());
+        if !scale.is_finite()||scale<=0.{return fail("V18 scale anchor must be finite and positive");}
+    }
+    if manifest.native_geometry_version==19{
+        let eye=manifest.parameters.get("tensor_eye_command").ok_or_else(||CheckpointError("missing V19 self-eye command coordinate".into()))?;
+        if eye.shape!=[120,54,2,2,2]||eye.dtype!=DType::F32||!eye.requires_grad{return fail("invalid V19 self-eye command tensor");}
+        for (name,shape) in [("observation_phase_dispersion.weight",vec![2,19]),("observation_phase_dispersion.bias",vec![2])]{
+            let r=manifest.parameters.get(name).ok_or_else(||CheckpointError(format!("missing V19 phase row factor {name}")))?;
+            if r.shape!=shape||r.dtype!=DType::F32||!r.requires_grad{return fail("invalid V19 independent phase row");}
         }
     }
     let mut entries:Vec<&TensorRecord>=manifest.parameters.values().collect();
@@ -440,9 +630,30 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
             }
             (vec![code.shape[0], if name=="readout_W"{rec.shape[1]}else{rec.shape[0]}],code.dtype,true)
         }else{
-            let para=manifest.parameters.get(name).ok_or_else(||CheckpointError(format!("moment without parameter: {name}")))?;
+            let covector=manifest.native_geometry_version>=16&&opt.coordinate_system=="native_relation_event_covector_v3";
+            let suffix=name.strip_suffix("#native_h");
+            let receipt=name.strip_suffix("#physical_receipt");
+            if suffix.is_some()&&(!covector||v16_expanded_axis(suffix.unwrap()).is_none()){
+                return fail("native_h moment suffix is only valid for an expanded covector coordinate");
+            }
+            if receipt.is_some()&&(!covector||manifest.native_geometry_version<17||receipt!=Some("tensor_eye_input")){
+                return fail("physical_receipt moment suffix is only valid for V17 tensor_eye_input");
+            }
+            let base=suffix.or(receipt).unwrap_or(name.as_str());
+            let para=manifest.parameters.get(base).ok_or_else(||CheckpointError(format!("moment without parameter: {name}")))?;
             if manifest.native_geometry_version>=7&&!para.requires_grad{return fail("native optimizer moment on dormant parameter");}
-            (para.shape.clone(),para.dtype,false)
+            let mut shape=para.shape.clone();
+            if covector {
+                if let Some((axis,_))=v16_expanded_axis(base){
+                    if suffix.is_some(){shape[axis]=164;}else{shape[axis]-=164;}
+                }
+                if manifest.native_geometry_version>=17&&base=="tensor_eye_input"{
+                    shape[1]=if receipt.is_some(){96}else{48};
+                }
+            }
+            // Both V16 subcoordinates support their own diagonal or
+            // trailing-axis covariance moments and independent step t.
+            (shape,para.dtype,false)
         };
         if m.m.shape!=expected_shape||m.m.dtype!=expected_dtype||m.v.dtype!=expected_dtype||m.t>opt.steps
           ||m.m.requires_grad||m.v.requires_grad||expected_dtype==DType::I64||split&&!m.covariance.is_empty(){
@@ -470,6 +681,7 @@ fn validate(manifest:&Manifest,payload:&[u8])->Result<()>{
         if manifest.checkpoint_parent_sha256.is_none(){return fail("pristine import cannot contain a context bank");}
         for (id,rt) in &manifest.contexts{
             if !valid_context_id(id)||rt.epoch!=main.epoch{return fail("invalid context ID or unsynchronized shared epoch");}
+            if rt.device_service_sha!=main.device_service_sha{return fail("independent contexts disagree on device service profile binding");}
             validate_runtime_record(rt,&manifest.initial,opt.steps,&mut entries)?;
         }
     }
@@ -528,9 +740,20 @@ fn validate_runtime_continuation(p:&RuntimeRecord,c:&RuntimeRecord,delta_steps:u
             ||(c.next_event_seq>p.next_event_seq&&c.history_sha256==p.history_sha256){
             return fail("runtime causal cursor/history regressed");
         }
+        // An old unbound clock may adopt the declared profile once at
+        // the new real boundary. Thereafter a bound profile is immutable.
+        if p.device_service_sha.is_some()&&p.device_service_sha!=c.device_service_sha{
+            return fail("device service profile binding regressed or changed");
+        }
         // Across a persisted session every accepted learning step must
         // advance runtime's epoch and event cursor. A save boundary cannot
         // manufacture a training step or silently reset its event lineage.
+        if c.actual_loss_count<p.actual_loss_count||(c.actual_loss_count==p.actual_loss_count&&c.actual_loss_sum!=p.actual_loss_sum){return fail("actual outcome baseline history regressed")}
+        if c.actual_physical_policy_loss_sum<p.actual_physical_policy_loss_sum||c.actual_physical_policy_loss_count<p.actual_physical_policy_loss_count
+            ||(c.actual_physical_policy_loss_count==p.actual_physical_policy_loss_count&&c.actual_physical_policy_loss_sum!=p.actual_physical_policy_loss_sum)
+            ||(c.actual_physical_policy_loss_count>p.actual_physical_policy_loss_count&&c.next_event_seq<=p.next_event_seq){
+            return fail("actual physical policy baseline history regressed");
+        }
         let delta_epoch=c.epoch-p.epoch;
         if delta_steps!=delta_epoch||(delta_steps>0&&c.next_event_seq<=p.next_event_seq){
             return fail("optimizer steps and actual runtime learning events disagree");
@@ -549,12 +772,36 @@ fn validate_runtime_continuation(p:&RuntimeRecord,c:&RuntimeRecord,delta_steps:u
 }
 fn validate_continuation(parent:&Manifest,child:&Manifest)->Result<()> {
     // The actual v8 parent composes the explicit v9 role migration and v10 full reset in a single transaction.
-    let composed=matches!((parent.native_geometry_version,child.native_geometry_version),(8,10)|(8,11));
+    let composed=matches!((parent.native_geometry_version,child.native_geometry_version),(8,10)|(8,11)|(14,16));
     if child.native_geometry_version<parent.native_geometry_version||(!composed&&child.native_geometry_version>parent.native_geometry_version+1){
         return fail("native optimizer coordinate geometry must explicitly continue or migrate once");
     }
     if child.optimizer.steps<parent.optimizer.steps{
         return fail("optimizer step cursor regressed");
+    }
+    const COVECTOR:&str="native_relation_event_covector_v3";
+    let p_chart=parent.optimizer.coordinate_system.as_str();
+    let c_chart=child.optimizer.coordinate_system.as_str();
+    if p_chart!=c_chart&&(p_chart==COVECTOR||c_chart==COVECTOR){
+        if p_chart!="native_relation_event_direct_v2"||c_chart!=COVECTOR
+            ||!matches!((parent.native_geometry_version,child.native_geometry_version),(14,16)|(16,16)|(16,17)|(17,17)|(17,18)|(18,18)|(18,19)|(19,19))
+            ||child.optimizer.steps<=parent.optimizer.steps
+            ||parent.runtime.is_none()||child.runtime.is_none(){
+            return fail("covector chart can only start with an accepted actual learning step from V14/V16 direct coordinates");
+        }
+    }
+    if child.optimizer.moment_risk_revision<parent.optimizer.moment_risk_revision
+        ||(child.optimizer.steps==parent.optimizer.steps
+            &&child.optimizer.moment_risk_revision!=parent.optimizer.moment_risk_revision){
+        return fail("optimizer moment risk revision requires a new accepted learning step and cannot regress");
+    }
+    // Finite line observations may change on a rejected transaction at
+    // the same accepted step; unlike accepted trust, they do not assert a
+    // parameter or optimizer-moment update.
+    if child.optimizer.steps==parent.optimizer.steps {
+        if child.optimizer.trust!=parent.optimizer.trust{return fail("accepted covector trust changed without an accepted learning step");}
+    }else if c_chart==COVECTOR&&child.optimizer.trust.is_none(){
+        return fail("accepted covector learning continuation requires its actual trust receipt");
     }
     if child.source_originals.len()!=parent.source_originals.len()
         ||parent.source_originals.iter().any(|(k,p)|child.source_originals.get(k).is_none_or(|c|c.sha256!=p.sha256||c.nbytes!=p.nbytes)){
@@ -722,6 +969,140 @@ fn validate_v13_migration(parent:&Manifest,child:&Manifest,parent_payload:&[u8],
     for (id,p) in &parent.contexts{if let Some(c)=child.contexts.get(id){same_context(p,c)?;}}
     Ok(())
 }
+/// All expanded native-read coordinates use the same ordered field axis.
+fn v16_expanded_axis(name:&str)->Option<(usize,i64)>{
+    match name{
+        "tensor_feedback"=>Some((1,644)),
+        "tensor_world_intent"=>Some((2,524)),
+        "brain_motor"|"tensor_expression_effect"|"brain_risk"|"future_readout.weight"=>Some((1,524)),
+        _=>None,
+    }
+}
+fn validate_v16_embedding(old:&TensorRecord,new:&TensorRecord,axis:usize,payload:&[u8])->Result<()>{
+    if old.dtype!=new.dtype||old.requires_grad!=new.requires_grad||old.shape.len()!=new.shape.len()
+        ||axis>=old.shape.len()||new.shape[axis]<=old.shape[axis]
+        ||old.shape.iter().zip(&new.shape).enumerate().any(|(i,(a,b))|i!=axis&&a!=b){
+        return fail("V16 expanded native read parameter/moment rank or role mismatch");
+    }
+    let data=tensor_bytes(new,payload)?;
+    let outer=checked_numel(&old.shape[..axis])?;
+    let stride=checked_numel(&old.shape[axis+1..])?.checked_mul(old.dtype.size()).ok_or_else(||CheckpointError("V16 stride overflow".into()))?;
+    let prefix=old.shape[axis] as usize*stride;let width=new.shape[axis] as usize*stride;
+    let mut old_hash=Sha256::new();
+    for i in 0..outer{
+        old_hash.update(&data[i*width..i*width+prefix]);
+        if data[i*width+prefix..(i+1)*width].iter().any(|&x|x!=0){return fail("V16 appended read coordinates must be initialized to exact zero");}
+    }
+    if format!("{:x}",old_hash.finalize())!=old.sha256{return fail("V16 changed inherited read/moment coordinate bytes");}
+    Ok(())
+}
+/// Same-coordinate warm start, not an equivalence of operators. During
+/// a pure migration all numerical state, parameters and moments are
+/// identical. Actual subsequent events can evolve state, and only an
+/// accepted learning step can change parameters/learning moments.
+fn validate_warm_migration(parent:&Manifest,child:&Manifest,payload:&[u8])->Result<()>{
+    let version=child.native_geometry_version;
+    if !(14..=19).contains(&version)||parent.native_geometry_version==version{return Ok(());}
+    if (version==16&&parent.native_geometry_version!=14)||(version!=16&&parent.native_geometry_version+1!=version){return fail("warm-start geometry requires its explicit approved previous parent");}
+    let same=|p:&TensorRecord,c:&TensorRecord|p.dtype==c.dtype&&p.shape==c.shape&&p.nbytes==c.nbytes&&p.sha256==c.sha256&&p.requires_grad==c.requires_grad;
+    if !same(&parent.initial,&child.initial){return fail("warm migration changed inherited initial state");}
+    let p=&parent.optimizer;let c=&child.optimizer;
+    let accepted_covector=matches!(version,16|17|18|19)&&p.coordinate_system=="native_relation_event_direct_v2"
+        &&c.coordinate_system=="native_relation_event_covector_v3"&&c.steps>p.steps;
+    if (p.coordinate_system!=c.coordinate_system&&!accepted_covector)||p.lr!=c.lr||p.beta1!=c.beta1||p.beta2!=c.beta2{
+        return fail("warm migration changed inherited optimizer coordinate metadata");
+    }
+    if p.steps==c.steps{
+        for (name,a) in &parent.parameters{
+            let b=child.parameters.get(name).ok_or_else(||CheckpointError(format!("warm migration lost {name}")))?;
+            if version==16 {
+                match v16_expanded_axis(name){
+                    Some((axis,_))=>validate_v16_embedding(a,b,axis,payload)?,
+                    None=>if !same(a,b){return fail(format!("warm migration changed inherited parameter {name} without learning"));},
+                }
+            }else if version==17&&name=="tensor_eye_input"{
+                validate_v16_embedding(a,b,1,payload)?;
+            }else if version==18&&name=="motor_logscale"{
+                if a.shape!=b.shape||a.dtype!=b.dtype||a.requires_grad!=b.requires_grad{return fail("V18 changed motor coordinate shape or role");}
+            }else if !same(a,b){return fail(format!("warm migration changed inherited parameter {name} without learning"));}
+        }
+        if p.moments.len()!=c.moments.len(){return fail("warm migration discarded warm-start moments");}
+        for (name,a) in &p.moments{
+            let b=c.moments.get(name).ok_or_else(||CheckpointError(format!("warm migration lost moment {name}")))?;
+            let expanded_axis=if version==16{v16_expanded_axis(name).map(|(ax,_)|ax)}
+                else if version==17&&p.coordinate_system=="native_relation_event_direct_v2"&&name=="tensor_eye_input"{Some(1)}
+                else{None};
+            if let Some(axis)=expanded_axis{
+                validate_v16_embedding(&a.m,&b.m,axis,payload)?;
+                if !a.v.shape.is_empty(){validate_v16_embedding(&a.v,&b.v,axis,payload)?;}
+            }
+            let expanded=expanded_axis.is_some();
+            if a.t!=b.t||(!expanded&&!same(&a.m,&b.m))||((!expanded||a.v.shape.is_empty())&&!same(&a.v,&b.v))||a.covariance.len()!=b.covariance.len()
+                ||a.covariance.iter().zip(&b.covariance).any(|(x,y)|!same(x,y)){
+                return fail(format!("warm migration changed warm-start moment {name}"));
+            }
+        }
+    }
+    let state=|p:&RuntimeRecord,c:&RuntimeRecord|->Result<()>{
+        if p.next_event_seq==c.next_event_seq && (!same(&p.working,&c.working)||!same(&p.persistent,&c.persistent)
+            ||p.clocks!=c.clocks||p.next_id!=c.next_id||p.next_input_pair!=c.next_input_pair
+            ||p.closed_actual_ids!=c.closed_actual_ids||p.sent.len()!=c.sent.len()){
+            return fail("warm migration changed persisted context without actual events");
+        }
+        Ok(())
+    };
+    if let (Some(p),Some(c))=(&parent.runtime,&child.runtime){state(p,c)?;}
+    for (id,p) in &parent.contexts{if let Some(c)=child.contexts.get(id){state(p,c)?;}}
+    Ok(())
+}
+fn old_noise_bits(eta:&Tensor)->Result<u32>{
+    let sigma=(eta.detach().softplus()+1e-4).double_value(&[]) as f32;
+    if !sigma.is_finite()||sigma<=0.{return fail("invalid source physical noise scale");}
+    Ok(sigma.to_bits())
+}
+/// The anchor is an immutable physical-coordinate reference, not a learned
+/// parameter. Save uses the source device's captured exact old sigma bits.
+/// Pointer verification independently recomputes CPU softplus and permits
+/// at most two ULP for CPU/CUDA kernel rounding; no migration writes pass
+/// without the exact source-device comparison at save.
+fn validate_v18_migration(parent:&Manifest,child:&Manifest,payload:&[u8],source_bits:Option<u32>,portable_parent_payload:Option<&[u8]>)->Result<()>{
+    if child.native_geometry_version<18{return Ok(());}
+    let anchor=child.parameters.get("motor_scale_anchor").ok_or_else(||CheckpointError("missing V18 anchor".into()))?;
+    if parent.native_geometry_version>=18{
+        let old=parent.parameters.get("motor_scale_anchor").ok_or_else(||CheckpointError("missing inherited V18 anchor".into()))?;
+        if old.sha256!=anchor.sha256{return fail("V18 immutable scale anchor changed");}
+        return Ok(())
+    }
+    if parent.native_geometry_version!=17{return fail("V18 requires explicit V17 source");}
+    let actual=u32::from_le_bytes(tensor_bytes(anchor,payload)?.try_into().unwrap());
+    if let Some(bits)=source_bits{
+        if actual!=bits{return fail("V18 anchor does not equal actual source-device scale bits");}
+    }else if let Some(old_payload)=portable_parent_payload{
+        let old=parent.parameters.get("motor_logscale").ok_or_else(||CheckpointError("missing old motor scale".into()))?;
+        let eta=decode_tensor(old,old_payload,Device::Cpu)?;
+        if actual.abs_diff(old_noise_bits(&eta)?)>2{return fail("V18 anchor disagrees with independently evaluated physical scale");}
+    }else{return fail("missing actual V17 physical noise provenance");}
+    if parent.optimizer.steps==child.optimizer.steps{
+        let z=child.parameters.get("motor_logscale").ok_or_else(||CheckpointError("missing V18 logarithmic motor coordinate".into()))?;
+        let zero=f32::from_le_bytes(tensor_bytes(z,payload)?.try_into().unwrap());
+        if zero!=0.{return fail("pure V18 migration must set motor log coordinate to zero");}
+    }
+    Ok(())
+}
+/// V19 factors the formerly inactive raw action rows into a separate
+/// trainable two-row block, giving it its own exact moment age. The old
+/// full action map stays byte-identical; no old moment is reinterpreted.
+fn validate_v19_migration(parent:&Manifest,child:&Manifest,payload:&[u8])->Result<()>{
+    if child.native_geometry_version!=19||parent.native_geometry_version==19{return Ok(());}
+    if parent.native_geometry_version!=18{return fail("V19 requires actual V18 parent");}
+    if parent.optimizer.steps==child.optimizer.steps{
+        for name in ["tensor_eye_command","observation_phase_dispersion.weight","observation_phase_dispersion.bias"]{
+            let t=&child.parameters[name];
+            if tensor_bytes(t,payload)?.iter().any(|b|*b!=0){return fail("V19 new self-eye coordinates must start exactly zero");}
+        }
+    }
+    Ok(())
+}
 fn read_manifest_payload(path:&Path)->Result<(Manifest,Vec<u8>,String)>{
     let raw=fs::read(path.join("manifest.json"))?;
     let manifest:Manifest=serde_json::from_slice(&raw)?;
@@ -736,7 +1117,8 @@ fn decode_runtime(r:&RuntimeRecord,payload:&[u8],device:Device)->Result<RuntimeS
         Ok(RuntimeState{working:decode_tensor(&r.working,payload,device)?,
             persistent:decode_tensor(&r.persistent,payload,device)?,clocks:r.clocks,next_id:r.next_id,
             epoch:r.epoch,next_input_pair:r.next_input_pair,next_event_seq:r.next_event_seq,
-            history_sha256:r.history_sha256.clone(),sent,closed_actual_ids:r.closed_actual_ids.clone()})
+            history_sha256:r.history_sha256.clone(),device_service_sha:r.device_service_sha.clone(),sent,closed_actual_ids:r.closed_actual_ids.clone(),actual_loss_sum:r.actual_loss_sum,actual_loss_count:r.actual_loss_count,
+            actual_physical_policy_loss_sum:r.actual_physical_policy_loss_sum,actual_physical_policy_loss_count:r.actual_physical_policy_loss_count})
 }
 pub fn load_checkpoint(path:&Path,device:Device)->Result<Checkpoint>{
     let(manifest,payload,loaded_manifest_sha256)=read_manifest_payload(path)?;
@@ -751,11 +1133,15 @@ pub fn load_checkpoint(path:&Path,device:Device)->Result<Checkpoint>{
             covariance:m.covariance.iter().map(|c|decode_tensor(c,&payload,device)).collect::<Result<_>>()?,t:m.t});
     }
     let optimizer=OptimizerState{coordinate_system:o.coordinate_system.clone(),native_geometry_version:o.native_geometry_version,
-        lr:o.lr,beta1:o.beta1,beta2:o.beta2,steps:o.steps,moments};
+        lr:o.lr,beta1:o.beta1,beta2:o.beta2,steps:o.steps,moments,trust:o.trust,line_trust:o.line_trust,moment_risk_revision:o.moment_risk_revision};
     let runtime=manifest.runtime.as_ref().map(|r|decode_runtime(r,&payload,device)).transpose()?;
     let contexts=manifest.contexts.iter().map(|(id,r)|Ok((id.clone(),decode_runtime(r,&payload,device)?))).collect::<Result<BTreeMap<_,_>>>()?;
+    let source_v17_noise_bits=if manifest.native_geometry_version==17{
+        let eta=parameters.get("motor_logscale").ok_or_else(||CheckpointError("missing old physical scale coordinate".into()))?;
+        Some(old_noise_bits(eta)?)
+    }else{None};
     let source_v12_payload=if manifest.native_geometry_version==12{payload}else{Vec::new()};
-    Ok(Checkpoint{parameters,initial,optimizer,runtime,contexts,manifest,loaded_manifest_sha256,source_v12_payload})
+    Ok(Checkpoint{parameters,initial,optimizer,runtime,contexts,manifest,loaded_manifest_sha256,source_v12_payload,source_v17_noise_bits})
 }
 
 fn tmp_suffix()->String{
@@ -767,15 +1153,20 @@ fn sync_file(path:&Path,bytes:&[u8])->Result<()>{
     out.write_all(bytes)?;out.sync_all()?;Ok(())
 }
 
-fn encode_runtime(r:&RuntimeState,payload:&mut Vec<u8>)->Result<RuntimeRecord>{
-        let working=encode_tensor(&r.working,payload,false)?;
-        let persistent=encode_tensor(&r.persistent,payload,false)?;
+fn collect_runtime<'a>(r:&'a RuntimeState,entries:&mut Vec<(&'a Tensor,bool)>){
+    entries.push((&r.working,false));entries.push((&r.persistent,false));
+    entries.extend(r.sent.iter().map(|s|(&s.carrier,false)));
+}
+fn encode_runtime(r:&RuntimeState,it:&mut impl Iterator<Item=TensorRecord>)->Result<RuntimeRecord>{
+        let working=next_record(it)?;
+        let persistent=next_record(it)?;
         let sent=r.sent.iter().map(|s|->Result<SentRecord>{Ok(SentRecord{
-            action:s.action,offset:s.offset,version:s.version,carrier:encode_tensor(&s.carrier,payload,false)?})})
+            action:s.action,offset:s.offset,version:s.version,carrier:next_record(it)?})})
             .collect::<Result<Vec<_>>>()?;
         Ok(RuntimeRecord{working,persistent,clocks:r.clocks,next_id:r.next_id,epoch:r.epoch,
             next_input_pair:r.next_input_pair,next_event_seq:r.next_event_seq,
-            history_sha256:r.history_sha256.clone(),sent,closed_actual_ids:r.closed_actual_ids.clone()})
+            history_sha256:r.history_sha256.clone(),device_service_sha:r.device_service_sha.clone(),sent,closed_actual_ids:r.closed_actual_ids.clone(),actual_loss_sum:r.actual_loss_sum,actual_loss_count:r.actual_loss_count,
+            actual_physical_policy_loss_sum:r.actual_physical_policy_loss_sum,actual_physical_policy_loss_count:r.actual_physical_policy_loss_count})
 }
 pub fn save_checkpoint(checkpoint:&Checkpoint,destination:&Path)->Result<Manifest>{
     // An existing generation is immutable. Store and manifest are written
@@ -784,21 +1175,29 @@ pub fn save_checkpoint(checkpoint:&Checkpoint,destination:&Path)->Result<Manifes
     if !is_hash(&checkpoint.loaded_manifest_sha256){return fail("missing actual parent manifest hash");}
     let parent=destination.parent().ok_or_else(||CheckpointError("checkpoint destination has no parent".into()))?;
     fs::create_dir_all(parent)?;
-    let mut payload=Vec::new();
-    let mut parameters=BTreeMap::new();
-    for (name,t) in &checkpoint.parameters {
-        parameters.insert(name.clone(),encode_tensor(t,&mut payload,t.requires_grad())?);
-    }
-    let initial=encode_tensor(&checkpoint.initial,&mut payload,false)?;
     let o=&checkpoint.optimizer;
+    let mut entries:Vec<(&Tensor,bool)>=checkpoint.parameters.values().map(|t|(t,t.requires_grad())).collect();
+    entries.push((&checkpoint.initial,false));
+    for m in o.moments.values(){
+        entries.push((&m.m,false));entries.push((&m.v,false));
+        entries.extend(m.covariance.iter().map(|c|(c,false)));
+    }
+    if let Some(r)=&checkpoint.runtime{collect_runtime(r,&mut entries);}
+    for r in checkpoint.contexts.values(){collect_runtime(r,&mut entries);}
+    let (records,payload)=encode_batch(&entries)?;
+    let mut it=records.into_iter();
+    let mut parameters=BTreeMap::new();
+    for name in checkpoint.parameters.keys(){parameters.insert(name.clone(),next_record(&mut it)?);}
+    let initial=next_record(&mut it)?;
     let mut moments=BTreeMap::new();
     for (name,m) in &o.moments {
         moments.insert(name.clone(),MomentRecord{
-            m:encode_tensor(&m.m,&mut payload,false)?,v:encode_tensor(&m.v,&mut payload,false)?,
-            covariance:m.covariance.iter().map(|c|encode_tensor(c,&mut payload,false)).collect::<Result<_>>()?,t:m.t});
+            m:next_record(&mut it)?,v:next_record(&mut it)?,
+            covariance:m.covariance.iter().map(|_|next_record(&mut it)).collect::<Result<_>>()?,t:m.t});
     }
-    let runtime=checkpoint.runtime.as_ref().map(|r|encode_runtime(r,&mut payload)).transpose()?;
-    let contexts=checkpoint.contexts.iter().map(|(id,r)|Ok((id.clone(),encode_runtime(r,&mut payload)?))).collect::<Result<BTreeMap<_,_>>>()?;
+    let runtime=checkpoint.runtime.as_ref().map(|r|encode_runtime(r,&mut it)).transpose()?;
+    let contexts=checkpoint.contexts.iter().map(|(id,r)|Ok((id.clone(),encode_runtime(r,&mut it)?))).collect::<Result<BTreeMap<_,_>>>()?;
+    if it.next().is_some(){return fail("unconsumed batch checkpoint record");}
     let manifest=Manifest{
         schema_id:SCHEMA.into(),native_geometry_version:o.native_geometry_version,
         operator_semantics_id:match o.native_geometry_version{
@@ -806,6 +1205,12 @@ pub fn save_checkpoint(checkpoint:&Checkpoint,destination:&Path)->Result<Manifes
             11=>Some("ellipsoid_query_single_write_v11".into()),
             12=>Some("ellipsoid_query_information_v12".into()),
             13=>Some("free_relation_local_query_wide_v13".into()),
+            14=>Some("free_relation_local_transport_continuous_v14".into()),
+            15=>Some("free_relation_local_transport_continuous_orthogonal_v15".into()),
+            16=>Some("free_relation_full_native_state_read_receipt_v16".into()),
+            17=>Some("free_relation_full_native_physical_receipt_v17".into()),
+            18=>Some("free_relation_full_native_physical_receipt_logscale_v18".into()),
+            19=>Some("free_relation_full_native_self_eye_command_v19".into()),
             _=>None},
         checkpoint_parent_sha256:Some(checkpoint.loaded_manifest_sha256.clone()),
         source_originals:checkpoint.manifest.source_originals.clone(),
@@ -813,13 +1218,16 @@ pub fn save_checkpoint(checkpoint:&Checkpoint,destination:&Path)->Result<Manifes
         payload_sha256:sha(&payload),payload_nbytes:payload.len() as u64,parameters,initial,
         runtime,contexts,
         optimizer:OptimizerRecord{coordinate_system:o.coordinate_system.clone(),native_geometry_version:o.native_geometry_version,
-            lr:o.lr,beta1:o.beta1,beta2:o.beta2,steps:o.steps,moments},
+            lr:o.lr,beta1:o.beta1,beta2:o.beta2,steps:o.steps,moments,trust:o.trust,line_trust:o.line_trust,moment_risk_revision:o.moment_risk_revision},
     };
     validate(&manifest,&payload)?;
     validate_continuation(&checkpoint.manifest,&manifest)?;
     validate_v11_migration(&checkpoint.manifest,&manifest,&payload)?;
     validate_v12_migration(&checkpoint.manifest,&manifest)?;
     validate_v13_migration(&checkpoint.manifest,&manifest,&checkpoint.source_v12_payload,&payload)?;
+    validate_warm_migration(&checkpoint.manifest,&manifest,&payload)?;
+    validate_v18_migration(&checkpoint.manifest,&manifest,&payload,checkpoint.source_v17_noise_bits,None)?;
+    validate_v19_migration(&checkpoint.manifest,&manifest,&payload)?;
     let temp=parent.join(format!(".native-checkpoint-tmp-{}",tmp_suffix()));
     fs::create_dir(&temp)?;
     let result=(||->Result<()>{
@@ -880,6 +1288,9 @@ pub fn commit_active(root:&Path,generation:&str)->Result<()>{
         validate_v11_migration(&prev,&man,&payload)?;
         validate_v12_migration(&prev,&man)?;
         validate_v13_migration(&prev,&man,&prev_payload,&payload)?;
+        validate_warm_migration(&prev,&man,&payload)?;
+        validate_v18_migration(&prev,&man,&payload,None,Some(&prev_payload))?;
+        validate_v19_migration(&prev,&man,&payload)?;
     }
     let ptr=ActivePointer{schema_id:ACTIVE_SCHEMA.into(),generation:generation.into(),manifest_sha256,
         native_geometry_version:man.native_geometry_version,optimizer_coordinate_system:man.optimizer.coordinate_system,
@@ -890,6 +1301,14 @@ pub fn commit_active(root:&Path,generation:&str)->Result<()>{
     if write.is_err(){let _=fs::remove_file(&temp);}
     write?;
     Ok(())
+}
+/// Production current selection cannot reactivate an archived candidate.
+/// No model tensor device conversion is needed to inspect this manifest.
+pub fn commit_active_v16(root:&Path,generation:&str)->Result<()>{
+    let target=active_generation(root,generation)?;
+    let (man,_,_)=read_manifest_payload(&target)?;
+    if !matches!(man.native_geometry_version,16|17|18|19){return fail("only verified V16/V17/V18/V19 generation may become current");}
+    commit_active(root,generation)
 }
 pub fn load_active_checkpoint(root:&Path,device:Device)->Result<Checkpoint>{
     let ptr:ActivePointer=serde_json::from_slice(&fs::read(root.join("native29_current.json"))?)?;
@@ -1001,8 +1420,8 @@ mod tests{
         let clocks=RuntimeClocks{external:4.,internal:3.5,eye:2.25,output_pairs:2,output_time:0.1};
         let hash=sha(b"checkpoint runtime continuation serialization fixture");
         cp.runtime=Some(RuntimeState{working:working.copy(),persistent:persistent.copy(),clocks,
-            next_id:14,epoch:1,next_input_pair:17,next_event_seq:11,history_sha256:hash.clone(),
-            sent:vec![SentState{action:8,offset:0,version:5,carrier:sent.copy()}],closed_actual_ids:vec![8,12]});
+            next_id:14,epoch:1,next_input_pair:17,next_event_seq:11,history_sha256:hash.clone(),device_service_sha:None,
+            sent:vec![SentState{action:8,offset:0,version:5,carrier:sent.copy()}],closed_actual_ids:vec![8,12],actual_loss_sum:0.,actual_loss_count:0,actual_physical_policy_loss_sum:0.,actual_physical_policy_loss_count:0});
         let root=path.parent().unwrap().join(format!(".native29-runtime-test-{}",tmp_suffix()));
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
             let g=root.join("valid");
@@ -1108,8 +1527,8 @@ mod tests{
             let carrier=Tensor::from_slice(&[0.1f32+i as f32,0.25]).reshape([1,2]);
             cp.contexts.insert(id.into(),RuntimeState{working:&cp.initial+0.001*(i+1) as f64,persistent:cp.initial.copy(),
                 clocks:RuntimeClocks{external:1.+i as f64,internal:0.5,eye:0.1,output_pairs:1,output_time:0.2},
-                next_id:3,epoch:28,next_input_pair:2,next_event_seq:4,history_sha256:sha(id.as_bytes()),
-                sent:vec![SentState{action:1,offset:0,version:3,carrier}],closed_actual_ids:vec![1]});
+                next_id:3,epoch:28,next_input_pair:2,next_event_seq:4,history_sha256:sha(id.as_bytes()),device_service_sha:None,
+                sent:vec![SentState{action:1,offset:0,version:3,carrier}],closed_actual_ids:vec![1],actual_loss_sum:0.,actual_loss_count:0,actual_physical_policy_loss_sum:0.,actual_physical_policy_loss_count:0});
         }
         let root=path.parent().unwrap().join(format!(".native1251-bank-test-{}",tmp_suffix()));
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
@@ -1241,10 +1660,180 @@ mod tests{
         let root=path.parent().unwrap().join(format!(".native13-schema-test-{}",tmp_suffix()));
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
             let g=root.join("v13");save_checkpoint(&cp,&g).unwrap();
-            let checked=load_checkpoint(&g,Device::Cpu).unwrap();
+            let mut checked=load_checkpoint(&g,Device::Cpu).unwrap();
             assert_eq!(checked.optimizer.steps,218);assert_eq!(checked.optimizer.native_geometry_version,13);
             assert_eq!(checked.initial.size(),[1,644,2,2,2]);assert!(checked.initial.narrow(1,0,120).equal(&old_initial.narrow(1,0,120)));assert!(checked.initial.narrow(1,480,6).equal(&old_initial.narrow(1,480,6)));
             assert_eq!(checked.parameters.len(),79);assert_eq!(checked.manifest.operator_semantics_id.as_deref(),Some("free_relation_local_query_wide_v13"));
+            // New operator changes dynamics, not storage coordinates.
+            let old_payload=checked.manifest.payload_sha256.clone();
+            checked.optimizer.native_geometry_version=14;
+            let v14=root.join("v14");let new=save_checkpoint(&checked,&v14).unwrap();
+            assert_eq!(new.payload_sha256,old_payload);
+            let restored=load_checkpoint(&v14,Device::Cpu).unwrap();
+            assert_eq!(restored.optimizer.steps,218);assert_eq!(restored.optimizer.native_geometry_version,14);
+            assert_eq!(restored.manifest.operator_semantics_id.as_deref(),Some("free_relation_local_transport_continuous_v14"));
+            let mut next=restored;
+            for name in ["tensor_feedback","tensor_world_intent","brain_motor","tensor_expression_effect","brain_risk","future_readout.weight"]{
+                let (axis,extent)=v16_expanded_axis(name).unwrap();let x=next.parameters[name].detach();
+                let mut extra=x.size();extra[axis]=extent-extra[axis];
+                let expanded=Tensor::cat(&[&x,&Tensor::zeros(extra.as_slice(),(x.kind(),x.device()))],axis as i64)
+                    .set_requires_grad(next.parameters[name].requires_grad());
+                next.parameters.insert(name.into(),expanded);
+            }
+            next.optimizer.native_geometry_version=16;
+            let v16=root.join("v16");let candidate=save_checkpoint(&next,&v16).unwrap();
+            assert_ne!(candidate.payload_sha256,old_payload);
+            let reloaded=load_checkpoint(&v16,Device::Cpu).unwrap();
+            assert_eq!(reloaded.optimizer.native_geometry_version,16);assert_eq!(reloaded.optimizer.steps,218);
+            assert_eq!(reloaded.manifest.operator_semantics_id.as_deref(),Some("free_relation_full_native_state_read_receipt_v16"));
+            assert_eq!(reloaded.parameters["brain_motor"].size(),[96,524,2,2,2]);
+            // Model schema is unchanged. Only the optimizer representation
+            // switches on an accepted transaction. These are serialization
+            // fixtures, not simulated claims of successful training.
+            let mut cv=load_checkpoint(&v16,Device::Cpu).unwrap();
+            cv.optimizer.coordinate_system="native_relation_event_covector_v3".into();
+            assert!(save_checkpoint(&cv,&root.join("bad-covector-no-step")).is_err());
+            cv.optimizer.steps+=1;
+            cv.optimizer.trust=Some(AcceptedCovectorTrust{step:cv.optimizer.steps,before:2.,after:1.,slope:-1.5,delta_norm:0.1,bounded_score_reference:true});
+            let advance=|r:&mut RuntimeState|{
+                r.epoch+=1;r.next_event_seq+=1;
+                r.history_sha256=sha(format!("schema fixture {}",r.history_sha256).as_bytes());
+            };
+            if let Some(r)=cv.runtime.as_mut(){advance(r);}
+            for r in cv.contexts.values_mut(){advance(r);}
+            for (name,shape,t) in [("brain_motor",[96,360,2,2,2],11),("brain_motor#native_h",[96,164,2,2,2],1)]{
+                cv.optimizer.moments.insert(name.into(),Moment{m:Tensor::zeros(shape,(Kind::Float,Device::Cpu)),v:Tensor::zeros([], (Kind::Float,Device::Cpu)),
+                    covariance:(0..3).map(|_|Tensor::eye(2,(Kind::Float,Device::Cpu))).collect(),t});
+            }
+            cv.optimizer.moments.insert("tensor_eye_input".into(),Moment{m:Tensor::zeros([120,48,2,2,2],(Kind::Float,Device::Cpu)),
+                v:Tensor::zeros([], (Kind::Float,Device::Cpu)),covariance:(0..3).map(|_|Tensor::eye(2,(Kind::Float,Device::Cpu))).collect(),t:5});
+            let covector=root.join("covector");save_checkpoint(&cv,&covector).unwrap();
+            let cr=load_checkpoint(&covector,Device::Cpu).unwrap();
+            assert_eq!(cr.optimizer.moments["brain_motor"].t,11);
+            assert_eq!(cr.optimizer.moments["brain_motor#native_h"].t,1);
+            assert_eq!(cr.optimizer.trust,cv.optimizer.trust);
+            let trust=cv.optimizer.trust.take();
+            assert!(save_checkpoint(&cv,&root.join("bad-covector-no-trust")).is_err());
+            cv.optimizer.trust=trust;
+            let mut invalid=trust.unwrap();invalid.after=invalid.before;
+            cv.optimizer.trust=Some(invalid);assert!(save_checkpoint(&cv,&root.join("bad-covector-trust")).is_err());
+            cv.optimizer.trust=trust;
+            let mut stale=load_checkpoint(&covector,Device::Cpu).unwrap();
+            stale.optimizer.trust=None;
+            assert!(save_checkpoint(&stale,&root.join("bad-covector-discard-trust")).is_err());
+            cv.optimizer.moments.insert("query_a#native_h".into(),Moment{m:Tensor::zeros([164],(Kind::Float,Device::Cpu)),v:Tensor::zeros([164],(Kind::Float,Device::Cpu)),covariance:vec![],t:1});
+            assert!(save_checkpoint(&cv,&root.join("bad-nonexpanded-suffix")).is_err());
+            cv.optimizer.moments.remove("query_a#native_h");
+            cv.optimizer.moments.get_mut("brain_motor#native_h").unwrap().m=Tensor::zeros([96,165,2,2,2],(Kind::Float,Device::Cpu));
+            assert!(save_checkpoint(&cv,&root.join("bad-covector-shape")).is_err());
+            // V17 migration changes only the eye physical receipt chart,
+            // retaining the actual accepted trust and all old covectors.
+            let mut wide=load_checkpoint(&covector,Device::Cpu).unwrap();
+            let eye=wide.parameters["tensor_eye_input"].detach();
+            let added=Tensor::zeros([120,96,2,2,2],(eye.kind(),eye.device()));
+            wide.parameters.insert("tensor_eye_input".into(),Tensor::cat(&[eye,added],1).set_requires_grad(true));
+            wide.optimizer.native_geometry_version=17;
+            let v17=root.join("v17");save_checkpoint(&wide,&v17).unwrap();
+            let mut actual=load_checkpoint(&v17,Device::Cpu).unwrap();
+            assert_eq!(actual.manifest.operator_semantics_id.as_deref(),Some("free_relation_full_native_physical_receipt_v17"));
+            assert_eq!(actual.parameters["tensor_eye_input"].size(),[120,144,2,2,2]);
+            assert_eq!(actual.optimizer.moments["tensor_eye_input"].m.size(),[120,48,2,2,2]);
+            assert_eq!(actual.optimizer.moments["tensor_eye_input"].t,5);
+            assert!(!actual.optimizer.moments.contains_key("tensor_eye_input#physical_receipt"));
+            assert_eq!(actual.optimizer.trust,wide.optimizer.trust);
+            assert_eq!(actual.optimizer.line_trust,[None;5]);
+            assert_eq!(actual.optimizer.moment_risk_revision,0);
+            // A genuinely finite but rejected line is observational only.
+            // This scratch serialization fixture changes no accepted step,
+            // parameters, moments, state, or accepted trust.
+            let hint=FiniteDirectionHint{step:actual.optimizer.steps,risk_revision:1,metric_revision:0,family:0,positive_work:0.5,
+                curvature_per_work2:-0.2,rest_curvature_per_work2:Some(0.1),domain_work:[0.1,0.,0.4],
+                support:2,scale:0.25,accepted:false};
+            actual.optimizer.line_trust[0]=Some(hint);
+            let line=root.join("line-observation");let line_manifest=save_checkpoint(&actual,&line).unwrap();
+            assert_eq!(line_manifest.payload_sha256,actual.manifest.payload_sha256);
+            let line_reload=load_checkpoint(&line,Device::Cpu).unwrap();
+            assert_eq!(line_reload.optimizer.trust,wide.optimizer.trust);
+            assert_eq!(line_reload.optimizer.line_trust[0],Some(hint));
+            assert_eq!(line_reload.optimizer.moment_risk_revision,0);
+            actual.optimizer.moment_risk_revision=1;
+            assert!(save_checkpoint(&actual,&root.join("bad-risk-revision-no-step")).is_err());
+            actual.optimizer.moment_risk_revision=0;
+            let mut malformed=hint;malformed.family=1;
+            actual.optimizer.line_trust[0]=Some(malformed);
+            assert!(save_checkpoint(&actual,&root.join("bad-line-family")).is_err());
+            malformed=hint;malformed.rest_curvature_per_work2=Some(0.);
+            actual.optimizer.line_trust[0]=Some(malformed);
+            assert!(save_checkpoint(&actual,&root.join("bad-line-rest")).is_err());
+            actual.optimizer.line_trust[0]=Some(hint);
+            let _=fs::remove_file(line.join("manifest.json"));let _=fs::remove_file(line.join("tensors.bin"));let _=fs::remove_dir(line);
+
+            actual.optimizer.steps+=1;
+            actual.optimizer.moment_risk_revision=1;
+            if let Some(r)=actual.runtime.as_mut(){advance(r);}
+            for r in actual.contexts.values_mut(){advance(r);}
+            actual.optimizer.trust.as_mut().unwrap().step=actual.optimizer.steps;
+            actual.optimizer.moments.insert("tensor_eye_input#physical_receipt".into(),Moment{m:Tensor::zeros([120,96,2,2,2],(Kind::Float,Device::Cpu)),
+                v:Tensor::zeros([], (Kind::Float,Device::Cpu)),covariance:(0..3).map(|_|Tensor::eye(2,(Kind::Float,Device::Cpu))).collect(),t:1});
+            let v17step=root.join("v17step");save_checkpoint(&actual,&v17step).unwrap();
+            let new_receipt=load_checkpoint(&v17step,Device::Cpu).unwrap();
+            assert_eq!(new_receipt.optimizer.moments["tensor_eye_input#physical_receipt"].t,1);
+            assert_eq!(new_receipt.optimizer.moment_risk_revision,1);
+            actual.optimizer.moments.get_mut("tensor_eye_input#physical_receipt").unwrap().m=Tensor::zeros([120,97,2,2,2],(Kind::Float,Device::Cpu));
+            assert!(save_checkpoint(&actual,&root.join("bad-v17-receipt-shape")).is_err());
+            // V18 physical log coordinate preserves the effective old
+            // scale; original v17 source and actual moments stay frozen.
+            let mut log=load_checkpoint(&v17step,Device::Cpu).unwrap();
+            let sigma=log.parameters["motor_logscale"].detach().softplus()+1e-4;
+            let sigma_bits=(sigma.double_value(&[]) as f32).to_bits();
+            log.parameters.insert("motor_scale_anchor".into(),sigma.detach());
+            log.parameters.insert("motor_logscale".into(),Tensor::zeros([], (Kind::Float,Device::Cpu)).set_requires_grad(true));
+            log.optimizer.native_geometry_version=18;
+            let v18=root.join("v18");save_checkpoint(&log,&v18).unwrap();
+            let mut l=load_checkpoint(&v18,Device::Cpu).unwrap();
+            assert_eq!(l.parameters.len(),80);
+            assert_eq!(l.optimizer.steps,log.optimizer.steps);
+            assert_eq!(l.optimizer.trust,log.optimizer.trust);
+            assert_eq!((l.parameters["motor_scale_anchor"].double_value(&[]) as f32).to_bits(),sigma_bits);
+            assert!(!l.parameters["motor_scale_anchor"].requires_grad());
+            assert_eq!(l.parameters["motor_logscale"].double_value(&[]),0.);
+            let mut eye=load_checkpoint(&v18,Device::Cpu).unwrap();
+            let old_action=eye.parameters["observation_action.weight"].copy();
+            for (name,shape) in [("tensor_eye_command",vec![120,54,2,2,2]),
+                ("observation_phase_dispersion.weight",vec![2,19]),("observation_phase_dispersion.bias",vec![2])]{
+                eye.parameters.insert(name.into(),Tensor::zeros(shape.as_slice(),(Kind::Float,Device::Cpu)).set_requires_grad(true));
+            }
+            eye.optimizer.native_geometry_version=19;
+            let v19=root.join("v19");save_checkpoint(&eye,&v19).unwrap();
+            let fresh=load_checkpoint(&v19,Device::Cpu).unwrap();
+            assert_eq!(fresh.parameters.len(),83);
+            assert_eq!(fresh.optimizer.steps,l.optimizer.steps);
+            assert_eq!(fresh.optimizer.trust,l.optimizer.trust);
+            assert!(fresh.parameters["observation_action.weight"].equal(&old_action));
+            assert!(!fresh.optimizer.moments.contains_key("observation_phase_dispersion.weight"));
+            eye.parameters.insert("observation_phase_dispersion.bias".into(),Tensor::ones([2],(Kind::Float,Device::Cpu)).set_requires_grad(true));
+            assert!(save_checkpoint(&eye,&root.join("bad-v19-new-row")).is_err());
+            let _=fs::remove_file(v19.join("manifest.json"));let _=fs::remove_file(v19.join("tensors.bin"));let _=fs::remove_dir(v19);
+
+            l.parameters.insert("motor_scale_anchor".into(),Tensor::from(f32::from_bits(sigma_bits)*2.));
+            assert!(save_checkpoint(&l,&root.join("bad-v18-anchor-rewrite")).is_err());
+            log.parameters.insert("motor_scale_anchor".into(),Tensor::from(f32::from_bits(sigma_bits)*2.));
+            assert!(save_checkpoint(&log,&root.join("bad-v18-anchor-source")).is_err());
+            for g in [v18,v17step,v17]{let _=fs::remove_file(g.join("manifest.json"));let _=fs::remove_file(g.join("tensors.bin"));let _=fs::remove_dir(g);}
+
+            let _=fs::remove_file(covector.join("manifest.json"));let _=fs::remove_file(covector.join("tensors.bin"));let _=fs::remove_dir(covector);
+
+            let old=next.parameters["brain_motor"].detach().copy();
+            let altered=old.copy();let _=altered.narrow(1,360,1).fill_(0.01);
+            next.parameters.insert("brain_motor".into(),altered.set_requires_grad(true));
+            assert!(save_checkpoint(&next,&root.join("bad-v16-tail")).is_err());
+            next.parameters.insert("brain_motor".into(),old.set_requires_grad(true));
+            let _=fs::remove_file(v16.join("manifest.json"));let _=fs::remove_file(v16.join("tensors.bin"));let _=fs::remove_dir(v16);
+
+            checked.initial+=0.01;
+            assert!(save_checkpoint(&checked,&root.join("bad-v14-state")).is_err());
+            let _=fs::remove_file(v14.join("manifest.json"));let _=fs::remove_file(v14.join("tensors.bin"));let _=fs::remove_dir(v14);
+
             let old=cp.parameters["query_V1"].detach().copy();
             let changed=old.copy();let _=changed.narrow(1,1402,1).fill_(100.);
             cp.parameters.insert("query_V1".into(),changed.set_requires_grad(true));
@@ -1257,6 +1846,40 @@ mod tests{
         if let Err(e)=result{std::panic::resume_unwind(e);}
         assert_eq!(sha(&fs::read(path.join("manifest.json")).unwrap()),cp.loaded_manifest_sha256);
         assert_eq!(sha(&fs::read(path.join("tensors.bin")).unwrap()),cp.manifest.payload_sha256);
+    }
+
+    #[test]
+    fn batch_checkpoint_bytes_equal_original_per_tensor_encoder(){
+        let a=Tensor::from_slice(&[-0.0f32,1.25,2.,-4.]).reshape([2,2]).transpose(0,1).set_requires_grad(true);
+        let b=Tensor::from_slice(&[-0.0f64,8.,1.0e-200]);
+        let c=Tensor::from_slice(&[i64::MIN,189,i64::MAX]);
+        let d=Tensor::zeros([0,2],(Kind::Float,Device::Cpu));
+        let e=Tensor::from(0.125f32);
+        let entries=[(&a,true),(&b,false),(&c,false),(&d,false),(&e,false)];
+        let (records,bytes)=encode_batch(&entries).unwrap();
+        let mut old=Vec::new();
+        for (i,(t,g)) in entries.iter().enumerate(){
+            let expected=encode_tensor(t,&mut old,*g).unwrap();
+            assert_eq!(serde_json::to_vec(&expected).unwrap(),serde_json::to_vec(&records[i]).unwrap());
+        }
+        assert_eq!(bytes,old);
+        let nonfinite=Tensor::from(f32::INFINITY);
+        assert!(encode_batch(&[(&nonfinite,false)]).is_err());
+    }
+
+    #[test]
+    fn v16_expanded_parameter_and_moment_axis_bytes_preserved(){
+        let old=Tensor::from_slice(&[-0.0f32,2.,3.,4.]).reshape([2,2]);
+        let new=Tensor::cat(&[&old,&Tensor::zeros([2,1],(Kind::Float,Device::Cpu))],1);
+        let mut a=Vec::new();let p=encode_tensor(&old,&mut a,false).unwrap();
+        let mut b=Vec::new();let q=encode_tensor(&new,&mut b,false).unwrap();
+        validate_v16_embedding(&p,&q,1,&b).unwrap();
+        let bad=new.copy();let _=bad.narrow(1,2,1).fill_(0.01);
+        let mut bad_bytes=Vec::new();let bad_q=encode_tensor(&bad,&mut bad_bytes,false).unwrap();
+        assert!(validate_v16_embedding(&p,&bad_q,1,&bad_bytes).is_err());
+        let bad=new.copy();let _=bad.narrow(1,0,1).fill_(0.01);
+        let mut bad_bytes=Vec::new();let bad_q=encode_tensor(&bad,&mut bad_bytes,false).unwrap();
+        assert!(validate_v16_embedding(&p,&bad_q,1,&bad_bytes).is_err());
     }
 
 }

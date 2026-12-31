@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('build','test','check','run','frozen-run','inspect','learn','learn-from','activate','migrate-info','migrate')]
+    [ValidateSet('build','test','check','run','frozen-run','inspect','learn','learn-from','learn-stream','activate','migrate-info','migrate')]
     [string]$Action='build',
     [ValidateSet('cpu','gpu-installed')][string]$Backend='gpu-installed',
     [string[]]$Arguments=@()

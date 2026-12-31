@@ -42,3 +42,19 @@ pub fn selected_device()->Result<Device,String>{
         _=>Err("UNDEFINED_DEVICE must be cpu/cuda/auto".into())
     }
 }
+
+// Native CUDA allocator telemetry. This is optional on SDKs without the
+// numeric bridge: the learner then uses its already exact low-memory path.
+#[derive(Clone,Copy,Debug)]
+pub struct AllocatorMemory {pub allocated:u64,pub peak_allocated:u64,pub reserved:u64,pub peak_reserved:u64,pub free:u64,pub total:u64}
+#[cfg(undefined_batched_vjp)]
+extern "C" {fn undefined_cuda_allocator(index:i32,op:i32,out:*mut u64)->i32;}
+pub fn cuda_allocator_memory(device:Device,op:i32)->Option<AllocatorMemory>{
+    #[cfg(undefined_batched_vjp)]{
+        let Device::Cuda(index)=device else{return None};let mut v=[0u64;6];
+        if unsafe{undefined_cuda_allocator(index as i32,op,v.as_mut_ptr())}!=0{return None;}
+        if v[5]==0{return None}
+        Some(AllocatorMemory{allocated:v[0],peak_allocated:v[1],reserved:v[2],peak_reserved:v[3],free:v[4],total:v[5]})
+    }
+    #[cfg(not(undefined_batched_vjp))]{let _=(device,op);None}
+}
