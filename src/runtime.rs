@@ -300,6 +300,7 @@ pub struct Session {
     events:Vec<Event>, deferred_enabled:bool, deferred:Vec<DeferredEvent>, hashed_events:usize,
     next_id:Id, epoch:u64, next_input_pair:u64, information_codec_version:u64,
     event_base:u64, history_sha256:String, closed_actual_ids:BTreeSet<Id>, port_open:bool,
+    sent_base:u64,retired_ack_sha256:Option<String>,
     device_service_sha:Option<String>,service_eye_frame:Option<f64>,terminal:Option<Id>,trial_start:Option<(u64,[(Option<f64>,usize);2])>,trial_correction:bool,risk_slot_bound:Option<usize>,trial_output_origin:u64,terminal_preference_anchors:Vec<TerminalPreferenceAnchor>,task_input:Option<Id>,task_input_received:bool,correction_feedback_source:Option<Id>,correction_feedback_received:bool,motor_cv_scope:Option<MotorCvScope>,motor_cv_registered:BTreeMap<Id,RegisteredMotorCv>,
     replay_initial_working:Tensor, replay_initial_persistent:Tensor, replay_ops:Vec<ReplayOp>,
 }
@@ -600,7 +601,7 @@ fn echo_legacy(model:&Model,predictions:&BTreeMap<Id,ReplayPrediction>,e:&EchoTe
     // separate physical evidence, but must not supervise the same boundary.
     let signal=p.signal(model,slots)?;let y=echo_motor_signal(&signal,e,m,slots)?;Ok((Some(y),None))
 }
-struct ProposalDensity{drive:DriveDensity,intervention:Tensor,logit:Tensor}
+struct ProposalDensity{drive:DriveDensity,intervention:Tensor,logit:Tensor,signal:Tensor}
 /// Actual continuous Gaussian score evaluated at the factual rounded raw
 /// sample. The discrete continuation and intervention score is unchanged.
 #[derive(Clone,Copy)]
@@ -1149,11 +1150,13 @@ fn replay_step(model:&Model,cursor:ReplayCursor,op:&ReplayOp,represent_actual_so
                 let nc=*sampled&&need_credit(*action);let np=need_prediction(*action);let nm=need_port_motor(*action);
                 if nc||np{
                     let (f,planned_lp)=match ready{ReplayReady::Proposal(f,lp)=>(f,lp),_ => (model.forecast_action(&before,&intent,drive,*elapsed)?,None)};
-                    let lp=if nc{let d=if let Some(d)=planned_lp{d}else{let score=model.intervention_logit(&intent,&f).reshape([]).to_kind(Kind::Double);let signal=model.motor_signal_at_pair(&intent.state,drive.slots,drive.pair_offset)?;let density=model.drive_density_from_signal(&intent.state,drive,drive.slots,&signal)?;ProposalDensity{drive:density,logit:score.shallow_clone(),intervention:if drive.length==0{zero_lp(&score)}else if *intervenes{score.log_sigmoid()}else{(-&score).log_sigmoid()}}};
+                    let mut signal_cache=BTreeMap::new();
+                    let lp=if nc{let d=if let Some(d)=planned_lp{d}else{let score=model.intervention_logit(&intent,&f).reshape([]).to_kind(Kind::Double);let signal=model.motor_signal_at_pair(&intent.state,drive.slots,drive.pair_offset)?;let density=model.drive_density_from_signal(&intent.state,drive,drive.slots,&signal)?;ProposalDensity{drive:density,signal,logit:score.shallow_clone(),intervention:if drive.length==0{zero_lp(&score)}else if *intervenes{score.log_sigmoid()}else{(-&score).log_sigmoid()}}};
+                        signal_cache.insert(drive.slots,d.signal.shallow_clone());
                         if let Some(m)=MotorReplayScore::from_density(&d,drive,&intent,&before,&f,*elapsed,*intervenes,behavior_intervention_logit.as_ref(),model)?{motor_scores.insert(*action,m);}
                         &d.drive.total+&d.intervention}else{zero_lp(&working).detach()};credits.insert(*action,lp);
                     if nm&&!np{port_motor.insert(*action,(intent.state.shallow_clone(),drive.snapshot()));}if np{let natural_risk_logit=f.natural_risk_logit.shallow_clone();let natural_risk_features=f.natural_risk_features.detach();let risk_features=if *intervenes{f.action_risk_features.detach()}else{natural_risk_features.shallow_clone()};let risk=if *intervenes{f.action_risk}else{f.natural_risk};let risk_logit=if *intervenes{f.action_risk_logit}else{f.natural_risk_logit};let external=if *intervenes{f.external_prediction}else{f.natural_external};
-                        let forecast_state=if *intervenes{f.acted}else{f.natural};predictions.insert(*action,ReplayPrediction{risk,risk_logit,natural_risk_logit,risk_features,natural_risk_features,intervenes:*intervenes,external,forecast_state,motor_intent:intent.state,drive:drive.snapshot(),drive_slots:drive.slots,drive_pair_offset:drive.pair_offset as u64,motor_signals:std::cell::RefCell::new(BTreeMap::new()),sampled_wave:std::cell::RefCell::new(None)});}
+                        let forecast_state=if *intervenes{f.acted}else{f.natural};predictions.insert(*action,ReplayPrediction{risk,risk_logit,natural_risk_logit,risk_features,natural_risk_features,intervenes:*intervenes,external,forecast_state,motor_intent:intent.state,drive:drive.snapshot(),drive_slots:drive.slots,drive_pair_offset:drive.pair_offset as u64,motor_signals:std::cell::RefCell::new(signal_cache),sampled_wave:std::cell::RefCell::new(None)});}
                 }else{if nm{port_motor.insert(*action,(intent.state,drive.snapshot()));}credits.insert(*action,zero_lp(&working).detach());}
                 if *sampled{sampled_ids.insert(*action);if drive.raw.is_some()&&drive.length>0{raw_proposals.insert(*action);}}
             }
@@ -1296,7 +1299,7 @@ fn replay_batch_scheduled(model:&Model,rows:&[&Session],represent:bool,plans:Opt
                             let signals=model.motor_signal_at_pairs_batch(&states,slot,&offsets)?;
                             let signal_rows=(0..group.len()).map(|j|signals.narrow(0,j as i64,1)).collect::<Vec<_>>();let actual=group.iter().map(|&i|drives[i]).collect::<Vec<_>>();
                             let density=model.drive_density_from_signals_batch(&states,&actual,&signal_rows.iter().collect::<Vec<_>>())?;
-                            for (&i,drive_density) in group.iter().zip(density){let score=logits.get(i as i64).to_kind(Kind::Double);lps[i]=Some(ProposalDensity{drive:drive_density,logit:score.shallow_clone(),intervention:if drives[i].length==0{zero_lp(&score)}else if need_lp[i].1{score.log_sigmoid()}else{(-&score).log_sigmoid()}});}
+                            for ((&i,drive_density),signal) in group.iter().zip(density).zip(signal_rows){let score=logits.get(i as i64).to_kind(Kind::Double);lps[i]=Some(ProposalDensity{drive:drive_density,signal,logit:score.shallow_clone(),intervention:if drives[i].length==0{zero_lp(&score)}else if need_lp[i].1{score.log_sigmoid()}else{(-&score).log_sigmoid()}});}
                         }
                         for (i,(j,f)) in chosen.into_iter().zip(forecast).enumerate(){out[j]=ReplayReady::Proposal(f,lps[i].take());}
                     }
@@ -1305,7 +1308,8 @@ fn replay_batch_scheduled(model:&Model,rows:&[&Session],represent:bool,plans:Opt
                     let mut jobs:BTreeMap<usize,Vec<(usize,bool,Tensor,usize)>>=BTreeMap::new();let mut out=(0..ids.len()).map(|_|None).collect::<Vec<Option<Tensor>>>();let mut priors=(0..ids.len()).map(|_|None).collect::<Vec<Option<Tensor>>>();
                     for (j,(&i,op)) in ids.iter().zip(&ops).enumerate(){if let ReplayOp::PortGeometryFeedback{action,teacher,..}=op{
                         let cursor=cursors[i].as_ref().unwrap();let (intent,drive)=if let Some(p)=cursor.predictions.get(action){(&p.motor_intent,&p.drive)}else{let(p,d)=cursor.port_motor.get(action).ok_or("actual port arena missing original action")?;(p,d)};
-                        jobs.entry(drive.slots).or_default().push((j,false,intent.shallow_clone(),drive.pair_offset));
+                        if let Some(p)=cursor.predictions.get(action){if let Some(z)=p.motor_signals.borrow().get(&drive.slots){out[j]=Some(z.shallow_clone());}else{jobs.entry(drive.slots).or_default().push((j,false,intent.shallow_clone(),drive.pair_offset));}}
+                        else{jobs.entry(drive.slots).or_default().push((j,false,intent.shallow_clone(),drive.pair_offset));}
                         if !plans.is_some_and(|p|p[i].port_prefix.is_some()){if let Some(t)=teacher{let e=&t.binding;let n=e.input_angles.size()[0] as usize;let slots=((e.output_offset as usize%DEVICE_PAIRS+n+DEVICE_PAIRS-1)/DEVICE_PAIRS).max(drive.slots);if slots!=drive.slots||e.output_offset as usize!=drive.pair_offset{jobs.entry(slots).or_default().push((j,true,intent.shallow_clone(),e.output_offset as usize));}}}
                     }}
                     for (slots,group) in jobs{let hs=Tensor::cat(&group.iter().map(|(_,_,h,_)|h.shallow_clone()).collect::<Vec<_>>(),0);let offsets=group.iter().map(|(_,_,_,o)|*o).collect::<Vec<_>>();let signals=model.motor_signal_at_pairs_batch(&hs,slots,&offsets)?;
@@ -1323,6 +1327,7 @@ fn replay_batch_scheduled(model:&Model,rows:&[&Session],represent:bool,plans:Opt
                         if plans.is_some_and(|p|p[i].port_prefix.is_some()){continue}
                         let cursor=cursors[i].as_ref().unwrap();let (intent,drive)=if let Some(p)=cursor.predictions.get(action){(&p.motor_intent,&p.drive)}else{let (s,d)=cursor.port_motor.get(action).ok_or("actual proposal certificate arena missing intent")?;(s,d)};
                         let slots=joint_certificate_slots(model,e,subsets,boundaries,drive.slots)?;
+                        if e.output_offset as usize==drive.pair_offset{if let Some(p)=cursor.predictions.get(action){if let Some(z)=p.motor_signals.borrow().get(&slots){out[j]=ReplayReady::ProposalCertificateSignal(z.shallow_clone());continue;}}}
                         jobs.entry(slots).or_default().push((j,intent.shallow_clone(),e.output_offset as usize));
                     }}
                     for (slots,group) in jobs{let hs=Tensor::cat(&group.iter().map(|(_,h,_)|h.shallow_clone()).collect::<Vec<_>>(),0);let offsets=group.iter().map(|(_,_,o)|*o).collect::<Vec<_>>();let signals=model.motor_signal_at_pairs_batch(&hs,slots,&offsets)?;
@@ -1812,7 +1817,7 @@ impl Session {
         let persistent=persistent.unwrap_or_else(||working.shallow_clone());
         if !state_ok(&working)||!matching_state(&persistent,&working)||(if model.operator_version>=13{working.size()!=[1,644,2,2,2]}else if model.operator_version>=11{working.size()!=[1,486,2,2,2]}else{working.size()!=[1,480,2,2,2]}){return Err("native relationship state layout does not match explicit operator version".into());}
         let replay_initial_working=snapshot(&working);let replay_initial_persistent=snapshot(&persistent);
-        let information_codec_version=match shared_codec_version{Some(v)=>v,None=>model.codec()?.version};let mut s=Self{model,working,persistent,clocks:Clocks::default(),sources:BTreeMap::new(),looking:None,proposal:None,committed:None,flight:None,sent:Vec::new(),port:Utf8Port::new(),actuals:BTreeMap::new(),predictions:BTreeMap::new(),origins:BTreeMap::new(),credits:Vec::new(),credit_epoch:Vec::new(),outcomes:Vec::new(),historical_loss_sum:0.,historical_loss_count:0,historical_physical_policy_loss_sum:0.,historical_physical_policy_loss_count:0,measurements:Vec::new(),pending_information_credit:Vec::new(),pending_expression_credit:Vec::new(),learned_outcomes:BTreeSet::new(),events:Vec::new(),deferred_enabled:false,deferred:Vec::new(),hashed_events:0,next_id:1,epoch,next_input_pair:0,information_codec_version,event_base:0,history_sha256:format!("{:x}",Sha256::digest([])),closed_actual_ids:BTreeSet::new(),port_open:false,device_service_sha:None,service_eye_frame:None,terminal:None,trial_start:None,trial_correction:false,risk_slot_bound:None,trial_output_origin:0,terminal_preference_anchors:Vec::new(),task_input:None,task_input_received:false,correction_feedback_source:None,correction_feedback_received:false,motor_cv_scope:None,motor_cv_registered:BTreeMap::new(),replay_initial_working,replay_initial_persistent,replay_ops:Vec::new()};
+        let information_codec_version=match shared_codec_version{Some(v)=>v,None=>model.codec()?.version};let mut s=Self{model,working,persistent,clocks:Clocks::default(),sources:BTreeMap::new(),looking:None,proposal:None,committed:None,flight:None,sent:Vec::new(),port:Utf8Port::new(),actuals:BTreeMap::new(),predictions:BTreeMap::new(),origins:BTreeMap::new(),credits:Vec::new(),credit_epoch:Vec::new(),outcomes:Vec::new(),historical_loss_sum:0.,historical_loss_count:0,historical_physical_policy_loss_sum:0.,historical_physical_policy_loss_count:0,measurements:Vec::new(),pending_information_credit:Vec::new(),pending_expression_credit:Vec::new(),learned_outcomes:BTreeSet::new(),events:Vec::new(),deferred_enabled:false,deferred:Vec::new(),hashed_events:0,next_id:1,epoch,next_input_pair:0,information_codec_version,event_base:0,history_sha256:format!("{:x}",Sha256::digest([])),closed_actual_ids:BTreeSet::new(),port_open:false,sent_base:0,retired_ack_sha256:None,device_service_sha:None,service_eye_frame:None,terminal:None,trial_start:None,trial_correction:false,risk_slot_bound:None,trial_output_origin:0,terminal_preference_anchors:Vec::new(),task_input:None,task_input_received:false,correction_feedback_source:None,correction_feedback_received:false,motor_cv_scope:None,motor_cv_registered:BTreeMap::new(),replay_initial_working,replay_initial_persistent,replay_ops:Vec::new()};
         s.record(EventKind::SessionBegin); Ok(s)
     }
     fn id(&mut self)->R<Id> { let id=self.next_id;self.next_id=self.next_id.checked_add(1).ok_or("runtime id exhausted")?;Ok(id) }
@@ -2566,6 +2571,9 @@ impl Session {
         Ok(())
     }
     fn finish_proposal(&mut self,before:Tensor,intent:Intent,drive:Drive,forecast:Forecast,forecast_elapsed:f64,sample:bool,wanted:bool,logp:Tensor,behavior_intervention_logit:Tensor,a:f64,b:f64)->R<Option<Id>>{
+        self.finish_proposal_shared(before,intent,drive,forecast,forecast_elapsed,sample,wanted,logp,behavior_intervention_logit,a,b,None)
+    }
+    fn finish_proposal_shared(&mut self,before:Tensor,intent:Intent,drive:Drive,forecast:Forecast,forecast_elapsed:f64,sample:bool,wanted:bool,logp:Tensor,behavior_intervention_logit:Tensor,a:f64,b:f64,validated_codec:Option<&PhysicalCodec>)->R<Option<Id>>{
         let pair_offset=self.future_pair_offset()?;
         // The brain may calculate an internal proposal while its own first
         // acquisition of this new task source is still in flight. That
@@ -2578,7 +2586,7 @@ impl Session {
             if let Some(old)=self.proposal.take(){self.record(EventKind::Revision{discarded:old.action});}
             return Ok(None)
         }
-        let action=self.id()?;let codec=self.model.codec()?;
+        let action=self.id()?;let codec=match validated_codec{Some(c)=>c.fork_frozen(),None=>self.model.codec()?.snapshot()};
         let pairs=drive.length/2;
         let m=codec.m;
         if drive.length%2!=0||pairs!=physical_len(drive.nbits,m)?||drive.wave.numel()<drive.length {return Err("brain drive violated physical extent".into());}
@@ -2597,7 +2605,7 @@ impl Session {
         let block=PhysicalBlock::new(drive.wave.flatten(0,-1).narrow(0,0,drive.length as i64).reshape([pairs as i64,2]),SourceFormat::Utf8,drive.nbits,pair_offset,codec.version)?;
         // Snapshot only at physical commitment, not during forecast. The
         // proposed graph itself is retained for actual policy learning.
-        self.proposal=Some(Proposed{action,block,codec:codec.snapshot(),ended:drive.ended});Ok(Some(action))
+        self.proposal=Some(Proposed{action,block,codec,ended:drive.ended});Ok(Some(action))
     }
     pub fn discard_proposal(&mut self,time:f64)->R<()> {self.time(time)?;let p=self.proposal.take().ok_or("no uncommitted proposal")?;self.record(EventKind::Revision{discarded:p.action});Ok(())}
     pub fn commit_next(&mut self,time:f64)->R<Id> {
@@ -2693,21 +2701,29 @@ impl Session {
         if let Some(reason)=state_fault.clone(){self.record(EventKind::Fault{context:"actual physical acknowledgement".into(),reason});}
         Ok(state_fault)
     }
-    fn finalize_ack_port(&mut self,prepared:&PreparedAck)->R<PortDelivery>{
+    fn finalize_ack_port(&mut self,prepared:&PreparedAck)->R<PortDelivery>{self.finalize_ack_port_decoded(prepared,None)}
+    fn finalize_ack_port_decoded(&mut self,prepared:&PreparedAck,decoded:Option<(PhysicalBlock,crate::physical::DecodedAck)>)->R<PortDelivery>{
         let PreparedAck{action,accepted,complete,..}=prepared;let action=*action;let accepted=*accepted;let complete=*complete;
         let mut text=String::new();let mut valid=None;let mut stream_end=false;
         if complete {
             let c=self.committed.take().unwrap();stream_end=c.proposal.ended;
-            let received=PhysicalBlock::new(Tensor::cat(&c.actual_fragments,0),c.proposal.block.format.clone(),c.proposal.block.nbits,c.proposal.block.pair_offset,c.proposal.block.version)?;
-                        let (result,geometry)=self.port.accept_diagnostic(&c.proposal.codec,&received);
+            let(received,result,geometry,facts)=if let Some((received,decoded))=decoded{
+                let result=self.port.accept_decoded_ack(&received,decoded.raw);(received,result,decoded.geometry,decoded.facts)
+            }else{
+                let received=PhysicalBlock::new(Tensor::cat(&c.actual_fragments,0),c.proposal.block.format.clone(),c.proposal.block.nbits,c.proposal.block.pair_offset,c.proposal.block.version)?;
+                let(result,geometry)=self.port.accept_diagnostic(&c.proposal.codec,&received);(received,result,geometry,None)
+            };
             if let Some(geometry)=geometry{
-                let bad=geometry.actual_invalid().to_kind(Kind::Int64).sum(Kind::Int64).int64_value(&[]) as usize;
-                let max_normalized_distance=geometry.actual_norm.max().double_value(&[]);let limit=geometry.limit();
-                let actual_mean_distance_loss=(&geometry.actual_norm-(limit-8e-6)).clamp_min(0.).square().mean(geometry.actual_norm.kind()).double_value(&[]);
+                let limit=geometry.limit();
+                let(bad,max_normalized_distance,actual_mean_distance_loss,identical)=if let Some(f)=facts{(f.bad,f.max_normalized_distance,f.mean_distance_loss,f.identical)}else{
+                    (geometry.actual_invalid().to_kind(Kind::Int64).sum(Kind::Int64).int64_value(&[]) as usize,
+                     geometry.actual_norm.max().double_value(&[]),(&geometry.actual_norm-(limit-8e-6)).clamp_min(0.).square().mean(geometry.actual_norm.kind()).double_value(&[]),
+                     received.carrier.equal(&c.proposal.block.carrier))
+                };
                 // Only precisely acknowledged model waveform has its own
                 // real sampled latent. A corrupted external ACK is logged but
                 // never blamed on the model's unrelated sampled carrier.
-                let trainable=received.carrier.equal(&c.proposal.block.carrier)&&self.origins.get(&action).is_some_and(|o|o.drive.noise.is_some()&&o.drive.length==2*received.pair_count()&&o.drive.pair_offset as u64==received.pair_offset&&o.drive.nbits==received.nbits);
+                let trainable=identical&&self.origins.get(&action).is_some_and(|o|o.drive.noise.is_some()&&o.drive.length==2*received.pair_count()&&o.drive.pair_offset as u64==received.pair_offset&&o.drive.nbits==received.nbits);
                 self.record(EventKind::ActualPortGeometry{action,version:received.version,pairs:received.pair_count(),invalid_pairs:bad,max_normalized_distance,actual_mean_distance_loss,limit,trainable});
                 if trainable{self.replay_ops.push(ReplayOp::PortGeometryFeedback{epoch:self.epoch,action,geometry,original:snapshot(&received.carrier),teacher:None});}
             }
@@ -2719,6 +2735,22 @@ impl Session {
             if stream_end||valid==Some(false) {self.port=Utf8Port::new();}
         }
         Ok(PortDelivery{action,accepted,complete,text,valid,stream_end,state_fault:None})
+    }
+    // Only real already-captured complete ACKs go through the batch
+    // mechanical inverse. Partial blocks retain their original pending state.
+    // All rows are independent and port consumption stays in their own order.
+    fn finalize_ack_frontier(rows:&mut [Session],prepared:&[(usize,PreparedAck)])->R<Vec<PortDelivery>>{
+        let mut blocks=Vec::<(usize,PhysicalBlock)>::new();
+        for (j,(i,p)) in prepared.iter().enumerate(){if p.complete{let c=rows[*i].committed.as_ref().ok_or("missing complete actual ACK commitment")?;
+            blocks.push((j,PhysicalBlock{carrier:Tensor::cat(&c.actual_fragments,0),format:c.proposal.block.format.clone(),nbits:c.proposal.block.nbits,pair_offset:c.proposal.block.pair_offset,version:c.proposal.block.version}));
+        }}
+        PhysicalBlock::validate_batch(&blocks.iter().map(|(_,b)|b).collect::<Vec<_>>())?;
+        let decoded={
+            let jobs=blocks.iter().map(|(j,b)|{let i=prepared[*j].0;let row=&rows[i];let c=row.committed.as_ref().expect("validated real complete commitment");(&c.proposal.codec,b,&c.proposal.block.carrier,row.port.predecode_error(b))}).collect::<Vec<_>>();
+            PhysicalCodec::decode_ack_batch(&jobs)?
+        };
+        let mut completed=blocks.into_iter().zip(decoded).map(|((j,b),d)|(j,(b,d))).collect::<BTreeMap<_,_>>();
+        prepared.iter().enumerate().map(|(j,(i,p))|rows[*i].finalize_ack_port_decoded(p,completed.remove(&j))).collect()
     }
     /// Independent physical ACKs; every acknowledged fragment is first
     /// recorded as an immutable fact, then the same native actuator runs
@@ -3399,9 +3431,53 @@ impl Session {
         let archive=std::mem::take(&mut self.sent).into_iter().map(|s|SentState{action:s.action,offset:s.offset,version:s.version,carrier:s.carrier}).collect();
         Ok(self.export_quiescent_archive(archive))
     }
+    /// Explicit closed-window retirement. Only the returned external audit
+    /// contains raw new ACKs. No old physical signal remains in model state.
+    /// Each dtype is gathered once; retain exact IEEE bits, action/offset and
+    /// codec version so external truth remains inspectable. The runner writes
+    /// and syncs these receipts before saving any compact child checkpoint.
+    pub(crate) fn retire_closed_ack_history(rows:&mut [Session])->R<Vec<serde_json::Value>>{
+        struct Group{device:Device,kind:Kind,parts:Vec<Tensor>,loc:Vec<(usize,usize,usize)>}
+        let mut groups=Vec::<Group>::new();let mut records=rows.iter().map(|r|(0..r.sent.len()).map(|_|None::<serde_json::Value>).collect::<Vec<_>>()).collect::<Vec<_>>();
+        for (i,row) in rows.iter().enumerate(){
+            row.validate_quiescent_export()?;
+            let mut offset=row.sent_base;
+            for (j,sent) in row.sent.iter().enumerate(){let t=&sent.carrier;
+                let shape=t.size();if sent.offset!=offset||shape.len()!=2||shape[0]<=0||shape[1]!=2||t.requires_grad()||!matches!(t.kind(),Kind::Float|Kind::Double){return Err("invalid actual retirement physical archive".into());}
+                offset=offset.checked_add(shape[0] as u64).ok_or("retired physical extent overflow")?;
+                let d=t.device();let k=t.kind();let gi=groups.iter().position(|g|g.device==d&&g.kind==k).unwrap_or_else(||{groups.push(Group{device:d,kind:k,parts:vec![],loc:vec![]});groups.len()-1});
+                groups[gi].parts.push(t.detach().reshape([-1]));groups[gi].loc.push((i,j,t.numel()));
+            }
+            if offset!=row.clocks.output_pairs{return Err("closed physical archive does not reach actual cursor".into());}
+        }
+        fn hex(bytes:&[u8])->String{const TABLE:&[u8;16]=b"0123456789abcdef";let mut x=String::with_capacity(2*bytes.len());for &b in bytes{x.push(TABLE[(b>>4) as usize] as char);x.push(TABLE[(b&15) as usize] as char);}x}
+        for g in groups{
+            let flat=Tensor::cat(&g.parts,0).to_device(Device::Cpu);let mut at=0usize;
+            macro_rules! write_records{($ty:ty,$dtype:expr)=>{{
+                let v=Vec::<$ty>::try_from(flat).map_err(|e|e.to_string())?;
+                for (i,j,n) in g.loc{let end=at+n;let values=&v[at..end];if values.iter().any(|x|!x.is_finite()){return Err("nonfinite actual closed ACK".into());}
+                    let bytes=values.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();let s=&rows[i].sent[j];let sha=format!("{:x}",Sha256::digest(&bytes));
+                    records[i][j]=Some(serde_json::json!({"action":s.action,"offset":s.offset,"version":s.version,"pairs":n/2,"dtype":$dtype,"carrier_sha256":sha,"raw_little_endian_hex":hex(&bytes)}));at=end;
+                }
+                if at!=v.len(){return Err("closed physical archive byte count mismatch".into());}
+            }}}
+            match g.kind{Kind::Float=>write_records!(f32,"f32"),Kind::Double=>write_records!(f64,"f64"),_=>return Err("invalid closed ACK dtype".into())}
+        }
+        let mut external=Vec::with_capacity(rows.len());
+        for (row,records) in rows.iter_mut().zip(records){
+            let records=records.into_iter().map(|r|r.ok_or("missing exact closed ACK audit")).collect::<Result<Vec<_>,_>>()?;
+            let before=row.sent_base;let prior=row.retired_ack_sha256.clone();let mut chain=prior.clone();
+            for r in &records{
+                let dtype=match r["dtype"].as_str(){Some("f32")=>crate::checkpoint::DType::F32,Some("f64")=>crate::checkpoint::DType::F64,_=>return Err("unknown closed ACK audit dtype".into())};
+                chain=Some(crate::checkpoint::append_retired_ack_sha(chain.as_deref(),r["action"].as_u64().unwrap(),r["offset"].as_u64().unwrap(),r["version"].as_u64().unwrap(),dtype,r["pairs"].as_u64().unwrap(),r["carrier_sha256"].as_str().unwrap()));
+            }
+            row.sent.clear();row.sent_base=row.clocks.output_pairs;row.retired_ack_sha256=chain.clone();
+            external.push(serde_json::json!({"previous_retired_through":before,"retired_through":row.sent_base,"previous_ack_sha256":prior,"retired_ack_sha256":chain,"actual_closed_ack_records":records}));
+        }Ok(external)
+    }
     fn export_quiescent_archive(&self,archive:Vec<SentState>)->RuntimeState{
         let ids:BTreeSet<_>=self.closed_actual_ids.iter().copied().chain(self.actuals.keys().copied()).collect();
-        RuntimeState{working:snapshot(&self.working),persistent:snapshot(&self.persistent),clocks:RuntimeClocks{external:self.clocks.external,internal:self.clocks.internal,eye:self.clocks.eye,output_pairs:self.clocks.output_pairs,output_time:self.clocks.output_time},next_id:self.next_id,epoch:self.epoch,next_input_pair:self.next_input_pair,next_event_seq:self.event_base+self.events.len() as u64,history_sha256:self.history_sha256.clone(),sent:archive,closed_actual_ids:ids.into_iter().collect(),actual_loss_sum:self.actual_loss_history().0,actual_loss_count:self.actual_loss_history().1,actual_physical_policy_loss_sum:self.physical_policy_loss_history().0,actual_physical_policy_loss_count:self.physical_policy_loss_history().1,device_service_sha:self.device_service_sha.clone()}
+        RuntimeState{working:snapshot(&self.working),persistent:snapshot(&self.persistent),clocks:RuntimeClocks{external:self.clocks.external,internal:self.clocks.internal,eye:self.clocks.eye,output_pairs:self.clocks.output_pairs,output_time:self.clocks.output_time},next_id:self.next_id,epoch:self.epoch,next_input_pair:self.next_input_pair,next_event_seq:self.event_base+self.events.len() as u64,history_sha256:self.history_sha256.clone(),sent_base:self.sent_base,retired_ack_sha256:self.retired_ack_sha256.clone(),sent:archive,closed_actual_ids:ids.into_iter().collect(),actual_loss_sum:self.actual_loss_history().0,actual_loss_count:self.actual_loss_history().1,actual_physical_policy_loss_sum:self.physical_policy_loss_history().0,actual_physical_policy_loss_count:self.physical_policy_loss_history().1,device_service_sha:self.device_service_sha.clone()}
     }
     pub fn restore(model:Model,state:RuntimeState)->R<Self>{
         Self::restore_shared(model,state,None,false)
@@ -3416,7 +3492,8 @@ impl Session {
         let mut s=Self::new_independent_shared(model,state.working,Some(state.persistent),0,shared_codec_version)?;
         let c=state.clocks;
         if !finite_time(c.external)||!finite_time(c.internal)||!finite_time(c.eye)||!finite_time(c.output_time)||state.next_id==0||state.next_event_seq==0||state.history_sha256.len()!=64{return Err("invalid quiescent event clock/history".into());}
-        let mut offset=0u64;let closed:BTreeSet<_>=state.closed_actual_ids.into_iter().collect();
+        if state.sent_base>c.output_pairs||state.sent_base>0&&state.retired_ack_sha256.as_ref().is_none_or(|v|v.len()!=64||!v.bytes().all(|b|b.is_ascii_hexdigit())){return Err("invalid restored retired ACK cursor".into());}
+        let mut offset=state.sent_base;let closed:BTreeSet<_>=state.closed_actual_ids.into_iter().collect();
         for v in state.sent {
             let shape=v.carrier.size();
             if v.offset!=offset||!closed.contains(&v.action)||shape.len()!=2||shape[1]!=2||(!owned_verified_history&&v.carrier.isfinite().all().int64_value(&[])==0){return Err("invalid actual sent history in restore".into());}
@@ -3426,7 +3503,7 @@ impl Session {
             s.sent.push(Sent{action:v.action,offset:v.offset,version:v.version,carrier});
         }
         if offset!=c.output_pairs||closed.iter().any(|i|*i==0||*i>=state.next_id){return Err("invalid restored physical causal boundary".into());}
-        s.clocks=Clocks{external:c.external,internal:c.internal,eye:c.eye,output_pairs:c.output_pairs,output_time:c.output_time};s.next_id=state.next_id;s.epoch=state.epoch;s.next_input_pair=state.next_input_pair;s.event_base=state.next_event_seq;s.events.clear();s.hashed_events=0;s.history_sha256=state.history_sha256;s.closed_actual_ids=closed;s.historical_loss_sum=state.actual_loss_sum;s.historical_loss_count=state.actual_loss_count;s.historical_physical_policy_loss_sum=state.actual_physical_policy_loss_sum;s.historical_physical_policy_loss_count=state.actual_physical_policy_loss_count;s.device_service_sha=state.device_service_sha;Ok(s)
+        s.clocks=Clocks{external:c.external,internal:c.internal,eye:c.eye,output_pairs:c.output_pairs,output_time:c.output_time};s.next_id=state.next_id;s.epoch=state.epoch;s.next_input_pair=state.next_input_pair;s.event_base=state.next_event_seq;s.events.clear();s.hashed_events=0;s.history_sha256=state.history_sha256;s.closed_actual_ids=closed;s.historical_loss_sum=state.actual_loss_sum;s.historical_loss_count=state.actual_loss_count;s.historical_physical_policy_loss_sum=state.actual_physical_policy_loss_sum;s.historical_physical_policy_loss_count=state.actual_physical_policy_loss_count;s.device_service_sha=state.device_service_sha;s.sent_base=state.sent_base;s.retired_ack_sha256=state.retired_ack_sha256;Ok(s)
     }
     /// Autonomous task continuation is independent of silence or a mouth
     /// physical end boundary. Credit is a distinct actual brain decision.
@@ -3531,12 +3608,18 @@ impl Session {
                 if measured.len()!=eyes.len(){return Err("actual device capture count mismatch".into())}
                 for ((i,id,t),m) in eyes.into_iter().zip(measured){let p=rows[i].prepare_observation(id,t,Some(m),false,true)?;queues[i].push_back(ServiceReceipt::Eye(p));}
             }
+            // Capture exactly the same ready independent ACKs first.
+            // The physical inverse has no H writes or random draws. Complete
+            // blocks of different rows share one device frontier; each row
+            // polls its next fragment only after its own prior port result.
+            let mut captured=Vec::with_capacity(mouths.len());
             for (i,ticket,count,t) in mouths{
                 let row=&mut rows[i];let p=match row.prepare_ack(ticket,count,None,t)?{Ok(p)=>p,Err(_)=>return Err("scheduled positive physical device ACK was empty".into())};
                 row.record(EventKind::AckPhysicalCaptured{ticket,action:p.action,pairs:count,physical_ready:t});
-                let delivery=row.finalize_ack_port(&p)?;queues[i].push_back(ServiceReceipt::Mouth(p,delivery));
-                row.service_poll()?;
+                captured.push((i,p));
             }
+            let delivered=Self::finalize_ack_frontier(rows,&captured)?;
+            for ((i,p),delivery) in captured.into_iter().zip(delivered){queues[i].push_back(ServiceReceipt::Mouth(p,delivery));rows[i].service_poll()?;}
         }
         for &(i,t) in targets{rows[i].time(t)?;}Ok(())
     }
@@ -3738,10 +3821,15 @@ impl Session {
                 let eligible=drives.iter().enumerate().filter_map(|(j,d)|(d.length>0&&rows[ids[j]].pending_initial_task_evidence().is_none()).then_some(j as i64)).collect::<Vec<_>>();let mut wanted=vec![false;intent_width];
                 if !eligible.is_empty(){let z=logits.index_select(0,&Tensor::from_slice(&eligible).to_device(logits.device()));let actual=if sample{z.sigmoid().bernoulli().to_kind(Kind::Int64)}else{z.gt(0.).to_kind(Kind::Int64)};for (&j,v) in eligible.iter().zip(Vec::<i64>::try_from(actual.to_device(Device::Cpu)).map_err(|e|e.to_string())?){wanted[j as usize]=v!=0;}}
                 let risks=Vec::<f64>::try_from(Tensor::stack(&forecasts.iter().flat_map(|f|[f.natural_risk.reshape([]),f.action_risk.reshape([])]).collect::<Vec<_>>(),0).detach().to_device(Device::Cpu).to_kind(Kind::Double)).map_err(|e|e.to_string())?;
+                // The original per-row finite guard on the intent and its
+                // query_commit result uses only finite H and old P slices.
+                // Check all independent H/P pairs before committing any row.
+                let intent_valid=finite_rows(&Tensor::cat(&ids.iter().zip(&intents).map(|(&i,t)|Tensor::cat(&[t.state.reshape([1,-1]),rows[i].persistent.reshape([1,-1])],1)).collect::<Vec<_>>(),0))?;
                 Self::service_complete(rows,&w,"intent_proposal",&mut queues)?;
+                let shared_codec=rows[0].model.codec()?.snapshot();
                 for (j,((((&i,h),intent),drive),forecast)) in ids.iter().zip(before).zip(intents).zip(drives).zip(forecasts).enumerate(){
-                    let row=&mut rows[i];if row.future_pair_offset()? as usize!=offsets[j]{return Err("actual pending physical offset changed during native proposal atom".into())}row.record_actual_intent(&intent,sample,false)?;let z=logits.get(j as i64);let lp=if sample&&eligible.binary_search(&(j as i64)).is_ok(){if wanted[j]{z.log_sigmoid()}else{(-&z).log_sigmoid()}}else{&z*0.};
-                    let proposal=row.finish_proposal(h,intent,drive,forecast,forecast_elapsed,sample,wanted[j],lp,z,risks[2*j],risks[2*j+1])?;
+                    let row=&mut rows[i];if row.future_pair_offset()? as usize!=offsets[j]{return Err("actual pending physical offset changed during native proposal atom".into())}row.record_actual_intent(&intent,sample,intent_valid[j])?;let z=logits.get(j as i64);let lp=if sample&&eligible.binary_search(&(j as i64)).is_ok(){if wanted[j]{z.log_sigmoid()}else{(-&z).log_sigmoid()}}else{&z*0.};
+                    let proposal=row.finish_proposal_shared(h,intent,drive,forecast,forecast_elapsed,sample,wanted[j],lp,z,risks[2*j],risks[2*j+1],Some(&shared_codec))?;
                     if proposal.is_none()&&row.committed.is_none()&&row.flight.is_none(){let a=row.actuals.keys().next_back().copied().ok_or("missing actual no-intervention")?;terminals[i]=Some(terminals[i].map_or(a,|b|a.max(b)));}
                 }
                 Self::service_settle(rows,&mut queues,&mut terminals,&mut deliveries,sample,profile)?;

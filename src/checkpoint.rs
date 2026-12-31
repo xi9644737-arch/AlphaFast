@@ -173,6 +173,12 @@ pub struct RuntimeRecord {
     pub history_sha256: String,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub device_service_sha: Option<String>,
+    // Closed physical waveforms are outside the active model. Older manifests
+    // without this field retain their original full archive starting at zero.
+    #[serde(default,skip_serializing_if="is_zero_u64")]
+    pub sent_base:u64,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub retired_ack_sha256:Option<String>,
     pub sent: Vec<SentRecord>,
     #[serde(default)]
     pub closed_actual_ids: Vec<u64>,
@@ -201,6 +207,8 @@ pub struct RuntimeState {
     pub next_event_seq: u64,
     pub history_sha256: String,
     pub device_service_sha: Option<String>,
+    pub sent_base:u64,
+    pub retired_ack_sha256:Option<String>,
     pub sent: Vec<SentState>,
     pub closed_actual_ids: Vec<u64>,
     pub actual_loss_sum: f64,
@@ -498,7 +506,8 @@ fn validate_runtime_record<'a>(rt:&'a RuntimeRecord,initial:&TensorRecord,steps:
         if !rt.actual_physical_policy_loss_sum.is_finite()||rt.actual_physical_policy_loss_sum<0.||rt.actual_physical_policy_loss_sum>rt.actual_physical_policy_loss_count as f64+f64::EPSILON*(1.+rt.actual_physical_policy_loss_count as f64)||(rt.actual_physical_policy_loss_count==0&&rt.actual_physical_policy_loss_sum!=0.){
             return fail("invalid actual physical policy baseline history");
         }
-        let mut total=0u64;
+        if rt.sent_base>rt.clocks.output_pairs||rt.retired_ack_sha256.as_ref().is_some_and(|x|!is_hash(x))||rt.sent_base>0&&rt.retired_ack_sha256.is_none(){return fail("invalid retired actual ACK archive cursor");}
+        let mut total=rt.sent_base;
         for sent in &rt.sent{
             let w=&sent.carrier;
             if sent.action==0||sent.action>=rt.next_id||sent.offset!=total||rt.closed_actual_ids.binary_search(&sent.action).is_err()
@@ -758,12 +767,21 @@ fn validate_runtime_continuation(p:&RuntimeRecord,c:&RuntimeRecord,delta_steps:u
         if delta_steps!=delta_epoch||(delta_steps>0&&c.next_event_seq<=p.next_event_seq){
             return fail("optimizer steps and actual runtime learning events disagree");
         }
-        if c.sent.len()<p.sent.len()||p.sent.iter().zip(&c.sent).any(|(a,b)|{
-            a.action!=b.action||a.offset!=b.offset||a.version!=b.version
-                ||a.carrier.dtype!=b.carrier.dtype||a.carrier.shape!=b.carrier.shape
-                ||a.carrier.nbytes!=b.carrier.nbytes||a.carrier.sha256!=b.carrier.sha256
-        }){
-            return fail("cannot retract or rewrite actual sent waveform history");
+        if c.sent_base==p.sent_base{
+            if c.retired_ack_sha256!=p.retired_ack_sha256||c.sent.len()<p.sent.len()||p.sent.iter().zip(&c.sent).any(|(a,b)|{
+                a.action!=b.action||a.offset!=b.offset||a.version!=b.version||a.carrier.dtype!=b.carrier.dtype
+                ||a.carrier.shape!=b.carrier.shape||a.carrier.nbytes!=b.carrier.nbytes||a.carrier.sha256!=b.carrier.sha256
+            }){return fail("cannot retract or rewrite actual sent waveform history");}
+        }else{
+            // Only retire the entire already-closed physical frontier.
+            // The old checkpoint remains immutable and the new window
+            // writes raw ACK bytes to its external actual log before save.
+            if c.sent_base<p.clocks.output_pairs||c.sent_base!=c.clocks.output_pairs||!c.sent.is_empty()||c.retired_ack_sha256.as_ref().is_none_or(|x|!is_hash(x)){
+                return fail("invalid retirement of closed actual waveform history");
+            }
+            let inherited=retired_archive_chain(p);
+            if c.sent_base==p.clocks.output_pairs&&c.retired_ack_sha256!=inherited{return fail("retired ACK ancestry mismatch");}
+            if c.sent_base>p.clocks.output_pairs&&(c.next_event_seq<=p.next_event_seq||c.retired_ack_sha256==inherited){return fail("new retired physical extent lacks actual archive continuation");}
         }
         if p.closed_actual_ids.iter().any(|id|c.closed_actual_ids.binary_search(id).is_err()){
             return fail("cannot discard closed actual-action provenance");
@@ -1110,17 +1128,69 @@ fn read_manifest_payload(path:&Path)->Result<(Manifest,Vec<u8>,String)>{
     validate(&manifest,&payload)?;
     Ok((manifest,payload,sha(&raw)))
 }
-fn decode_runtime(r:&RuntimeRecord,payload:&[u8],device:Device)->Result<RuntimeState>{
-        let sent=r.sent.iter().map(|s|->Result<SentState>{Ok(SentState{
-            action:s.action,offset:s.offset,version:s.version,carrier:decode_tensor(&s.carrier,payload,device)?})})
-            .collect::<Result<Vec<_>>>()?;
+/// Chain only exact physical provenance, not an input to the model. The
+/// same record is derived from an old manifest or from actual external
+/// closed-window raw bytes. No original history file is deleted.
+pub(crate) fn append_retired_ack_sha(previous:Option<&str>,action:u64,offset:u64,version:u64,dtype:DType,pairs:u64,carrier_sha:&str)->String{
+    let dtype=match dtype{DType::F32=>"f32",DType::F64=>"f64",DType::I64=>"i64"};
+    let old=previous.unwrap_or("undefined-closed-ack-archive-v1");
+    sha(format!("{old}|{action}|{offset}|{version}|{dtype}|{pairs}|{carrier_sha}").as_bytes())
+}
+pub(crate) fn retired_archive_chain(r:&RuntimeRecord)->Option<String>{
+    let mut chain=r.retired_ack_sha256.clone();
+    for sent in &r.sent{chain=Some(append_retired_ack_sha(chain.as_deref(),sent.action,sent.offset,sent.version,sent.carrier.dtype,sent.carrier.shape[0] as u64,&sent.carrier.sha256));}
+    chain
+}
+// The immutable historical ACK archive is not an optimizer tensor. Validate
+// every original record and finite raw value, then upload once per dtype.
+// Disjoint views preserve exactly the original carrier bytes and extent.
+fn decode_sent_bank(manifest:&Manifest,payload:&[u8],device:Device)->Result<Vec<Tensor>>{
+    let records=manifest.runtime.iter().chain(manifest.contexts.values()).flat_map(|r|r.sent.iter().map(|s|&s.carrier)).collect::<Vec<_>>();
+    let mut f32s=Vec::<f32>::new();let mut f64s=Vec::<f64>::new();let mut locations=Vec::with_capacity(records.len());
+    for rec in &records{
+        let raw=tensor_bytes(rec,payload)?;
+        if rec.requires_grad||rec.shape.len()!=2||rec.shape[0]<=0||rec.shape[1]!=2{return fail("invalid immutable sent archive decode");}
+        match rec.dtype{
+            DType::F32=>{let start=f32s.len();for b in raw.chunks_exact(4){let v=f32::from_le_bytes(b.try_into().unwrap());if !v.is_finite(){return fail("nonfinite f32 checkpoint tensor");}f32s.push(v);}locations.push((DType::F32,start,f32s.len()-start));},
+            DType::F64=>{let start=f64s.len();for b in raw.chunks_exact(8){let v=f64::from_le_bytes(b.try_into().unwrap());if !v.is_finite(){return fail("nonfinite f64 checkpoint tensor");}f64s.push(v);}locations.push((DType::F64,start,f64s.len()-start));},
+            DType::I64=>return fail("integer immutable physical ACK archive"),
+        }
+    }
+    let a=if f32s.is_empty(){None}else{Some(Tensor::f_from_slice(&f32s)?.f_to_device(device)?)};
+    let b=if f64s.is_empty(){None}else{Some(Tensor::f_from_slice(&f64s)?.f_to_device(device)?)};
+    records.into_iter().zip(locations).map(|(r,(dtype,start,count))|{
+        let bank=match dtype{DType::F32=>a.as_ref(),DType::F64=>b.as_ref(),DType::I64=>None}.ok_or_else(||CheckpointError("missing immutable sent storage".into()))?;
+        let start=i64::try_from(start).map_err(|_|CheckpointError("archive index overflow".into()))?;let count=i64::try_from(count).map_err(|_|CheckpointError("archive extent overflow".into()))?;
+        Ok(bank.f_narrow(0,start,count)?.f_reshape(r.shape.as_slice())?)
+    }).collect()
+}
+fn verify_closed_archive_cpu(manifest:&Manifest,payload:&[u8])->Result<usize>{
+    let mut count=0usize;
+    for r in manifest.runtime.iter().chain(manifest.contexts.values()){for s in &r.sent{
+        let raw=tensor_bytes(&s.carrier,payload)?;
+        let valid=match s.carrier.dtype{
+            DType::F32=>raw.chunks_exact(4).all(|b|f32::from_le_bytes(b.try_into().unwrap()).is_finite()),
+            DType::F64=>raw.chunks_exact(8).all(|b|f64::from_le_bytes(b.try_into().unwrap()).is_finite()),
+            DType::I64=>false};
+        if !valid{return fail("nonfinite retired actual ACK archive");}count+=1;
+    }}Ok(count)
+}
+fn decode_runtime(r:&RuntimeRecord,payload:&[u8],device:Device,archive:&mut impl Iterator<Item=Tensor>,retire_closed:bool)->Result<RuntimeState>{
+        let sent=if retire_closed{Vec::new()}else{r.sent.iter().map(|s|->Result<SentState>{Ok(SentState{
+            action:s.action,offset:s.offset,version:s.version,carrier:archive.next().ok_or_else(||CheckpointError("missing immutable sent record".into()))?})})
+            .collect::<Result<Vec<_>>>()?};
+        let (sent_base,retired_ack_sha256)=if retire_closed{(r.clocks.output_pairs,retired_archive_chain(r))}else{(r.sent_base,r.retired_ack_sha256.clone())};
         Ok(RuntimeState{working:decode_tensor(&r.working,payload,device)?,
             persistent:decode_tensor(&r.persistent,payload,device)?,clocks:r.clocks,next_id:r.next_id,
             epoch:r.epoch,next_input_pair:r.next_input_pair,next_event_seq:r.next_event_seq,
-            history_sha256:r.history_sha256.clone(),device_service_sha:r.device_service_sha.clone(),sent,closed_actual_ids:r.closed_actual_ids.clone(),actual_loss_sum:r.actual_loss_sum,actual_loss_count:r.actual_loss_count,
+            history_sha256:r.history_sha256.clone(),device_service_sha:r.device_service_sha.clone(),sent_base,retired_ack_sha256,sent,closed_actual_ids:r.closed_actual_ids.clone(),actual_loss_sum:r.actual_loss_sum,actual_loss_count:r.actual_loss_count,
             actual_physical_policy_loss_sum:r.actual_physical_policy_loss_sum,actual_physical_policy_loss_count:r.actual_physical_policy_loss_count})
 }
-pub fn load_checkpoint(path:&Path,device:Device)->Result<Checkpoint>{
+pub fn load_checkpoint(path:&Path,device:Device)->Result<Checkpoint>{load_checkpoint_impl(path,device,false)}
+// The continuous runner starts from a true saved quiescent state. Old
+// archives stay on disk; no previous physical waveform enters the learner.
+pub(crate) fn load_checkpoint_closed_stream(path:&Path,device:Device)->Result<Checkpoint>{load_checkpoint_impl(path,device,true)}
+fn load_checkpoint_impl(path:&Path,device:Device,retire_closed:bool)->Result<Checkpoint>{
     let(manifest,payload,loaded_manifest_sha256)=read_manifest_payload(path)?;
     let mut parameters=BTreeMap::new();
     for (name,rec) in &manifest.parameters{parameters.insert(name.clone(),decode_tensor(rec,&payload,device)?);}
@@ -1134,8 +1204,12 @@ pub fn load_checkpoint(path:&Path,device:Device)->Result<Checkpoint>{
     }
     let optimizer=OptimizerState{coordinate_system:o.coordinate_system.clone(),native_geometry_version:o.native_geometry_version,
         lr:o.lr,beta1:o.beta1,beta2:o.beta2,steps:o.steps,moments,trust:o.trust,line_trust:o.line_trust,moment_risk_revision:o.moment_risk_revision};
-    let runtime=manifest.runtime.as_ref().map(|r|decode_runtime(r,&payload,device)).transpose()?;
-    let contexts=manifest.contexts.iter().map(|(id,r)|Ok((id.clone(),decode_runtime(r,&payload,device)?))).collect::<Result<BTreeMap<_,_>>>()?;
+    let archive_start=std::time::Instant::now();let (bank,retired)=if retire_closed{(Vec::new(),verify_closed_archive_cpu(&manifest,&payload)?)}else{(decode_sent_bank(&manifest,&payload,device)?,0)};
+    let archive_count=bank.len();let mut archive=bank.into_iter();let archive_seconds=archive_start.elapsed().as_secs_f64();
+    let runtime=manifest.runtime.as_ref().map(|r|decode_runtime(r,&payload,device,&mut archive,retire_closed)).transpose()?;
+    let contexts=manifest.contexts.iter().map(|(id,r)|Ok((id.clone(),decode_runtime(r,&payload,device,&mut archive,retire_closed)?))).collect::<Result<BTreeMap<_,_>>>()?;
+    if archive.next().is_some(){return fail("unused immutable sent record");}
+    if archive_count>0||retired>0{println!("immutable archive load: {archive_count} GPU records; {retired} validated old records remain only in their original checkpoint; seconds={archive_seconds:.6}");}
     let source_v17_noise_bits=if manifest.native_geometry_version==17{
         let eta=parameters.get("motor_logscale").ok_or_else(||CheckpointError("missing old physical scale coordinate".into()))?;
         Some(old_noise_bits(eta)?)
@@ -1165,7 +1239,7 @@ fn encode_runtime(r:&RuntimeState,it:&mut impl Iterator<Item=TensorRecord>)->Res
             .collect::<Result<Vec<_>>>()?;
         Ok(RuntimeRecord{working,persistent,clocks:r.clocks,next_id:r.next_id,epoch:r.epoch,
             next_input_pair:r.next_input_pair,next_event_seq:r.next_event_seq,
-            history_sha256:r.history_sha256.clone(),device_service_sha:r.device_service_sha.clone(),sent,closed_actual_ids:r.closed_actual_ids.clone(),actual_loss_sum:r.actual_loss_sum,actual_loss_count:r.actual_loss_count,
+            history_sha256:r.history_sha256.clone(),device_service_sha:r.device_service_sha.clone(),sent_base:r.sent_base,retired_ack_sha256:r.retired_ack_sha256.clone(),sent,closed_actual_ids:r.closed_actual_ids.clone(),actual_loss_sum:r.actual_loss_sum,actual_loss_count:r.actual_loss_count,
             actual_physical_policy_loss_sum:r.actual_physical_policy_loss_sum,actual_physical_policy_loss_count:r.actual_physical_policy_loss_count})
 }
 pub fn save_checkpoint(checkpoint:&Checkpoint,destination:&Path)->Result<Manifest>{
@@ -1421,7 +1495,7 @@ mod tests{
         let hash=sha(b"checkpoint runtime continuation serialization fixture");
         cp.runtime=Some(RuntimeState{working:working.copy(),persistent:persistent.copy(),clocks,
             next_id:14,epoch:1,next_input_pair:17,next_event_seq:11,history_sha256:hash.clone(),device_service_sha:None,
-            sent:vec![SentState{action:8,offset:0,version:5,carrier:sent.copy()}],closed_actual_ids:vec![8,12],actual_loss_sum:0.,actual_loss_count:0,actual_physical_policy_loss_sum:0.,actual_physical_policy_loss_count:0});
+            sent_base:0,retired_ack_sha256:None,sent:vec![SentState{action:8,offset:0,version:5,carrier:sent.copy()}],closed_actual_ids:vec![8,12],actual_loss_sum:0.,actual_loss_count:0,actual_physical_policy_loss_sum:0.,actual_physical_policy_loss_count:0});
         let root=path.parent().unwrap().join(format!(".native29-runtime-test-{}",tmp_suffix()));
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
             let g=root.join("valid");
@@ -1528,7 +1602,7 @@ mod tests{
             cp.contexts.insert(id.into(),RuntimeState{working:&cp.initial+0.001*(i+1) as f64,persistent:cp.initial.copy(),
                 clocks:RuntimeClocks{external:1.+i as f64,internal:0.5,eye:0.1,output_pairs:1,output_time:0.2},
                 next_id:3,epoch:28,next_input_pair:2,next_event_seq:4,history_sha256:sha(id.as_bytes()),device_service_sha:None,
-                sent:vec![SentState{action:1,offset:0,version:3,carrier}],closed_actual_ids:vec![1],actual_loss_sum:0.,actual_loss_count:0,actual_physical_policy_loss_sum:0.,actual_physical_policy_loss_count:0});
+                sent_base:0,retired_ack_sha256:None,sent:vec![SentState{action:1,offset:0,version:3,carrier}],closed_actual_ids:vec![1],actual_loss_sum:0.,actual_loss_count:0,actual_physical_policy_loss_sum:0.,actual_physical_policy_loss_count:0});
         }
         let root=path.parent().unwrap().join(format!(".native1251-bank-test-{}",tmp_suffix()));
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{

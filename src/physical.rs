@@ -130,6 +130,10 @@ pub fn source_unpack(z:&[i64],nbits:usize,m:usize,format:SourceFormat)->Result<R
 // Frozen geometry of a physically acknowledged nonempty block. No decoded
 // identity, intended text, hidden target or replacement waveform is kept.
 pub struct PortGeometry {pub angles:Tensor,pub amplitude:Tensor,pub grouping:usize,pub actual_norm:Tensor}
+pub(crate) struct PortGeometryFacts{pub bad:usize,pub max_normalized_distance:f64,pub mean_distance_loss:f64,pub identical:bool}
+pub(crate) struct DecodedAck{pub raw:Result<RawSource,String>,pub geometry:Option<PortGeometry>,pub facts:Option<PortGeometryFacts>}
+impl DecodedAck{fn error(reason:impl Into<String>)->Self{Self{raw:Err(reason.into()),geometry:None,facts:None}}}
+
 impl PortGeometry{
     pub fn limit(&self)->f64{1./((1usize<<self.grouping)-1) as f64}
     pub fn actual_invalid(&self)->Tensor{self.actual_norm.ge(self.limit())}
@@ -187,6 +191,11 @@ impl PhysicalCodec{
             eta_d:self.eta_d.detach().copy(),eta_cross:self.eta_cross.detach().copy(),
             eta_c:self.eta_c.detach().copy(),eta_amplitude:self.eta_amplitude.detach().copy()}
     }
+    // Only a private already snapshotted actual proposal codec may fork this
+    // immutable storage. No learned parameter alias is retained.
+    pub(crate) fn fork_frozen(&self)->Self{
+        Self{m:self.m,n:self.n,version:self.version,eta_d:self.eta_d.shallow_clone(),eta_cross:self.eta_cross.shallow_clone(),eta_c:self.eta_c.shallow_clone(),eta_amplitude:self.eta_amplitude.shallow_clone()}
+    }
     pub fn q(&self)->i64{1<<self.m}
     pub fn amplitude(&self)->Tensor{(self.eta_amplitude.reshape([]).sigmoid()*0.75+0.25)*GAMMA}
     /// Exact integer reductions. The subsequent round is a discrete actuator;
@@ -197,14 +206,27 @@ impl PhysicalCodec{
         }
         if z.is_empty(){return Ok(Vec::new());}
         let mut z=z.to_vec();
-        let q0=self.q()-1;
-        let n0=self.n as i64-1;
         let layers=if inverse {[1usize,0]} else {[0usize,1]};
-        let kind=self.eta_d.kind();
-        let device=self.eta_d.device();
         for layer in layers{
-            let target:Vec<usize>=((1-layer)..z.len()).step_by(2).collect();
+            let (target,shift)=self.lift_layer_shift(&z,layer)?;
             if target.is_empty(){continue;}
+            if !finite(&shift) || shift.abs().max().double_value(&[])>=i64::MAX as f64/2.{
+                return Err("lattice integer shift outside exact range".into());
+            }
+            let shift=shift.round().to_kind(Kind::Int64).to_device(Device::Cpu);
+            let shifts=Vec::<i64>::try_from(&shift).map_err(|e|e.to_string())?;
+            for (&j,&s) in target.iter().zip(shifts.iter()){
+                // Reduce the shift before arithmetic to avoid i64 overflow.
+                let s=s.rem_euclid(self.q());
+                z[j]=(if inverse {z[j]-s}else{z[j]+s}).rem_euclid(self.q());
+            }
+        }
+        Ok(z)
+    }
+    fn lift_layer_shift(&self,z:&[i64],layer:usize)->Result<(Vec<usize>,Tensor),String>{
+        let q0=self.q()-1;let n0=self.n as i64-1;let kind=self.eta_d.kind();let device=self.eta_d.device();
+            let target:Vec<usize>=((1-layer)..z.len()).step_by(2).collect();
+            if target.is_empty(){return Ok((target,Tensor::zeros([0],(kind,device))));}
             let frames=(z.len()+self.n-1)/self.n;
             let mut sums=vec![[0i64;4];frames];
             let mut counts=vec![0i64;frames];
@@ -241,18 +263,43 @@ impl PhysicalCodec{
             let denom=t(&[q0,q0*n0,q0*n0*n0,q0*q0]);
             let cross=t(&cross_z).reshape(shape)/(t(&count_vec).reshape([-1,1])*denom);
             let shift=phi.matmul(&self.eta_d.select(0,layer as i64))+cross.matmul(&self.eta_cross.select(0,layer as i64));
-            if !finite(&shift) || shift.abs().max().double_value(&[])>=i64::MAX as f64/2.{
-                return Err("lattice integer shift outside exact range".into());
-            }
-            let shift=shift.round().to_kind(Kind::Int64).to_device(Device::Cpu);
-            let shifts=Vec::<i64>::try_from(&shift).map_err(|e|e.to_string())?;
-            for (&j,&s) in target.iter().zip(shifts.iter()){
-                // Reduce the shift before arithmetic to avoid i64 overflow.
-                let s=s.rem_euclid(self.q());
-                z[j]=(if inverse {z[j]-s}else{z[j]+s}).rem_euclid(self.q());
+        Ok((target,shift))
+    }
+    // Independent actual complete blocks. Execute the same per-row dtype
+    // law in parity layers [1,0], collecting the actual shifts once per device.
+    fn lift_inverse_batch(jobs:&[(&PhysicalCodec,Vec<i64>)])->Result<Vec<Result<Vec<i64>,String>>,String>{
+        let mut z=jobs.iter().map(|(_,v)|v.clone()).collect::<Vec<_>>();
+        let mut errors=vec![None::<String>;jobs.len()];
+        let mut groups:Vec<(Device,Kind,Vec<usize>)>=Vec::new();
+        for (i,(c,v)) in jobs.iter().enumerate(){
+            if v.len()%2!=0||v.iter().any(|&x|x<0||x>=c.q()){errors[i]=Some("incomplete/invalid lattice group".into());continue;}
+            let d=c.eta_d.device();let k=c.eta_d.kind();
+            if let Some(g)=groups.iter_mut().find(|g|g.0==d&&g.1==k){g.2.push(i);}else{groups.push((d,k,vec![i]));}
+        }
+        for (_,_,ids) in groups{
+            let zeros=Tensor::stack(&ids.iter().map(|&i|{let c=jobs[i].0;c.eta_d.eq(0.).all().logical_and(&c.eta_cross.eq(0.).all())}).collect::<Vec<_>>(),0).to_kind(Kind::Int64).to_device(Device::Cpu);
+            let zero=Vec::<i64>::try_from(zeros).map_err(|e|e.to_string())?;
+            for layer in [1usize,0]{
+                let mut pending=Vec::new();let mut flags=Vec::new();let mut rounded=Vec::new();
+                for (&i,&skip) in ids.iter().zip(&zero){
+                    if skip!=0||errors[i].is_some()||z[i].is_empty(){continue;}
+                    let (at,shift)=jobs[i].0.lift_layer_shift(&z[i],layer)?;if at.is_empty(){continue;}
+                    flags.push(shift.isfinite().all().logical_and(&shift.abs().max().lt(i64::MAX as f64/2.)));
+                    rounded.push(shift.round().to_kind(Kind::Int64));pending.push((i,at));
+                }
+                if pending.is_empty(){continue;}
+                let ok=Vec::<i64>::try_from(Tensor::stack(&flags,0).to_kind(Kind::Int64).to_device(Device::Cpu)).map_err(|e|e.to_string())?;
+                let shifts=Vec::<i64>::try_from(Tensor::cat(&rounded,0).to_device(Device::Cpu)).map_err(|e|e.to_string())?;
+                let mut start=0usize;
+                for ((i,at),good) in pending.into_iter().zip(ok){let end=start+at.len();
+                    if good==0{errors[i]=Some("lattice integer shift outside exact range".into());}
+                    else{let q=jobs[i].0.q();for (&j,&x) in at.iter().zip(&shifts[start..end]){z[i][j]=(z[i][j]-x.rem_euclid(q)).rem_euclid(q);}}
+                    start=end;
+                }
+                if start!=shifts.len(){return Err("actual batched lift output extent mismatch".into());}
             }
         }
-        Ok(z)
+        Ok(z.into_iter().zip(errors).map(|(v,e)|e.map_or(Ok(v),Err)).collect())
     }
     /// Continuous carrier phase in global physical pair coordinates, not a
     /// token/character index. For offset zero this is the old v28 carrier.
@@ -339,6 +386,89 @@ impl PhysicalCodec{
     }
     /// Pure inverse transport; no hidden brain state or language search.
     pub fn decode(&self,block:&PhysicalBlock)->Result<RawSource,String>{self.decode_inner(block,None)}
+    fn decode_ack_scalar(c:&PhysicalCodec,b:&PhysicalBlock,original:&Tensor)->DecodedAck{
+        let mut geometry=None;let raw=c.decode_inner(b,Some(&mut geometry));
+        let facts=geometry.as_ref().map(|g|{let limit=g.limit();PortGeometryFacts{
+            bad:g.actual_invalid().to_kind(Kind::Int64).sum(Kind::Int64).int64_value(&[]) as usize,
+            max_normalized_distance:g.actual_norm.max().double_value(&[]),mean_distance_loss:(&g.actual_norm-(limit-8e-6)).clamp_min(0.).square().mean(g.actual_norm.kind()).double_value(&[]),
+            identical:b.carrier.equal(original)}});
+        DecodedAck{raw,geometry,facts}
+    }
+    // Independently ready complete ACKs, original committed codec and exact
+    // block metadata. A batch is not an alternate sender or language model.
+    pub(crate) fn decode_ack_batch(jobs:&[(&PhysicalCodec,&PhysicalBlock,&Tensor,Option<String>)])->Result<Vec<DecodedAck>,String>{
+        let mut out=(0..jobs.len()).map(|_|None).collect::<Vec<Option<DecodedAck>>>();
+        let mut groups:Vec<(Device,Kind,i64,Vec<usize>)>=Vec::new();
+        for(i,(c,b,original,prior_error)) in jobs.iter().enumerate(){
+            let reason=if let Some(e)=prior_error{Some(e.clone())}
+                else if b.version!=c.version{Some("physical version mismatch; use committed original codec".into())}
+                else if b.carrier.device()!=c.eta_c.device()||b.carrier.kind()!=c.eta_c.kind(){Some("physical carrier dtype/device mismatch".into())}
+                else{match physical_bit_length(b.nbits,c.m){Err(e)=>Some(e),Ok(n) if n!=b.pair_count()*2=>Some("incomplete physical extent".into()),_=>None}};
+            if let Some(e)=reason{out[i]=Some(DecodedAck::error(e));continue;}
+            if b.pair_count()==0{out[i]=Some(DecodedAck{raw:source_unpack(&[],b.nbits,c.m,b.format.clone()),geometry:None,facts:None});continue;}
+            if original.size()!=b.carrier.size()||original.kind()!=b.carrier.kind()||original.device()!=b.carrier.device(){return Err("actual ACK original block extent mismatch".into());}
+            let key=(b.carrier.device(),b.carrier.kind(),c.q());
+            if let Some(g)=groups.iter_mut().find(|g|(g.0,g.1,g.2)==key){g.3.push(i);}else{groups.push((key.0,key.1,key.2,vec![i]));}
+        }
+        let mut lift_map=Vec::new();let mut lift_jobs=Vec::new();
+        for (_,kind,q,ids) in groups{
+            let mut xs=Vec::new();let mut angles=Vec::new();let mut ampli=Vec::new();let mut per_amp=Vec::new();let mut used=Vec::new();
+            for i in ids{let(c,b,_,_)=&jobs[i];match c.angles(b.pair_count(),b.pair_offset){
+                Ok(a)=>{let amp=c.amplitude();xs.push(b.carrier.shallow_clone());angles.push(a);per_amp.push(amp.shallow_clone());ampli.push(amp.expand([b.pair_count() as i64],true));used.push(i);}
+                Err(_)=>{let mut g=None;let raw=c.decode_inner(b,Some(&mut g));if g.is_some(){return Err("unexpected physical angle failure geometry".into());}
+                    out[i]=Some(DecodedAck{raw,geometry:None,facts:None});}
+            }}
+            if used.is_empty(){continue;}
+            let actual=Tensor::cat(&xs,0);let aa=Tensor::cat(&angles,0);let amp=Tensor::cat(&ampli,0).unsqueeze(1);
+            let c=aa.cos();let s=aa.sin();let x0=actual.select(1,0);let x1=actual.select(1,1);
+            let v=Tensor::stack(&[&c*&x0+&s*&x1,-&s*&x0+&c*&x1],1)/amp;
+            let raw_grid=(&v+1.)*((q-1) as f64/2.);let nearest=raw_grid.round();
+            let rounding_margin=(raw_grid-nearest.shallow_clone()).abs().g_sub_scalar(0.5).abs();
+            let bounded=nearest.clamp(0.,(q-1) as f64);let qv=&bounded*2./(q-1) as f64-1.;
+            let norm=(&v-qv).square().sum_dim_intlist(&[1i64][..],false,kind).sqrt();
+            let limit=1./(q-1) as f64;let mut stats=Vec::new();let mut pos=0i64;
+            for &i in &used{let(_,b,original,_)=&jobs[i];let n=b.pair_count() as i64;let z=nearest.narrow(0,pos,n);let d=norm.narrow(0,pos,n);
+                stats.extend([b.carrier.abs().max().to_kind(Kind::Double),z.min().to_kind(Kind::Double),z.max().to_kind(Kind::Double),d.max().to_kind(Kind::Double),
+                    d.ge(limit).to_kind(Kind::Int64).sum(Kind::Int64).to_kind(Kind::Double),
+                    (&d-(limit-8e-6)).clamp_min(0.).square().mean(kind).to_kind(Kind::Double),
+                    b.carrier.eq_tensor(original).all().to_kind(Kind::Double),rounding_margin.narrow(0,pos,n).min().to_kind(Kind::Double)]);
+                pos+=n;
+            }
+            let facts=Vec::<f64>::try_from(Tensor::stack(&stats,0).to_device(Device::Cpu)).map_err(|e|e.to_string())?;
+            let grids=Vec::<i64>::try_from(nearest.reshape([-1]).to_kind(Kind::Int64).to_device(Device::Cpu)).map_err(|e|e.to_string())?;
+            let mut pos=0i64;
+            for(j,&i) in used.iter().enumerate(){let(c,b,_,_)=&jobs[i];let n=b.pair_count() as i64;let f=&facts[j*8..j*8+8];let start=pos;pos+=n;
+                let epsilon=if kind==Kind::Float{8.*f32::EPSILON as f64}else{8.*f64::EPSILON};
+                if (f[0]-(1.+1e-6)).abs()<=epsilon||(f[3]-limit).abs()<=epsilon||f[7]<=epsilon{
+                    out[i]=Some(Self::decode_ack_scalar(c,b,jobs[i].2));continue;
+                }
+                if f[0]>1.+1e-6{out[i]=Some(DecodedAck::error("invalid physical amplitude"));continue;}
+                let geometry=PortGeometry{angles:angles[j].detach().copy(),amplitude:per_amp[j].detach().copy(),grouping:c.m,actual_norm:norm.narrow(0,start,n).detach().copy()};
+                let result=if f[1]<0.||f[2]>=q as f64{Err(format!("physical grid out of range: nearest [{},{}], legal 0..{}",f[1],f[2],q-1))}
+                    else if f[3]>=limit{Err(format!("physical grid recovery margin exceeded: max residual {}, required < {limit}",f[3]))}
+                    else{lift_map.push(i);lift_jobs.push((*c,grids[(start*2) as usize..(pos*2) as usize].to_vec()));Err("pending actual physical lift".into())};
+                out[i]=Some(DecodedAck{raw:result,geometry:Some(geometry),facts:Some(PortGeometryFacts{bad:f[4] as usize,max_normalized_distance:f[3],mean_distance_loss:f[5],identical:f[6]!=0.})});
+            }
+        }
+        for(i,lifted) in lift_map.into_iter().zip(Self::lift_inverse_batch(&lift_jobs)?){
+            let(c,b,_,_)=&jobs[i];out[i].as_mut().ok_or("missing actual lift geometry")?.raw=lifted.and_then(|z|source_unpack(&z,b.nbits,c.m,b.format.clone()));
+        }
+        // Optional actual-system frozen oracle; no model resampling and no
+        // extra external effect. Production uses one physical inverse.
+        if std::env::var("UNDEFINED_VERIFY_SYSTEM_GRAPH").ok().as_deref()==Some("1"){
+            for (j,(c,b,original,prior)) in jobs.iter().enumerate(){if prior.is_some(){continue;}
+                let reference=Self::decode_ack_scalar(c,b,original);let actual=out[j].as_ref().ok_or("missing physical ACK batch oracle row")?;
+                if reference.raw!=actual.raw{return Err(format!("actual ACK inverse scalar/batch mismatch row {j}"))}
+                match (&reference.geometry,&actual.geometry,&reference.facts,&actual.facts){
+                    (Some(a),Some(b),Some(x),Some(y))=>{
+                        if a.grouping!=b.grouping||!a.angles.equal(&b.angles)||!a.amplitude.equal(&b.amplitude)||!a.actual_norm.equal(&b.actual_norm)||x.bad!=y.bad||x.identical!=y.identical||x.max_normalized_distance.to_bits()!=y.max_normalized_distance.to_bits()||x.mean_distance_loss.to_bits()!=y.mean_distance_loss.to_bits(){return Err(format!("actual ACK geometry scalar/batch mismatch row {j}"));}
+                    },(None,None,None,None)=>{},_=>return Err(format!("actual ACK diagnostic presence mismatch row {j}")),
+                }
+            }
+        }
+        out.into_iter().map(|v|v.ok_or("missing physical ACK batch result".into())).collect()
+    }
+
     fn decode_inner(&self,block:&PhysicalBlock,report:Option<&mut Option<PortGeometry>>)->Result<RawSource,String>{
         block.validate()?;
         if block.version!=self.version{return Err("physical version mismatch; use committed original codec".into());}
@@ -393,6 +523,19 @@ impl PhysicalBlock{
         if self.pair_offset.checked_add(s[0] as u64).is_none(){return Err("physical position overflow".into());}
         if self.format!=SourceFormat::Bits&&self.nbits%8!=0{return Err("bad byte boundary".into());}
         Ok(())
+    }
+    pub(crate) fn validate_batch(blocks:&[&Self])->Result<(),String>{
+        let mut checks:Vec<(Device,Vec<(usize,Tensor)>)>=Vec::new();let mut errors=vec![None::<String>;blocks.len()];
+        for(i,b) in blocks.iter().enumerate(){
+            let s=b.carrier.size();
+            if s.len()!=2||s[1]!=2||!matches!(b.carrier.kind(),Kind::Float|Kind::Double){errors[i]=Some("invalid finite physical block".into());continue;}
+            let d=b.carrier.device();let flag=b.carrier.isfinite().all();if let Some(g)=checks.iter_mut().find(|g|g.0==d){g.1.push((i,flag));}else{checks.push((d,vec![(i,flag)]));}
+            if b.pair_offset.checked_add(s[0] as u64).is_none(){errors[i]=Some("physical position overflow".into());}
+            else if b.format!=SourceFormat::Bits&&b.nbits%8!=0{errors[i]=Some("bad byte boundary".into());}
+        }
+        for(_,group) in checks{let flags=Tensor::stack(&group.iter().map(|(_,t)|t.shallow_clone()).collect::<Vec<_>>(),0).to_kind(Kind::Int64).to_device(Device::Cpu);
+            let valid=Vec::<i64>::try_from(flags).map_err(|e|e.to_string())?;for ((i,_),ok) in group.into_iter().zip(valid){if ok==0{errors[i]=Some("invalid finite physical block".into());}}}
+        if let Some(e)=errors.into_iter().flatten().next(){Err(e)}else{Ok(())}
     }
     pub fn pair_count(&self)->usize{self.carrier.size()[0] as usize}
     pub fn snapshot(&self)->Self{
@@ -708,6 +851,18 @@ impl Utf8Port{
             if block.pair_offset!=expected{return Err("noncontiguous confirmed port block".into());}
         }
         let raw=codec.decode_inner(block,report)?;
+        self.consume_decoded(raw,block)
+    }
+    pub(crate) fn predecode_error(&self,block:&PhysicalBlock)->Option<String>{
+        if self.failed{Some("physical output stream previously failed; explicit reset required".into())}
+        else if self.next_pair.is_some_and(|expected|block.pair_offset!=expected){Some("noncontiguous confirmed port block".into())}else{None}
+    }
+    pub(crate) fn accept_decoded_ack(&mut self,block:&PhysicalBlock,raw:Result<RawSource,String>)->Result<String,String>{
+        if self.failed{return Err("physical output stream previously failed; explicit reset required".into());}
+        let result=if self.next_pair.is_some_and(|expected|block.pair_offset!=expected){Err("noncontiguous confirmed port block".into())}else{raw.and_then(|r|self.consume_decoded(r,block))};
+        if result.is_err(){self.failed=true;}result
+    }
+    fn consume_decoded(&mut self,raw:RawSource,block:&PhysicalBlock)->Result<String,String>{
         if raw.format!=SourceFormat::Utf8{return Err("non-UTF8 block on UTF8 port".into());}
         let mut all=self.tail.clone();all.extend_from_slice(&raw.data);
         let (prefix,tail)=match std::str::from_utf8(&all){

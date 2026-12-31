@@ -835,8 +835,12 @@ fn execute_continuous_tasks_at(mut cp:Checkpoint,tasks:Vec<RealTask>,workspace:&
     let closure_wall_start=std::time::Instant::now();let closure_start=rows.iter().map(|s|s.events().len()).collect::<Vec<_>>();
     for s in rows.iter_mut(){let time=s.clocks.external;if s.look_pending().is_some()||s.wire_open()||s.pending_action().is_some(){let actual=s.close_device_service(time,"external context environment closed",true,&service_profile)?;if !actual.is_empty(){return Err("unexpected live response at closed environment".into())}}let now=s.clocks.external;for source in s.available(){s.retire_source(source.id,now)?;}}
     Session::flush_deferred_events(&mut rows)?;
+    let mut retired=if owned_verified_history{Some(Session::retire_closed_ack_history(&mut rows)?.into_iter())}else{None};
     for (i,s) in rows.iter_mut().enumerate(){
         for event in &s.events()[closure_start[i]..]{writeln!(file,"{}",json!({"event":"actual_runtime_event","context":names[i],"record":event})).map_err(|e|e.to_string())?;}
+        if let Some(receipts)=retired.as_mut(){let receipt=receipts.next().ok_or("closed ACK external receipt mismatch")?;
+            writeln!(file,"{}",json!({"event":"actual_closed_ack_archive","context":names[i],"receipt":receipt})).map_err(|e|e.to_string())?;
+        }
         let state=s.export_quiescent_moving_history()?;
         if i==0{cp.runtime=Some(state)}else{cp.contexts.insert(names[i].clone(),state);}
         writeln!(file,"{}",json!({"event":"actual_environment_closed","context":names[i],"clocks":s.clocks,"optimizer_steps":cp.optimizer.steps})).map_err(|e|e.to_string())?;
@@ -855,6 +859,52 @@ fn commit_stream_json(path:&Path,value:&serde_json::Value)->Result<(),String>{
     if path.exists(){return Err("immutable stream journal entry already exists".into())}fs::rename(tmp,path).map_err(|e|e.to_string())
 }
 pub(crate) fn real_window_closed(path:&Path,start:usize,end:usize)->Result<bool,String>{Ok(real_window_info(path,start,end)?.0)}
+// A compact child is physically backed by the exact actual Sent events and
+// raw closed ACK records in the immutable external window log. The log is
+// not input to the model. Historical full-archive children remain readable.
+fn verify_closed_ack_window(path:&Path,parent:&crate::checkpoint::Manifest,child:&crate::checkpoint::Manifest)->Result<(),String>{
+    use std::{io::BufRead,collections::BTreeMap};
+    let mut records=BTreeMap::<String,serde_json::Value>::new();let mut versions=BTreeMap::<(String,u64),u64>::new();let mut sent=BTreeMap::<String,Vec<(u64,u64,u64,u64)>>::new();
+    let f=fs::File::open(path).map_err(|e|e.to_string())?;let mut reader=io::BufReader::with_capacity(1024*1024,f);let mut line=String::new();
+    loop{line.clear();if reader.read_line(&mut line).map_err(|e|e.to_string())?==0{break}
+        if !line.contains("\"actual_closed_ack_archive\"")&&!line.contains("\"Sent\":")&&!line.contains("\"Committed\":"){continue}
+        let v:serde_json::Value=serde_json::from_str(&line).map_err(|e|e.to_string())?;let ctx=v["context"].as_str().ok_or("actual retired archive context missing")?.to_owned();
+        let n=|q:&serde_json::Value,k:&str|q[k].as_u64().ok_or_else(||format!("invalid actual archive event {k}"));
+        if v["event"]=="actual_closed_ack_archive"{if records.insert(ctx,v["receipt"].clone()).is_some(){return Err("duplicate external retired ACK receipt".into())}}
+        else if let Some(c)=v["record"]["kind"].get("Committed"){let key=(ctx,n(c,"action")?);if versions.insert(key,n(c,"version")?).is_some(){return Err("duplicate actual committed physical version".into())}}
+        else if let Some(x)=v["record"]["kind"].get("Sent"){let action=n(x,"action")?;let pairs=n(x,"pairs")?;let offset=n(&v["record"]["clock"],"output_pairs")?.checked_sub(pairs).ok_or("actual sent clock underflow")?;
+            let version=*versions.get(&(ctx.clone(),action)).ok_or("actual ACK missing original committed codec version")?;
+            sent.entry(ctx).or_default().push((action,offset,version,pairs));}
+    }
+    if records.is_empty(){
+        if child.runtime.iter().chain(child.contexts.values()).any(|r|r.sent_base>0||r.retired_ack_sha256.is_some()){return Err("compact checkpoint lacks external actual ACK receipts".into());}
+        return Ok(())
+    }
+    let mut expected=child.runtime.iter().map(|r|("main",r)).chain(child.contexts.iter().map(|(id,r)|(id.as_str(),r))).collect::<Vec<_>>();
+    if expected.len()!=records.len(){return Err("external retired ACK context bank mismatch".into());}
+    fn unhex(s:&str)->Result<Vec<u8>,String>{if s.len()%2!=0{return Err("invalid retired ACK byte hex".into())}s.as_bytes().chunks_exact(2).map(|c|{let a=(c[0] as char).to_digit(16).ok_or("invalid physical archive hex")?;let b=(c[1] as char).to_digit(16).ok_or("invalid physical archive hex")?;Ok((16*a+b) as u8)}).collect()}
+    for (ctx,c) in expected.drain(..){
+        let p=if ctx=="main"{parent.runtime.as_ref()}else{parent.contexts.get(ctx)};
+        let prior=p.and_then(crate::checkpoint::retired_archive_chain);let base=p.map_or(0,|r|r.clocks.output_pairs);
+        let rec=records.remove(ctx).ok_or("missing external retired ACK row")?;
+        if rec["previous_retired_through"].as_u64()!=Some(base)||rec["previous_ack_sha256"].as_str()!=prior.as_deref()||!c.sent.is_empty(){return Err("closed ACK previous archive ancestry mismatch".into())}
+        let rows=rec["actual_closed_ack_records"].as_array().ok_or("missing exact actual archived waveform bytes")?;
+        let actual=sent.remove(ctx).unwrap_or_default();if rows.len()!=actual.len(){return Err("external ACK waveform count does not match actual Sent event".into())}
+        let mut through=base;let mut chain=prior;
+        for (r,(action,offset,version,pairs)) in rows.iter().zip(actual){
+            if r["action"].as_u64()!=Some(action)||r["offset"].as_u64()!=Some(offset)||r["version"].as_u64()!=Some(version)||r["pairs"].as_u64()!=Some(pairs)||offset!=through||!c.closed_actual_ids.contains(&action){return Err("closed external waveform does not match physical Sent fact".into())}
+            let dtype=match r["dtype"].as_str(){Some("f32")=>crate::checkpoint::DType::F32,Some("f64")=>crate::checkpoint::DType::F64,_=>return Err("invalid archived physical dtype".into())};
+            let bytes=unhex(r["raw_little_endian_hex"].as_str().ok_or("missing retired waveform bits")?)?;
+            let bp=match dtype{crate::checkpoint::DType::F32=>8,crate::checkpoint::DType::F64=>16,_=>unreachable!()};
+            let valid=match dtype{crate::checkpoint::DType::F32=>bytes.chunks_exact(4).all(|b|f32::from_le_bytes(b.try_into().unwrap()).is_finite()),crate::checkpoint::DType::F64=>bytes.chunks_exact(8).all(|b|f64::from_le_bytes(b.try_into().unwrap()).is_finite()),_=>false};
+            let hash=hash_bytes(&bytes);if !valid||u64::try_from(bytes.len()).ok()!=pairs.checked_mul(bp)||r["carrier_sha256"].as_str()!=Some(hash.as_str()){return Err("invalid retired actual waveform bits/hash".into())}
+            chain=Some(crate::checkpoint::append_retired_ack_sha(chain.as_deref(),action,offset,version,dtype,pairs,&hash));through=through.checked_add(pairs).ok_or("closed ACK extent overflow")?;
+        }
+        if through!=c.sent_base||through!=c.clocks.output_pairs||rec["retired_through"].as_u64()!=Some(through)||c.retired_ack_sha256!=chain||rec["retired_ack_sha256"].as_str()!=chain.as_deref(){return Err("compact child external raw ACK ancestry mismatch".into())}
+    }
+    if !records.is_empty()||!sent.is_empty(){return Err("unaccounted actual retired ACK context".into())}Ok(())
+}
+
 /// Actual prior curvature is a line-search hint only. It is obtained from a
 /// closed, real accepted v3 transaction, never from an unaccepted forecast.
 fn real_window_info(path:&Path,start:usize,end:usize)->Result<(bool,Option<crate::checkpoint::AcceptedCovectorTrust>),String>{
@@ -916,6 +966,11 @@ pub fn execute_learning_stream(root:&Path,initial_parent:&str,task_path:&Path,st
             let manifest_raw=fs::read(dest.join("manifest.json")).map_err(|e|e.to_string())?;let mh=hash_bytes(&manifest_raw);let manifest:serde_json::Value=serde_json::from_slice(&manifest_raw).map_err(|e|e.to_string())?;
             let (closed,trust)=real_window_info(&attempt.join("actual.jsonl"),cursor,end)?;
             if manifest["checkpoint_parent_sha256"].as_str()!=Some(parent_hash.as_str())||!closed{return Err("stream durable child lacks matching actual closed window".into())}
+            if manifest["runtime"]["retired_ack_sha256"].is_string()||manifest["contexts"].as_object().is_some_and(|m|m.values().any(|r|r["retired_ack_sha256"].is_string())){
+                let previous:crate::checkpoint::Manifest=serde_json::from_slice(&fs::read(root.join(&parent).join("manifest.json")).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+                let child:crate::checkpoint::Manifest=serde_json::from_slice(&manifest_raw).map_err(|e|e.to_string())?;
+                verify_closed_ack_window(&attempt.join("actual.jsonl"),&previous,&child)?;
+            }
             // Historical v13 windows have no version fields; new windows
             // carry an explicit operator transition before any real event.
             if let Some(to)=start["to_geometry"].as_u64(){
@@ -939,7 +994,7 @@ pub fn execute_learning_stream(root:&Path,initial_parent:&str,task_path:&Path,st
         }
         if let Some((generation,mh,trust,steps))=found{if let Some(t)=trust.filter(|t|t.step==steps){prior_actual_trust=Some(t);}else if prior_actual_trust.is_some_and(|t:crate::checkpoint::AcceptedCovectorTrust|t.step!=steps){prior_actual_trust=None;}parent=generation;parent_hash=mh;cursor=end;cp=None;continue}
         if records.join("stop.request").exists(){println!("stream paused at committed boundary {cursor}/{} parent={parent}",tasks.len());return Ok(parent)}
-        let mut current=match cp.take(){Some(v)=>v,None=>crate::checkpoint::load_checkpoint(&root.join(&parent),device).map_err(|e|e.to_string())?};
+        let mut current=match cp.take(){Some(v)=>v,None=>crate::checkpoint::load_checkpoint_closed_stream(&root.join(&parent),device).map_err(|e|e.to_string())?};
         if current.loaded_manifest_sha256!=parent_hash||!matches!(current.optimizer.native_geometry_version,18|19){return Err("stream actual parent hash/geometry mismatch".into())}
         // Historical v3 parents predate serialized trust. A hint from their
         // already verified closed actual transaction is not a new moment or
@@ -955,7 +1010,7 @@ pub fn execute_learning_stream(root:&Path,initial_parent:&str,task_path:&Path,st
         current=execute_continuous_tasks_at(current,tasks[cursor..end].to_vec(),Path::new(env!("CARGO_MANIFEST_DIR")),&attempt.join("actual.jsonl"),32,cursor,revisit,target,true)?;
         let (closed,trust)=real_window_info(&attempt.join("actual.jsonl"),cursor,end)?;if !closed{return Err("actual window log did not close before checkpoint".into())}
         if current.optimizer.steps==inherited_steps{current.optimizer.trust=inherited_trust;}else if let Some(t)=trust.filter(|t|t.step==current.optimizer.steps){prior_actual_trust=Some(t);}
-        let save_start=std::time::Instant::now();let dest=root.join(&generation);let manifest=crate::checkpoint::save_checkpoint(&current,&dest).map_err(|e|e.to_string())?;let checkpoint_seconds=save_start.elapsed().as_secs_f64();
+        let save_start=std::time::Instant::now();let dest=root.join(&generation);let manifest=crate::checkpoint::save_checkpoint(&current,&dest).map_err(|e|e.to_string())?;verify_closed_ack_window(&attempt.join("actual.jsonl"),&current.manifest,&manifest)?;let checkpoint_seconds=save_start.elapsed().as_secs_f64();
         let mh=hash_bytes(&fs::read(dest.join("manifest.json")).map_err(|e|e.to_string())?);
         let commit=json!({"generation":generation,"manifest_sha256":mh,"start":cursor,"end":end,"optimizer_steps":manifest.optimizer.steps,"payload_sha256":manifest.payload_sha256});commit_stream_json(&attempt.join("commit.json"),&commit)?;
         current.manifest=manifest;current.loaded_manifest_sha256=mh.clone();parent=generation;parent_hash=mh;cursor=end;cp=Some(current);
@@ -963,7 +1018,7 @@ pub fn execute_learning_stream(root:&Path,initial_parent:&str,task_path:&Path,st
     }
     // If resuming an already completed stream, validate the last child's
     // actual payload before reporting completion rather than just a journal.
-    if cp.is_none(){let last=crate::checkpoint::load_checkpoint(&root.join(&parent),device).map_err(|e|e.to_string())?;if last.loaded_manifest_sha256!=parent_hash{return Err("completed stream child hash mismatch".into())}}
+    if cp.is_none(){let last=crate::checkpoint::load_checkpoint_closed_stream(&root.join(&parent),device).map_err(|e|e.to_string())?;if last.loaded_manifest_sha256!=parent_hash{return Err("completed stream child hash mismatch".into())}}
     Ok(parent)
 }
 /// One disposable end-to-end GPU system smoke: genuine physical sources and
@@ -1331,7 +1386,7 @@ pub fn verify_system_runtime(checkpoint:&Path,record:&Path,device:tch::Device)->
     let actual_tasks=if let Some(file)=task_file{let t=load_tasks(&file)?;if t.len()!=128{return Err("expanded frozen system input must contain exactly 128 real tasks".into())}Some(t)}else{None};
     let count=actual_tasks.as_ref().map_or(16,Vec::len);let tile=if count==128{32}else{2};
     std::env::set_var("UNDEFINED_BATCH_SIZE",count.to_string());std::env::set_var("UNDEFINED_GPU_TILE",tile.to_string());std::env::set_var("UNDEFINED_LEARNING_MODE","joint");std::env::set_var("UNDEFINED_VERIFY_SYSTEM_GRAPH","1");
-    let mut cp=crate::checkpoint::load_checkpoint(checkpoint,device).map_err(|e|e.to_string())?;let parent_steps=cp.optimizer.steps;
+    let mut cp=crate::checkpoint::load_checkpoint_closed_stream(checkpoint,device).map_err(|e|e.to_string())?;let parent_steps=cp.optimizer.steps;
     let source_geometry=cp.optimizer.native_geometry_version;if !matches!(source_geometry,18|19){return Err("system verification requires true closed V18/V19 parent".into())}
     if cp.optimizer.trust.is_none()&&cp.optimizer.coordinate_system==crate::learn::NATIVE_COVECTOR_SYSTEM{if let Some(log)=std::env::var_os("UNDEFINED_TRUST_RECEIPT"){cp.optimizer.trust=verified_prior_trust(&cp,&std::path::PathBuf::from(log))?;}}
     // Allocate sixteen actual trials but keep one additional inherited
