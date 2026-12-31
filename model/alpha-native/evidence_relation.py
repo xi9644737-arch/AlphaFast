@@ -920,8 +920,8 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         # External physical coordinates, not a semantic subdivision of the
         # brain. Roles: future world observation, desired outcome, and
         # predicted actual outcome of a complete contemplated action.
-        self.tensor_world_intent=tparam(5,2,360,2,2,2)
-        self.world_intent_bias=nn.Parameter(torch.zeros(5,2))
+        self.tensor_world_intent=tparam(6,2,360,2,2,2)
+        self.world_intent_bias=nn.Parameter(torch.zeros(6,2))
 
         self.tensor_exposure=nn.Linear(r,1)
         self.register_buffer('tensor_unit',torch.zeros(2,2,2))
@@ -1218,9 +1218,17 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         next_states=self.prospective_action_state(roots,directions).reshape(b,k,*h.shape[1:])
         states=torch.cat((h[:,None],next_states),1)
         change=states[:,:,120:]-h[:,None,120:]
-        # Two observed long-horizon return moments, not an immediate
-        # next-character or response-success classifier.
-        moments=torch.einsum('bnixyz,kixyz->bnk',change,self.tensor_world_intent[4])
+        # Actual terminal displacement and its second moment share the
+        # external coordinates of the brain's natural and intended future.
+        # E[goal-distance improvement] = 2 E[(G-W)·D] - E[||D||²].
+        # The residual captures information-mediated correlation and any
+        # remaining discrepancy measured from actual full trajectories.
+        delta=torch.einsum('bnixyz,kixyz->bnk',change,self.tensor_world_intent[5])
+        extra=torch.einsum('bnixyz,kixyz->bnk',change,self.tensor_world_intent[4])
+        world,goal=self.world_intent_prediction(h)
+        energy=delta.square().sum(-1)+extra[:,:,1].clamp_min(0)
+        gain=2*((goal-world)[:,None]*delta).sum(-1)-energy+extra[:,:,0]
+        moments=torch.stack((gain,energy),dim=-1)
         return states,moments
 
     def plan_episode_action(self,h,available):

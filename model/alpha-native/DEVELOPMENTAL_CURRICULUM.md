@@ -171,3 +171,12 @@ learns observed natural development, explicit/clarified intent, and new
 observation outcomes. The held-out saturated-coupling relation still
 exhibited stop collapse (23 of 24 first decisions), despite maintaining
 independent observation accuracy. No graduation or checkpoint promotion.
+
+Long-horizon gain can be decomposed using the shared external coordinates:
+2(goal-natural)·E[displacement] minus its expected squared magnitude,
+plus a residual fitted to actual full-trajectory outcomes to account for
+information-dependent covariance and model error. Training branch
+continuations select their own varied actions; only actual outcomes train
+the prediction. The held-out opposing nonlinear coupling course did not
+pass: exploration increased but timely inquiry and action did not yet
+generalize.
