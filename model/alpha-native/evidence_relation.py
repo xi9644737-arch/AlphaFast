@@ -1206,6 +1206,14 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         forecast=(world[0]+world.new_tensor(effect)).tolist()
         return dict(ids=ids,stopped=True,intervened=bool(ids),goal=goal[0].tolist(),world=world[0].tolist(),forecast=forecast,effect=effect,thoughts=thoughts,considered=considered,plans=len(terminal),completion=complete if ids else None,score=score,alternatives=[dict(ids=x[1],forecast=(world[0]+world.new_tensor(x[4])).tolist(),effect=x[4],score=x[0],thoughts=x[2],stopped=True,intervened=bool(x[1])) for x in terminal[:4]])
 
+    def episode_action_difference(self,h,states):
+        # Same native evolution with zero actuator input is the matched
+        # counterfactual clock step. Do not learn the common autonomous
+        # drift of all actions as if it were a causal intervention effect.
+        neutral=self.prospective_action_state(h,h.new_zeros(len(h),1,self.m+self.k))
+        change=states[:,:,120:]-neutral[:,None,120:]
+        return torch.cat((torch.zeros_like(change[:,:1]),change[:,1:]),1)
+
     def preview_episode_actions(self,h,available):
         # Stop commits no new physical action; every other choice uses
         # the same native action evolution. Inquiry is one of those choices.
@@ -1217,7 +1225,7 @@ class MultimodeCoupledAlpha(CoupledEyeBrainAlpha):
         directions=available[None].expand(b,-1,-1).reshape(b*k,1,-1)
         next_states=self.prospective_action_state(roots,directions).reshape(b,k,*h.shape[1:])
         states=torch.cat((h[:,None],next_states),1)
-        change=states[:,:,120:]-h[:,None,120:]
+        change=self.episode_action_difference(h,states)
         # Actual terminal displacement and its second moment share the
         # external coordinates of the brain's natural and intended future.
         # E[goal-distance improvement] = 2 E[(G-W)·D] - E[||D||²].

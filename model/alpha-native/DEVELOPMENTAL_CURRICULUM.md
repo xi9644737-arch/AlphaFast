@@ -180,3 +180,11 @@ continuations select their own varied actions; only actual outcomes train
 the prediction. The held-out opposing nonlinear coupling course did not
 pass: exploration increased but timely inquiry and action did not yet
 generalize.
+
+The matched-clock causal feature subtracts the same native zero-actuator
+evolution before estimating intervention effects. Current-policy return
+targets are refreshed through actual autonomous greedy continuation rather
+than fitted from stale exploratory-policy returns. Frozen mode analysis
+shows greater action distinction, but this first joint continuation
+still overpredicts action value and fails graduation. No formal weights
+were replaced.
